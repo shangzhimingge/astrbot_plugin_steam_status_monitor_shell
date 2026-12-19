@@ -470,3 +470,48 @@ async def test_direct_primary_validation_before_any_writes(tmp_path):
     assert (await api._api_groups_promote(request(payload))).status_code == 409
     assert p.notify_sessions["555"].startswith("other:")
     assert p.group_steam_ids["123"] == [SID] and OTHER not in p.push_groups
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep", [True, False])
+async def test_promote_optional_old_route(tmp_path, keep):
+    from src.application.services.notification_tracking import NotificationTrackingMixin
+    from src.domain.monitoring.session import PlayingSession
+
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    p.monitor_admin.add_player("123", OTHER)
+    p.playing_sessions["123", SID] = PlayingSession(SID, "42", 101, "playing", "123")
+    p.group_last_states["123"] = {SID: {"gameid": "42"}}
+    p.next_poll_time["123"] = {SID: 200}
+    payload = {"target": "789", "owners": {SID: "123"}, "keep_old": keep}
+    result = json.loads((await WebAdminAPI(p)._api_groups_promote(request(payload))).body)
+    assert result["keep_old"] is keep
+    assert p.running_groups == {"456", "789"}
+    assert p.playing_sessions["789", SID].started_at == 101
+    assert p.next_poll_time["789"][SID] == 200
+    assert p.group_last_states["789"][SID]["gameid"] == "42"
+    restored = Plugin(tmp_path)
+    assert restored.push_groups[OTHER] == ["123"]
+    assert restored.push_groups[SID] == ["456", "999"] + (["123"] if keep else [])
+    assert restored.group_steam_ids["789"] == [SID]
+    recipients = NotificationTrackingMixin._get_notify_sessions(restored, "789", SID)
+    assert (restored.notify_sessions["123"] in recipients) is keep
+
+
+@pytest.mark.asyncio
+async def test_promote_new_group_remove_old_batch_and_validate_flag(tmp_path):
+    p = deletion_plugin(tmp_path)
+    joined_platform(p, "555")
+    p.monitor_admin.add_player("456", OTHER)
+    payload = {"platform": "bot", "target": "555", "owners": {SID: "123", OTHER: "456"}}
+    api = WebAdminAPI(p)
+    invalid = await api._api_groups_promote(request(dict(payload, keep_old="false")))
+    assert invalid.status_code == 400 and "555" not in p.notify_sessions
+    result = await api._api_groups_promote(request(dict(payload, keep_old=False)))
+    assert json.loads(result.body)["changed"] == payload["owners"]
+    assert p.running_groups == {"555"}
+    restored = Plugin(tmp_path)
+    assert restored.push_groups == {SID: ["456", "789", "999"]}
+    assert restored.group_steam_ids["555"] == [SID, OTHER]
+    assert restored.group_steam_ids["123"] == restored.group_steam_ids["456"] == []

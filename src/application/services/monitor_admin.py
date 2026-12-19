@@ -294,7 +294,7 @@ class MonitorAdminService:
         self._forget_owned_games(steam_id)
         return GroupMutationResult(True, "removed primary monitor and all push routes")
     
-    def promote_players(self, target, expected, *, target_session=None):
+    def promote_players(self, target, expected, *, target_session=None, keep_old=True):
         """Validate the whole selection before changing any ownership."""
         plugin = self._plugin
         changes = {}
@@ -320,14 +320,19 @@ class MonitorAdminService:
         sessions = getattr(plugin, "notify_sessions", {})
         if target_session and sessions.get(target) not in (None, "", target_session):
             raise ValueError("目标群已绑定其他会话")
-        for gid in {target, *changes.values()}:
+        required_sessions = {target, *changes.values()} if keep_old else {target}
+        for gid in required_sessions:
             session = target_session if gid == target and target_session else sessions.get(gid)
             if not is_sendable_group_session(session) or extract_group_session_id(session) != gid:
                 raise ValueError(f"群 {gid} 缺少有效推送会话，请先在群内执行 /steam on")
         if target_session and not sessions.get(target):
             self._remember_notify_session(target, target_session)
         for sid, old in changes.items():
-            self._transfer_primary(old, target, sid, keep_old=True)
+            self._transfer_primary(old, target, sid, keep_old=keep_old)
+            if not self.groups[old]:
+                plugin.running_groups.discard(old)
+        if getattr(plugin, "API_KEY", None):
+            plugin.running_groups.add(target)
         plugin._save_group_steam_ids()
         plugin._save_push_groups()
         plugin._save_persistent_data(force=True)
@@ -341,17 +346,12 @@ class MonitorAdminService:
         routes = plugin.push_groups.setdefault(sid, [])
         self.groups.setdefault(new, []).append(sid)
         self.groups[old] = [player for player in self.groups[old] if player != sid]
-        routes[:] = list(dict.fromkeys(g for g in routes if g != new))
+        routes[:] = list(dict.fromkeys(g for g in routes if g != new and (keep_old or g != old)))
         if keep_old and old not in routes:
             routes.append(old)
         if not routes:
             plugin.push_groups.pop(sid, None)
         self._migrate_state_data(old, new, sid)
-        if keep_old:
-            if not self.groups[old]:
-                plugin.running_groups.discard(old)
-            if getattr(plugin, "API_KEY", None):
-                plugin.running_groups.add(new)
 
     def _has_push_target(self, group_id):
         return any(str(target) == str(group_id)

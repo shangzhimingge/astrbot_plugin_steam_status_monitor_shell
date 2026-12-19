@@ -751,6 +751,9 @@ class WebAdminAPI:
             for sid, owner in expected.items()
         ):
             return error_response("请重新勾选监控玩家", status_code=400)
+        keep_old = data.get("keep_old", True)
+        if not isinstance(keep_old, bool):
+            return error_response("保留原主群选项必须为布尔值", status_code=400)
         session = None
         if "platform" in data:
             from .group_names import group_directory
@@ -767,12 +770,12 @@ class WebAdminAPI:
         added = sum(old != target and target not in self.plugin.push_groups.get(sid, ())
                     for sid, old in expected.items())
         try:
-            changed = self.admin.promote_players(target, expected, target_session=session)
+            changed = self.admin.promote_players(target, expected, target_session=session, keep_old=keep_old)
         except ValueError as exc:
             return error_response(str(exc) + "。本批未切换。", status_code=409)
         if changed:
             self._invalidate_statistics_cache()
-        return json_response({"ok": True, "target": target, "changed": changed, "added": added,
+        return json_response({"ok": True, "target": target, "changed": changed, "added": added, "keep_old": keep_old,
                               "skipped": len(expected) - len(changed)})
 
     async def _api_groups_delete_batch(self, request):
