@@ -619,3 +619,41 @@ async def test_all_players_delete_rejects_changed_routes_and_scope(tmp_path):
     assert (await api._api_groups_delete_batch(request(payload))).status_code == 409
     assert p.group_steam_ids["123"] == [SID] and p.group_steam_ids["456"] == [OTHER]
     assert p.push_groups[SID] == ["456", "789", "999"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["primary", "push"])
+async def test_role_scoped_removal_with_crossed_owners(tmp_path, role):
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    p.monitor_admin.add_player("123", OTHER)
+    payload = {
+        "group_ids": ["123", "456"], "steamids": [SID, OTHER], "role": role,
+        "snapshot": {SID: {"primary": "123", "routes": ["456", "789", "999"]},
+                     OTHER: {"primary": "456", "routes": ["123"]}},
+    }
+    result = json.loads((await WebAdminAPI(p)._api_groups_delete_batch(request(payload))).body)
+    assert result["removed"] == 2
+    restored = Plugin(tmp_path)
+    if role == "push":
+        assert not result["promoted"]
+        assert restored.group_steam_ids["123"] == [SID]
+        assert restored.group_steam_ids["456"] == [OTHER]
+    else:
+        assert result["promoted"] == {SID: "456", OTHER: "123"}
+        assert restored.group_steam_ids["123"] == [OTHER]
+        assert restored.group_steam_ids["456"] == [SID]
+    assert restored.push_groups == {SID: ["789", "999"]}
+
+
+@pytest.mark.asyncio
+async def test_role_filter_invalid_or_stale_does_not_delete(tmp_path):
+    p = deletion_plugin(tmp_path)
+    api = WebAdminAPI(p)
+    payload = {"group_ids": ["123"], "steamids": [SID], "role": "push"}
+    assert (await api._api_groups_delete_batch(request(payload))).status_code == 400
+    payload["snapshot"] = {SID: {"primary": "123", "routes": ["456", "789", "999"]}}
+    assert (await api._api_groups_delete_batch(request(payload))).status_code == 409
+    payload["role"] = "unsupported"
+    assert (await api._api_groups_delete_batch(request(payload))).status_code == 400
+    assert p.group_steam_ids["123"] == [SID] and p.push_groups[SID] == ["456", "789", "999"]

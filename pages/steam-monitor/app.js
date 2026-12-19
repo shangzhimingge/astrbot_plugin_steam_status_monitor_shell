@@ -425,7 +425,7 @@ function monitorPlayerIndex(groups){
   return players;
 }
 
-async function renderGroups(restored=[],restorePlayers=[]){
+async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
   const [gData,bData]=await Promise.all([API.get("/api/groups"),API.get("/api/bindings")]);
   const groups=gData.groups||{};const gids=Object.keys(groups);const binds={}; (bData.bindings||[]).forEach(b=>{if(b.steamid)binds[b.steamid]={qq:b.qq,nickname:b.nickname}});
   const c=document.getElementById("content");
@@ -460,6 +460,13 @@ async function renderGroups(restored=[],restorePlayers=[]){
           <strong id="monitor-scope">全部已监控玩家</strong>
           <span id="player-count" role="status"></span>
         </div>
+        <label class="form-label" for="monitor-role">所选群的监控角色</label>
+        <select class="form-input" id="monitor-role" disabled>
+          <option value="all">全部关系（主监控或分发）</option>
+          <option value="primary">仅主监控群</option>
+          <option value="push">仅分发群</option>
+        </select>
+        <p class="form-help" id="role-help"></p>
         <input class="form-input mt-8" type="search" id="monitor-search" aria-label="搜索监控玩家" placeholder="搜索 Steam 昵称、SteamID 或备注">
         <div class="flex gap-8 mt-8">
           <button class="btn btn-sm" id="check-players">全选匹配玩家</button>
@@ -549,6 +556,9 @@ async function renderGroups(restored=[],restorePlayers=[]){
   const panel=document.getElementById("monitored-panel");
   const playerList=document.getElementById("monitor-players");
   const playerSearch=document.getElementById("monitor-search");
+  const roleFilter=document.getElementById("monitor-role");
+  roleFilter.value=restoreRole;
+  roleFilter.onchange=renderPlayers;
   const removePlayers=document.getElementById("remove-players");
   let selectionKey="",visiblePlayers=[],matching=[];
   function groupLabel(gid){
@@ -613,7 +623,7 @@ async function renderGroups(restored=[],restorePlayers=[]){
     const labels=recipients.map(g=>[g.name,g.id,g.platform].join(" · "));
     const names=ids.map(sid=>players.get(sid).steam||players.get(sid).name||sid);
     if(!await pageConfirm("确认将 "+names.join("、")+" 添加到 "+labels.join("、")+"？已有关系自动跳过，原主监控不变。")||!shareSubmit.isConnected)return;
-    await submitMonitors(shareSubmit,recipients.map(g=>g.session),false,ids,targets());
+    await submitMonitors(shareSubmit,recipients.map(g=>g.session),false,ids,targets(),null,roleFilter.value);
   };
   const routePanel=document.getElementById("route-panel");
   const routeList=document.getElementById("route-list");
@@ -705,7 +715,7 @@ async function renderGroups(restored=[],restorePlayers=[]){
       const r=await API.post("/api/groups/edit-routes",{owners,edits});
       if(!r.ok)throw new Error(r.error||"保存失败");
       if(!routeSave.isConnected)return;
-      await renderGroups(targets(),ids);
+      await renderGroups(targets(),ids,roleFilter.value);
       const summary="分发关系已保存：新增 "+r.added+" 条，移除 "+r.removed+" 条";
       document.getElementById("quick-result").textContent=summary;
       toast(summary);
@@ -770,7 +780,7 @@ async function renderGroups(restored=[],restorePlayers=[]){
       if(!r.ok)throw new Error(r.error||"切换失败");
       const summary="新主监控群："+label+" · 已切换 "+Object.keys(r.changed).length+" 人（含新增 "+r.added+" 人） · 跳过 "+r.skipped+" 人 · "+(keep_old?"原主群已转为分发群":"已移除原主群监控关系");
       if(!promoteButton.isConnected)return;
-      await renderGroups(targets());
+      await renderGroups(targets(),[],roleFilter.value);
       document.getElementById("quick-result").textContent=summary;
       toast(summary);
     }catch(e){result.textContent=e.message;toast(e.message,"error")}
@@ -782,20 +792,32 @@ async function renderGroups(restored=[],restorePlayers=[]){
     renderDestinations();
     document.getElementById("player-count").textContent="匹配 "+matching.length+" / "+visiblePlayers.length+" · 已选 "+checked.size;
     removePlayers.disabled=!checked.size;
-    removePlayers.textContent=(selected.size?"从所选群移除":"停止所有群监控")+" ("+checked.size+" 人)";
+    const action={all:"从所选群移除",primary:"移除所选群的主监控",push:"移除所选群的分发"};
+    removePlayers.textContent=(selected.size?action[roleFilter.value]:"停止所有群监控")+" ("+checked.size+" 人)";
   }
   function renderPlayers(){
     panel.hidden=false;
     document.getElementById("monitor-scope").textContent=selected.size?"所选 "+selected.size+" 个群的监控玩家":"全部已监控玩家";
-    document.getElementById("delete-scope").textContent=selected.size?
+    roleFilter.disabled=!selected.size;
+    if(!selected.size)roleFilter.value="all";
+    const role=roleFilter.value;
+    document.getElementById("role-help").textContent=selected.size?
+      "任一所选群符合角色即可。切换角色会清空玩家勾选。":"勾选上方群聊后可按角色筛选。";
+    document.getElementById("delete-scope").textContent=role==="push"?
+      "仅移除所选群的分发关系，不影响主监控。":role==="primary"?
+      "仅移除所选群的主监控，保留分发群并自动晋升；没有分发群时将停止监控。":selected.size?
       "只移除所选群的关系。删除主监控时由剩余分发群接管。":
       "全部玩家视图：将停止勾选玩家在所有群的监控，并清理其绑定。仅移除部分群，请先在上方勾选群聊。";
-    const key=JSON.stringify(targets().sort());
+    const key=JSON.stringify([role,...targets().sort()]);
     if(selectionKey!==key){
       selectionKey=key;
       checked.clear();
-      playerSearch.value="";
-      visiblePlayers=Array.from(players.values()).filter(p=>!selected.size||selected.has(p.primary)||Array.from(p.routes).some(g=>selected.has(g)));
+      visiblePlayers=Array.from(players.values()).filter(p=>{
+        if(!selected.size)return true;
+        const primary=selected.has(p.primary);
+        const push=Array.from(p.routes).some(g=>selected.has(g));
+        return role==="primary"?primary:role==="push"?push:primary||push;
+      });
       if(restorePlayers.length){
         const restoreSet=new Set(restorePlayers);
         for(const p of visiblePlayers)if(restoreSet.has(p.sid))checked.add(p.sid);
@@ -831,11 +853,12 @@ async function renderGroups(restored=[],restorePlayers=[]){
   document.getElementById("clear-players").onclick=()=>{checked.clear();renderPlayers()};
   removePlayers.onclick=()=>{
     const ids=Array.from(checked);
-    if(selected.size)return submitMonitors(removePlayers,targets(),true,ids);
+    if(selected.size&&roleFilter.value==="all")return submitMonitors(removePlayers,targets(),true,ids);
     const snapshot=Object.fromEntries(ids.map(sid=>{
       const p=players.get(sid);
       return [sid,{primary:p.primary,routes:Array.from(p.routes)}];
     }));
+    if(selected.size)return submitMonitors(removePlayers,targets(),true,ids,[],snapshot,roleFilter.value);
     const groups=Array.from(new Set(Object.values(snapshot).flatMap(p=>[p.primary,...p.routes]).filter(Boolean)));
     return submitMonitors(removePlayers,groups,true,ids,[],snapshot);
   };
@@ -882,6 +905,7 @@ async function renderGroups(restored=[],restorePlayers=[]){
   document.getElementById("clear-groups").onclick=()=>{selected.clear();filterGroups()};
   document.getElementById("all-monitors").onclick=()=>{
     selected.clear();
+    playerSearch.value="";
     filterGroups();
     panel.scrollIntoView({block:"start"});
     playerSearch.focus({preventScroll:true});
@@ -930,31 +954,34 @@ async function renderGroups(restored=[],restorePlayers=[]){
   renderList();if(sel)await renderDetail(sel);
   void loadNames(false);
 }
-async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=[],snapshot=null){
+async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=[],snapshot=null,role="all"){
   const manual=document.getElementById("quick-group").value.trim();
   if(!chosen&&!group_ids.length&&manual)group_ids.push(manual);
   const input=document.getElementById("quick-ids");
   const ids=chosen||[...new Set(input.value.split(/[\s,，;；]+/).filter(Boolean))];
   const result=document.getElementById("quick-result");
   if(!group_ids.length||!ids.length){result.textContent="请选择目标群并填写玩家";return}
+  const globalRemoval=snapshot&&role==="all";
   if(remove){
-    const title=snapshot?
+    const title=role!=="all"?
+      (role==="push"?"仅移除分发关系，主监控不变。":"仅移除主监控，剩余分发群将接管；无分发时停止监控并清理绑定。")+"确认操作？所选群："+group_ids.join("、")+"。玩家："+ids.join("、"):
+      globalRemoval?
       "确认停止以下 "+ids.length+" 位玩家在所有群的监控？将移除主监控、全部分发关系和对应绑定。"+ids.map(sid=>sid+"（主群 "+(snapshot[sid].primary||"无")+"，分发群 "+(snapshot[sid].routes.join("、")||"无")+"）").join("；"):
       "确认从 "+group_ids.length+" 个群移除 "+ids.length+" 个玩家的监控？目标："+group_ids.join("、")+"。玩家："+ids.join("、")+"。删除主监控后由剩余分发群接管；无剩余群时停止监控并清理对应绑定。";
     if(!await pageConfirm(title)||!button.isConnected)return;
   }
-  const controls=button.closest(".card").querySelectorAll("button,input,textarea");
+  const controls=button.closest(".card").querySelectorAll("button,input,textarea,select");
   const enabled=Array.from(controls).filter(el=>!el.disabled);
   enabled.forEach(el=>el.disabled=true);
   try{
     if(remove){
-      const r=await API.post("/api/groups/delete-batch",{group_ids,steamids:ids,...(snapshot?{snapshot}:{})});
+      const r=await API.post("/api/groups/delete-batch",{group_ids,steamids:ids,...(snapshot?{snapshot,role}:{})});
       if(!r.ok)throw new Error(r.error||"删除失败");
-      const lines=[snapshot?"已停止 "+ids.length+" 位玩家的全部监控，移除 "+r.removed+" 条关系":"删除 "+r.removed+" 条 · 不存在跳过 "+r.skipped+" 条"];
-      for(const [gid,c] of Object.entries(r.groups))lines.push("群 "+gid+"：删除 "+c.removed+(snapshot?"":"，跳过 "+c.skipped));
+      const lines=[globalRemoval?"已停止 "+ids.length+" 位玩家的全部监控，移除 "+r.removed+" 条关系":"删除 "+r.removed+" 条 · 跳过 "+r.skipped+" 条"];
+      for(const [gid,c] of Object.entries(r.groups))lines.push("群 "+gid+"：删除 "+c.removed+(globalRemoval?"":"，跳过 "+c.skipped));
       for(const [sid,gid] of Object.entries(r.promoted))lines.push(sid+" → 新主监控群 "+gid);
       if(!button.isConnected)return;
-      if(r.removed)await renderGroups(chosen&&!snapshot?group_ids:[]);
+      if(r.removed)await renderGroups(chosen&&!globalRemoval?group_ids:[],[],role);
       document.getElementById("quick-result").textContent=lines.join("\n");
       return;
     }
@@ -966,7 +993,7 @@ async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=
     const details=Object.entries(r.groups||{}).map(([gid,c])=>"群 "+gid+"：主监控 +"+c.primary+"，分发 +"+c.push+"，跳过 "+c.skipped);
     if(r.inactive?.length)details.push("主监控未启动，请确认 API Key 或在群内执行 /steam on："+r.inactive.join("、"));
     if(!button.isConnected)return;
-    if(r.imported)await renderGroups(restore);
+    if(r.imported)await renderGroups(restore,[],role);
     document.getElementById("quick-result").textContent=[summary,...details,...r.errors].join("\n");
   }catch(e){result.textContent=e.message}finally{enabled.forEach(el=>el.disabled=false)}
 };

@@ -852,8 +852,11 @@ class WebAdminAPI:
                 return error_response(f"群 {gid} 会话冲突，请刷新群列表", status_code=400)
             groups[gid] = session
 
+        role = data.get("role", "all")
+        if role not in ("all", "primary", "push") or (role != "all" and "snapshot" not in data):
+            return error_response("监控角色或确认范围无效", status_code=400)
         if "snapshot" in data:
-            # All-groups removal is explicit. Reject stale confirmations before any mutation.
+            # Validate both global and role-scoped confirmations before any mutation.
             snapshot = data["snapshot"]
             if not isinstance(snapshot, dict) or set(snapshot) != players:
                 return error_response("玩家选择无效，请刷新后重选", status_code=400)
@@ -867,13 +870,16 @@ class WebAdminAPI:
                         and all(isinstance(gid, str) for gid in row["routes"])
                         and set(row["routes"]) == routes and (owner or routes)):
                     return error_response(f"{sid} 的监控关系已变化，请刷新后重新确认。本批未删除。", status_code=409)
+                if ((role == "primary" and owner not in groups)
+                        or (role == "push" and not routes.intersection(groups))):
+                    return error_response("玩家与所选群的角色不匹配，本批未删除", status_code=409)
                 if owner:
                     confirmed_groups.add(owner)
                 confirmed_groups.update(routes)
-            if set(groups) != confirmed_groups:
+            if role == "all" and set(groups) != confirmed_groups:
                 return error_response("群聊范围与确认内容不一致，本批未删除", status_code=409)
 
-        counts, promoted = self.admin.remove_players_from_groups(groups, sorted(players))
+        counts, promoted = self.admin.remove_players_from_groups(groups, sorted(players), role=role)
         removed = sum(row["removed"] for row in counts.values())
         if removed:
             self._invalidate_statistics_cache()
