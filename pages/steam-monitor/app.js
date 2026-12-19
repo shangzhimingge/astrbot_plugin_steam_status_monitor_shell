@@ -414,12 +414,20 @@ async function renderGroups(){
   const [gData,bData]=await Promise.all([API.get("/api/groups"),API.get("/api/bindings")]);
   const groups=gData.groups||{};const gids=Object.keys(groups);const binds={}; (bData.bindings||[]).forEach(b=>{if(b.steamid)binds[b.steamid]={qq:b.qq,nickname:b.nickname}});
   const c=document.getElementById("content");
-  c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">群聊管理</h2><div class="flex gap-8"><span style="color:var(--text-muted)">${gids.length}个群</span><button class="btn btn-sm" onclick="refreshGroupNames()">🔄 刷新群名</button><button class="btn btn-primary btn-sm" onclick="addGroup()">+添加群聊</button></div></div>
+  c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">群聊管理</h2><div class="flex gap-8"><span style="color:var(--text-muted)">${gids.length}个监控群</span><button class="btn btn-sm" onclick="refreshGroupNames()">🔄 刷新群列表</button><button class="btn btn-primary btn-sm" onclick="addGroup()">手动添加空监控组</button></div></div>
     <div class="card mb-20">
       <div class="card-title">快捷添加监控</div>
       <div class="settings-grid">
-        <label>目标群或完整会话<input class="form-input" id="quick-group" list="monitor-targets" placeholder="群号 / 平台:GroupMessage:会话ID"></label>
-        <datalist id="monitor-targets">${gids.map(g=>`<option value="${escapeAttr(g)}"></option>`).join("")}</datalist>
+        <div>
+          <label class="form-label" for="group-search">选择机器人已加入的群</label>
+          <input type="search" class="form-input" id="group-search" placeholder="搜索群名或群号" autocomplete="off">
+          <select class="form-input mt-8" size="5" id="joined-groups" aria-label="匹配的群聊"></select>
+          <p class="form-help" role="status" id="joined-status">正在获取机器人群列表…</p>
+          <details id="manual-target"><summary>手动指定群号或完整会话</summary>
+            <input class="form-input" id="quick-group" list="monitor-targets" placeholder="群号 / 平台:GroupMessage:会话ID">
+            <datalist id="monitor-targets">${gids.map(g=>`<option value="${escapeAttr(g)}"></option>`).join("")}</datalist>
+          </details>
+        </div>
         <label>SteamID、好友码或主页链接<textarea class="form-input" id="quick-ids" rows="2" placeholder="多个用空格、逗号或换行分隔"></textarea></label>
       </div>
       <button class="btn btn-primary mt-8" onclick="quickMonitor(this)">添加监控</button>
@@ -455,6 +463,29 @@ async function renderGroups(){
     Promise.all(ps.map(p=>loadAvatar(p.sid).then(av=>{const el=document.querySelector(`[data-avatar-sid="${CSS.escape(String(p.sid))}"]`);if(el&&av)el.innerHTML=`<img src="${safeImageUrl(av)}" style="width:28px;height:28px;border-radius:6px;background:var(--bg-tertiary)">`})));
   }
   const list=document.getElementById("group-list");
+  const search=document.getElementById("group-search");
+  const picker=document.getElementById("joined-groups");
+  const manual=document.getElementById("quick-group");
+  const status=document.getElementById("joined-status");
+  let directory=[],notice="";
+  function filterGroups(){
+    const query=search.value.trim().toLowerCase();
+    const selected=picker.value;
+    const options=directory.filter(g=>g.id.includes(query)||g.name.toLowerCase().includes(query)).map(g=>{
+      const label=[g.name||"未命名群",g.id,g.platform].join(" · ");
+      const option=new Option(label+(g.conflict?"（已绑定其他平台）":""),g.session);
+      option.disabled=g.conflict;
+      return option;
+    });
+    picker.replaceChildren(...options);
+    picker.value=selected;
+    if(picker.selectedOptions[0]?.disabled)picker.selectedIndex=-1;
+    status.textContent=directory.length?"匹配 "+options.length+" / "+directory.length+" 个群"+notice:
+      notice||"未发现已加入的群，可刷新或手动指定目标。";
+  }
+  search.oninput=filterGroups;
+  picker.onchange=()=>{manual.value="";document.getElementById("manual-target").open=false};
+  manual.oninput=()=>{picker.selectedIndex=-1};
   let version=0;
   async function loadNames(refresh){
     const current=++version;
@@ -462,31 +493,38 @@ async function renderGroups(){
       const r=await API.get(refresh?"/api/groups/names?refresh=1":"/api/groups/names");
       if(!list.isConnected||version!==current)return;
       groupNames=Object.assign(Object.create(null),r.group_names||{});
+      directory=(r.joined_groups||[]).sort((a,b)=>a.name.localeCompare(b.name,"zh-CN"));
+      notice=!r.available_count?"未能获取群列表，请检查机器人连接和平台支持，或手动指定目标。":
+        r.available_count<r.platform_count?"，部分平台未返回群列表。":"";
+      filterGroups();
       const targets=document.getElementById("monitor-targets");
       for(const option of targets.options)option.label=groupNames[option.value]||option.value;
       renderList();
       if(sel)await renderDetail(sel);
-      const count=gids.filter(g=>groupNames[g]).length;
-      if(refresh)toast(count?"已获取 "+count+"/"+gids.length+" 个群名":"未获取到群名，请检查群会话绑定和机器人连接",count?"success":"error");
-    }catch(e){if(refresh)toast("刷新失败: "+e.message,"error")}
+      if(refresh)toast(status.textContent,r.available_count?"success":"error");
+    }catch(e){
+      if(!list.isConnected||version!==current)return;
+      status.textContent="群列表加载失败，请刷新或手动指定目标。";
+      if(refresh)toast("刷新失败: "+e.message,"error");
+    }
   }
   window.refreshGroupNames=()=>loadNames(true);
   renderList();if(sel)await renderDetail(sel);
-  if(gids.length)void loadNames(false);
+  void loadNames(false);
 }
 window.quickMonitor=async button=>{
-  const group_id=document.getElementById("quick-group").value.trim();
+  const picker=document.getElementById("joined-groups");
+  const group_id=picker.value||document.getElementById("quick-group").value.trim();
   const input=document.getElementById("quick-ids");
   const ids=[...new Set(input.value.split(/[\s,，;；]+/).filter(Boolean))];
   const result=document.getElementById("quick-result");
-  if(!group_id||!ids.length){result.textContent="请填写目标群和玩家";return}
+  if(!group_id||!ids.length){result.textContent="请选择目标群并填写玩家";return}
   button.disabled=true;
   try{
     const r=await API.post("/api/groups/import-batch",{group_id,text:ids.join("\n")});
     if(!r.ok)throw new Error(r.error||"添加失败");
     const summary="新增 "+r.imported+" 条"+(r.monitoring?"，当前群监控已开启":"。请确认主群监控、API Key 和推送会话，必要时在群内执行 /steam on");
     if(r.imported)await renderGroups();
-    document.getElementById("quick-group").value=group_id;
     document.getElementById("quick-result").textContent=[summary,...r.errors].join("\n");
   }catch(e){result.textContent=e.message}finally{button.disabled=false}
 };

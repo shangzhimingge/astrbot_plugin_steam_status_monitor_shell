@@ -688,17 +688,17 @@ class WebAdminAPI:
         return json_response({"groups": groups})
 
     async def _api_groups_names(self, request):
-        from .group_names import resolve_names
+        from .group_names import group_directory
 
         refresh = request.query.get("refresh") == "1"
         if refresh:
             self._response_cache.invalidate("group_names")
         sessions = getattr(self.plugin, "notify_sessions", {}) or {}
         routes = tuple((gid, sessions.get(gid)) for gid in self.plugin.group_steam_ids)
-        group_names = await self._response_cache.get_or_create(
-            ("group_names", routes), 60, lambda: resolve_names(self.plugin, refresh)
+        directory = await self._response_cache.get_or_create(
+            ("group_names", routes), 60, lambda: group_directory(self.plugin, refresh)
         )
-        return json_response({"group_names": group_names})
+        return json_response(directory)
 
     async def _api_groups_add(self, request):
         p = self.plugin

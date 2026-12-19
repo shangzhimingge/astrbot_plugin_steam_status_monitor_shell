@@ -51,3 +51,37 @@ async def test_unbound_and_shell_adapter_type():
     assert p.notify_sessions["123"] == ""
     p.context.platform_manager.platform_insts.append(platform)
     assert await resolve_names(p) == {}
+
+
+@pytest.mark.asyncio
+async def test_directory_before_any_monitor_and_refresh():
+    action = AsyncMock(return_value={"data": [
+        {"group_id": 123, "group_name": "新群"}, {"group_id": 123, "group_name": "新群"},
+        {"group_id": "456", "group_name": "新群"}, {"group_id": None},
+    ]})
+    platform = NS(meta=lambda: NS(id="bot"), get_client=lambda: NS(call_action=action))
+    p = plugin({"bot": platform}, {})
+    api = WebAdminAPI(p, admin_service=NS())
+    for query in [{}, {}, {"refresh": "1"}]:
+        data = json.loads((await api._api_groups_names(NS(query=query))).body)
+        assert [g["session"] for g in data["joined_groups"]] == [
+            "bot:GroupMessage:0_123", "bot:GroupMessage:0_456"]
+        assert data["available_count"] == 1
+    assert not p.group_steam_ids and not p.notify_sessions
+    assert action.await_count == 2
+    action.assert_awaited_with("get_group_list", no_cache=True)
+
+
+@pytest.mark.asyncio
+async def test_directory_isolates_accounts_and_reuses_names():
+    from src.presentation.web.group_names import group_directory
+    platforms = {pid: NS(meta=lambda pid=pid: NS(id=pid), get_group_list=AsyncMock(
+        return_value=[NS(group_id="123", group_name=pid)])) for pid in ("one", "two")}
+    platforms["offline"] = NS(meta=lambda: NS(id="offline"), get_group_list=AsyncMock(side_effect=OSError))
+    p = plugin(platforms, {"123": "one:GroupMessage:42_123"})
+    data = await group_directory(p)
+    assert data["group_names"] == {"123": "one"}
+    assert data["available_count"] == 2 and data["platform_count"] == 3
+    groups = {g["platform"]: g for g in data["joined_groups"]}
+    assert groups["one"]["session"] == "one:GroupMessage:42_123"
+    assert not groups["one"]["conflict"] and groups["two"]["conflict"]

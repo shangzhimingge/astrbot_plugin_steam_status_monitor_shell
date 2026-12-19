@@ -2,6 +2,10 @@
 import asyncio
 import inspect
 
+from ...shared.utils.notify_session import (
+    build_group_notify_session, extract_group_session_id, is_valid_group_id,
+)
+
 from ...shared.logging import logger
 
 
@@ -52,9 +56,9 @@ async def _lookup(platform, gid, session, refresh):
     return name.strip() if isinstance(name, str) else None
 
 
-async def resolve_names(plugin, refresh=False):
+async def resolve_names(plugin, refresh=False, known=None):
     sessions = getattr(plugin, "notify_sessions", {}) or {}
-    names = {}
+    names = dict(known or {})
     limit = asyncio.Semaphore(4)
 
     async def resolve(gid):
@@ -70,7 +74,7 @@ async def resolve_names(plugin, refresh=False):
         except Exception as exc:
             logger.debug(f"群 {gid} 名称查询失败：{type(exc).__name__}")
 
-    tasks = [asyncio.create_task(resolve(str(gid))) for gid in plugin.group_steam_ids]
+    tasks = [asyncio.create_task(resolve(str(gid))) for gid in plugin.group_steam_ids if gid not in names]
     if tasks:
         try:
             await asyncio.wait(tasks, timeout=6)
@@ -80,3 +84,71 @@ async def resolve_names(plugin, refresh=False):
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
     return names
+
+
+async def _joined(platform, refresh):
+    direct = getattr(platform, "get_group_list", None)
+    if callable(direct):
+        result = direct()
+    else:
+        getter = getattr(platform, "get_client", None)
+        client = getter() if callable(getter) else getattr(platform, "bot", None)
+        action = getattr(client, "call_action", None)
+        if callable(action):
+            result = action("get_group_list", **({"no_cache": True} if refresh else {}))
+        elif callable(getattr(client, "get_group_list", None)):
+            result = client.get_group_list()
+        else:
+            return None
+    if inspect.isawaitable(result):
+        result = await result
+    if isinstance(result, dict):
+        result = result.get("data")
+    return result if isinstance(result, (list, tuple)) else None
+
+
+async def group_directory(plugin, refresh=False):
+    """Read-only directory: never add groups or change bindings during discovery."""
+    manager = getattr(plugin.context, "platform_manager", None)
+    platforms = list(getattr(manager, "platform_insts", ()) or ())
+    sessions = getattr(plugin, "notify_sessions", {}) or {}
+    joined = {}
+    known = {}
+
+    async def collect(platform):
+        try:
+            pid = str(platform.meta().id)
+            if not pid or ":" in pid:
+                return False
+            groups = await asyncio.wait_for(_joined(platform, refresh), 4)
+            if groups is None:
+                return False
+            for group in groups:
+                def field(key):
+                    return group.get(key) if isinstance(group, dict) else getattr(group, key, None)
+
+                gid = str(field("group_id") or "").strip()
+                if not is_valid_group_id(gid):
+                    continue
+                name = str(field("group_name") or "").strip()
+                bound = sessions.get(gid, "")
+                session = build_group_notify_session(pid, gid)
+                conflict = False
+                if bound:
+                    if _platform(plugin, bound) is platform and extract_group_session_id(bound) == gid:
+                        session = bound
+                    else:
+                        conflict = True
+                if name and not conflict and gid in plugin.group_steam_ids and (bound or len(platforms) == 1):
+                    known[gid] = name
+                joined[pid, gid] = {"id": gid, "name": name, "platform": pid,
+                                    "session": session, "conflict": conflict}
+            return True
+        except Exception as exc:
+            logger.debug(f"平台群列表查询失败：{type(exc).__name__}")
+            return False
+
+    results = await asyncio.gather(*(collect(platform) for platform in platforms))
+    names = await resolve_names(plugin, refresh, known)
+    return {"group_names": names, "joined_groups": list(joined.values()),
+            "platform_count": len(results), "available_count": sum(results)}
