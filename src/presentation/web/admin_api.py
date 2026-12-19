@@ -852,6 +852,27 @@ class WebAdminAPI:
                 return error_response(f"群 {gid} 会话冲突，请刷新群列表", status_code=400)
             groups[gid] = session
 
+        if "snapshot" in data:
+            # All-groups removal is explicit. Reject stale confirmations before any mutation.
+            snapshot = data["snapshot"]
+            if not isinstance(snapshot, dict) or set(snapshot) != players:
+                return error_response("玩家选择无效，请刷新后重选", status_code=400)
+            confirmed_groups = set()
+            for sid in players:
+                owner = self.admin.primary_group_of(sid) or ""
+                routes = {str(gid) for gid in self.plugin.push_groups.get(sid, ())}
+                row = snapshot[sid]
+                if not (isinstance(row, dict) and row.get("primary") == owner
+                        and isinstance(row.get("routes"), list)
+                        and all(isinstance(gid, str) for gid in row["routes"])
+                        and set(row["routes"]) == routes and (owner or routes)):
+                    return error_response(f"{sid} 的监控关系已变化，请刷新后重新确认。本批未删除。", status_code=409)
+                if owner:
+                    confirmed_groups.add(owner)
+                confirmed_groups.update(routes)
+            if set(groups) != confirmed_groups:
+                return error_response("群聊范围与确认内容不一致，本批未删除", status_code=409)
+
         counts, promoted = self.admin.remove_players_from_groups(groups, sorted(players))
         removed = sum(row["removed"] for row in counts.values())
         if removed:

@@ -579,3 +579,43 @@ async def test_edit_routes_reject_stale_batch_before_writing(tmp_path):
     payload["edits"]["789"]["enabled"] = "false"
     assert (await api._api_groups_edit_routes(request(payload))).status_code == 400
     assert p.push_groups[SID] == ["456", "789", "999"] and "555" not in p.notify_sessions
+
+
+@pytest.mark.asyncio
+async def test_all_players_delete_snapshot_only_removes_selected(tmp_path):
+    p = deletion_plugin(tmp_path)
+    third = "76561198123456781"
+    p.monitor_admin.add_player("456", OTHER)
+    p.monitor_admin.add_player("789", third)
+    p.monitor_admin.add_player("123", third)
+    p._bind_data = {"qq": {"sid": SID}, "keep": {"sid": third}}
+    payload = {
+        "group_ids": ["123", "456", "789", "999"], "steamids": [SID, OTHER],
+        "snapshot": {SID: {"primary": "123", "routes": ["999", "456", "789"]},
+                     OTHER: {"primary": "456", "routes": []}},
+    }
+    result = json.loads((await WebAdminAPI(p)._api_groups_delete_batch(request(payload))).body)
+    assert result["removed"] == 5 and not result["promoted"]
+    assert p._bind_data == {"keep": {"sid": third}}
+    restored = Plugin(tmp_path)
+    assert restored.group_steam_ids["789"] == [third]
+    assert restored.push_groups == {third: ["123"]}
+    assert not restored.monitor_admin.primary_group_of(SID)
+    assert not restored.monitor_admin.primary_group_of(OTHER)
+
+
+@pytest.mark.asyncio
+async def test_all_players_delete_rejects_changed_routes_and_scope(tmp_path):
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    api = WebAdminAPI(p)
+    payload = {
+        "group_ids": ["123", "456", "789"], "steamids": [SID, OTHER],
+        "snapshot": {SID: {"primary": "123", "routes": ["456", "789"]},
+                     OTHER: {"primary": "456", "routes": []}},
+    }
+    assert (await api._api_groups_delete_batch(request(payload))).status_code == 409
+    payload["snapshot"][SID]["routes"].append("999")
+    assert (await api._api_groups_delete_batch(request(payload))).status_code == 409
+    assert p.group_steam_ids["123"] == [SID] and p.group_steam_ids["456"] == [OTHER]
+    assert p.push_groups[SID] == ["456", "789", "999"]

@@ -431,10 +431,13 @@ async function renderGroups(restored=[],restorePlayers=[]){
   const c=document.getElementById("content");
   c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">群聊管理</h2><div class="flex gap-8"><span style="color:var(--text-muted)">${gids.length}个监控群</span><button class="btn btn-sm" onclick="refreshGroupNames()">🔄 刷新群列表</button><button class="btn btn-primary btn-sm" onclick="addGroup()">手动添加空监控组</button></div></div>
     <div class="card mb-20">
-      <div class="card-title">批量管理监控</div>
+      <div class="flex-between mb-12">
+        <div class="card-title">批量管理监控</div>
+        <button class="btn btn-sm" id="all-monitors">查看全部监控玩家</button>
+      </div>
       <div class="settings-grid">
         <div>
-          <label class="form-label" for="group-search">选择机器人已加入的群</label>
+          <label class="form-label" for="group-search">选择群聊（不选时显示全部玩家）</label>
           <input type="search" class="form-input" id="group-search" placeholder="搜索群名或群号" autocomplete="off">
           <div class="flex-between mt-8">
             <button type="button" class="btn btn-sm" id="select-matches">全选搜索结果</button>
@@ -454,7 +457,7 @@ async function renderGroups(restored=[],restorePlayers=[]){
       <button class="btn btn-danger mt-8" id="delete-monitors">按输入删除</button>
       <section id="monitored-panel" hidden>
         <div class="flex-between">
-          <strong>所选群的监控玩家</strong>
+          <strong id="monitor-scope">全部已监控玩家</strong>
           <span id="player-count" role="status"></span>
         </div>
         <input class="form-input mt-8" type="search" id="monitor-search" aria-label="搜索监控玩家" placeholder="搜索 Steam 昵称、SteamID 或备注">
@@ -499,7 +502,7 @@ async function renderGroups(restored=[],restorePlayers=[]){
           <div class="flex gap-8 mt-8" id="share-picked" style="flex-wrap:wrap"></div>
           <button class="btn btn-primary mt-8" id="share-submit" disabled>添加到其他群</button>
         </section>
-        <p class="form-help">删除只作用于上方选择的来源群，不影响其他群。主监控被删除后由剩余分发群接管。</p>
+        <p class="form-help" id="delete-scope"></p>
         <button class="btn btn-danger mt-8" id="remove-players" disabled>删除勾选玩家</button>
       </section>
       <p id="quick-result" role="status" style="white-space:pre-line"></p>
@@ -779,17 +782,21 @@ async function renderGroups(restored=[],restorePlayers=[]){
     renderDestinations();
     document.getElementById("player-count").textContent="匹配 "+matching.length+" / "+visiblePlayers.length+" · 已选 "+checked.size;
     removePlayers.disabled=!checked.size;
-    removePlayers.textContent="删除勾选玩家 ("+checked.size+")";
+    removePlayers.textContent=(selected.size?"从所选群移除":"停止所有群监控")+" ("+checked.size+" 人)";
   }
   function renderPlayers(){
-    panel.hidden=!selected.size;
+    panel.hidden=false;
+    document.getElementById("monitor-scope").textContent=selected.size?"所选 "+selected.size+" 个群的监控玩家":"全部已监控玩家";
+    document.getElementById("delete-scope").textContent=selected.size?
+      "只移除所选群的关系。删除主监控时由剩余分发群接管。":
+      "全部玩家视图：将停止勾选玩家在所有群的监控，并清理其绑定。仅移除部分群，请先在上方勾选群聊。";
     const key=JSON.stringify(targets().sort());
     if(selectionKey!==key){
       selectionKey=key;
       checked.clear();
       playerSearch.value="";
-      visiblePlayers=Array.from(players.values()).filter(p=>selected.has(p.primary)||Array.from(p.routes).some(g=>selected.has(g)));
-      if(selected.size&&restorePlayers.length){
+      visiblePlayers=Array.from(players.values()).filter(p=>!selected.size||selected.has(p.primary)||Array.from(p.routes).some(g=>selected.has(g)));
+      if(restorePlayers.length){
         const restoreSet=new Set(restorePlayers);
         for(const p of visiblePlayers)if(restoreSet.has(p.sid))checked.add(p.sid);
         restorePlayers=[];
@@ -816,13 +823,22 @@ async function renderGroups(restored=[],restorePlayers=[]){
       row.append(box,body);
       return row;
     }));
-    if(!matching.length)playerList.textContent=visiblePlayers.length?"没有匹配的玩家":"所选群暂无监控玩家";
+    if(!matching.length)playerList.textContent=visiblePlayers.length?"没有匹配的玩家":selected.size?"所选群暂无监控玩家":"暂无已监控玩家";
     updatePlayerCount();
   }
   playerSearch.oninput=renderPlayers;
   document.getElementById("check-players").onclick=()=>{matching.forEach(p=>checked.add(p.sid));renderPlayers()};
   document.getElementById("clear-players").onclick=()=>{checked.clear();renderPlayers()};
-  removePlayers.onclick=()=>submitMonitors(removePlayers,targets(),true,Array.from(checked));
+  removePlayers.onclick=()=>{
+    const ids=Array.from(checked);
+    if(selected.size)return submitMonitors(removePlayers,targets(),true,ids);
+    const snapshot=Object.fromEntries(ids.map(sid=>{
+      const p=players.get(sid);
+      return [sid,{primary:p.primary,routes:Array.from(p.routes)}];
+    }));
+    const groups=Array.from(new Set(Object.values(snapshot).flatMap(p=>[p.primary,...p.routes]).filter(Boolean)));
+    return submitMonitors(removePlayers,groups,true,ids,[],snapshot);
+  };
   const chips=document.getElementById("selected-groups");
   function choose(g,checked){
     if(!checked){selected.delete(g.id);return}
@@ -864,6 +880,12 @@ async function renderGroups(restored=[],restorePlayers=[]){
     };
   }
   document.getElementById("clear-groups").onclick=()=>{selected.clear();filterGroups()};
+  document.getElementById("all-monitors").onclick=()=>{
+    selected.clear();
+    filterGroups();
+    panel.scrollIntoView({block:"start"});
+    playerSearch.focus({preventScroll:true});
+  };
   search.oninput=filterGroups;
   manual.oninput=()=>{selected.clear();filterGroups()};
   const targets=()=>Array.from(selected.values(),g=>g.session);
@@ -903,18 +925,22 @@ async function renderGroups(restored=[],restorePlayers=[]){
     }
   }
   window.refreshGroupNames=()=>loadNames(true);
+  // All players are already in the local monitor index; don't wait for the bot directory.
+  if(!restored.length)renderPlayers();
   renderList();if(sel)await renderDetail(sel);
   void loadNames(false);
 }
-async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=[]){
+async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=[],snapshot=null){
   const manual=document.getElementById("quick-group").value.trim();
-  if(!group_ids.length&&manual)group_ids.push(manual);
+  if(!chosen&&!group_ids.length&&manual)group_ids.push(manual);
   const input=document.getElementById("quick-ids");
   const ids=chosen||[...new Set(input.value.split(/[\s,，;；]+/).filter(Boolean))];
   const result=document.getElementById("quick-result");
   if(!group_ids.length||!ids.length){result.textContent="请选择目标群并填写玩家";return}
   if(remove){
-    const title="确认从 "+group_ids.length+" 个群移除 "+ids.length+" 个玩家的监控？目标："+group_ids.join("、")+"。玩家："+ids.join("、")+"。删除主监控后由剩余分发群接管；无剩余群时停止监控并清理对应绑定。";
+    const title=snapshot?
+      "确认停止以下 "+ids.length+" 位玩家在所有群的监控？将移除主监控、全部分发关系和对应绑定。"+ids.map(sid=>sid+"（主群 "+(snapshot[sid].primary||"无")+"，分发群 "+(snapshot[sid].routes.join("、")||"无")+"）").join("；"):
+      "确认从 "+group_ids.length+" 个群移除 "+ids.length+" 个玩家的监控？目标："+group_ids.join("、")+"。玩家："+ids.join("、")+"。删除主监控后由剩余分发群接管；无剩余群时停止监控并清理对应绑定。";
     if(!await pageConfirm(title)||!button.isConnected)return;
   }
   const controls=button.closest(".card").querySelectorAll("button,input,textarea");
@@ -922,13 +948,13 @@ async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=
   enabled.forEach(el=>el.disabled=true);
   try{
     if(remove){
-      const r=await API.post("/api/groups/delete-batch",{group_ids,steamids:ids});
+      const r=await API.post("/api/groups/delete-batch",{group_ids,steamids:ids,...(snapshot?{snapshot}:{})});
       if(!r.ok)throw new Error(r.error||"删除失败");
-      const lines=["删除 "+r.removed+" 条 · 不存在跳过 "+r.skipped+" 条"];
-      for(const [gid,c] of Object.entries(r.groups))lines.push("群 "+gid+"：删除 "+c.removed+"，跳过 "+c.skipped);
+      const lines=[snapshot?"已停止 "+ids.length+" 位玩家的全部监控，移除 "+r.removed+" 条关系":"删除 "+r.removed+" 条 · 不存在跳过 "+r.skipped+" 条"];
+      for(const [gid,c] of Object.entries(r.groups))lines.push("群 "+gid+"：删除 "+c.removed+(snapshot?"":"，跳过 "+c.skipped));
       for(const [sid,gid] of Object.entries(r.promoted))lines.push(sid+" → 新主监控群 "+gid);
       if(!button.isConnected)return;
-      if(r.removed)await renderGroups(chosen?group_ids:[]);
+      if(r.removed)await renderGroups(chosen&&!snapshot?group_ids:[]);
       document.getElementById("quick-result").textContent=lines.join("\n");
       return;
     }
