@@ -159,3 +159,50 @@ def test_retry_after_and_large_group(tmp_path):
     p = Plugin(tmp_path)
     assert p.group_steam_ids["123"] == players
     assert p.max_group_size == 25
+
+
+@pytest.mark.asyncio
+async def test_multi_group_routes_skip_and_reload(tmp_path):
+    from src.application.services.notification_tracking import NotificationTrackingMixin
+
+    p = Plugin(tmp_path)
+    p.resolve_steam_input = AsyncMock(side_effect=lambda raw: raw)
+    api = WebAdminAPI(p)
+    sessions = [SESSION, "bot:GroupMessage:0_456", "bot:GroupMessage:0_789"]
+    payload = {"group_ids": [*sessions, SESSION], "text": "\n".join([SID, OTHER, SID])}
+    result = json.loads((await api._api_groups_import_batch(request(payload))).body)
+    assert (result["primary"], result["push"], result["skipped"]) == (2, 4, 0)
+    assert p.resolve_steam_input.await_count == 2
+    new = Plugin(tmp_path)
+    assert new.group_steam_ids == {"123": [SID, OTHER], "456": [], "789": []}
+    assert new.push_groups == {SID: ["456", "789"], OTHER: ["456", "789"]}
+    assert NotificationTrackingMixin._get_notify_sessions(new, "123", SID) == sessions
+    new.resolve_steam_input = p.resolve_steam_input
+    again = await WebAdminAPI(new)._api_groups_import_batch(request(payload))
+    result = json.loads(again.body)
+    assert result["skipped"] == 6 and not result["errors"] and not result["imported"]
+
+
+@pytest.mark.asyncio
+async def test_multi_group_full_first_and_existing_external_primary(tmp_path):
+    p = Plugin(tmp_path)
+    p.max_group_size = 1
+    p.monitor_admin.add_player("123", "76561198123456781")
+    p.monitor_admin.add_player("999", OTHER)
+    p.resolve_steam_input = AsyncMock(side_effect=lambda raw: raw)
+    payload = {"group_ids": [SESSION, "bot:GroupMessage:0_456"], "text": "\n".join([SID, OTHER])}
+    result = json.loads((await WebAdminAPI(p)._api_groups_import_batch(request(payload))).body)
+    assert result["primary"] == 1 and result["push"] == 3
+    assert p.group_steam_ids["456"] == [SID] and p.group_steam_ids["999"] == [OTHER]
+    assert p.push_groups[SID] == ["123"] and set(p.push_groups[OTHER]) == {"123", "456"}
+
+
+@pytest.mark.asyncio
+async def test_multi_group_session_conflict_no_partial_write(tmp_path):
+    p = Plugin(tmp_path)
+    p.resolve_steam_input = AsyncMock(return_value=SID)
+    p.notify_sessions["456"] = "other:GroupMessage:456"
+    payload = {"group_ids": [SESSION, "bot:GroupMessage:0_456"], "text": SID}
+    response = await WebAdminAPI(p)._api_groups_import_batch(request(payload))
+    assert response.status_code == 400
+    assert not p.group_steam_ids and not p.push_groups

@@ -421,7 +421,12 @@ async function renderGroups(){
         <div>
           <label class="form-label" for="group-search">选择机器人已加入的群</label>
           <input type="search" class="form-input" id="group-search" placeholder="搜索群名或群号" autocomplete="off">
-          <select class="form-input mt-8" size="5" id="joined-groups" aria-label="匹配的群聊"></select>
+          <div class="flex-between mt-8">
+            <button type="button" class="btn btn-sm" id="select-matches">全选搜索结果</button>
+            <button type="button" class="btn btn-sm" id="clear-groups">清空已选</button>
+          </div>
+          <div class="form-input mt-8" id="joined-groups" role="group" aria-label="匹配的群聊" style="max-height:190px;overflow:auto"></div>
+          <div id="selected-groups" class="flex gap-8 mt-8" style="flex-wrap:wrap"></div>
           <p class="form-help" role="status" id="joined-status">正在获取机器人群列表…</p>
           <details id="manual-target"><summary>手动指定群号或完整会话</summary>
             <input class="form-input" id="quick-group" list="monitor-targets" placeholder="群号 / 平台:GroupMessage:会话ID">
@@ -468,24 +473,51 @@ async function renderGroups(){
   const manual=document.getElementById("quick-group");
   const status=document.getElementById("joined-status");
   let directory=[],notice="";
+  const selected=new Map();
+  const platformCounts=new Map();
+  const chips=document.getElementById("selected-groups");
+  function choose(g,checked){
+    if(!checked){selected.delete(g.id);return}
+    manual.value="";
+    document.getElementById("manual-target").open=false;
+    selected.set(g.id,g);
+  }
   function filterGroups(){
     const query=search.value.trim().toLowerCase();
-    const selected=picker.value;
-    const options=directory.filter(g=>g.id.includes(query)||g.name.toLowerCase().includes(query)).map(g=>{
-      const label=[g.name||"未命名群",g.id,g.platform].join(" · ");
-      const option=new Option(label+(g.conflict?"（已绑定其他平台）":""),g.session);
-      option.disabled=g.conflict;
-      return option;
-    });
-    picker.replaceChildren(...options);
-    picker.value=selected;
-    if(picker.selectedOptions[0]?.disabled)picker.selectedIndex=-1;
-    status.textContent=directory.length?"匹配 "+options.length+" / "+directory.length+" 个群"+notice:
+    const matches=directory.filter(g=>g.id.includes(query)||g.name.toLowerCase().includes(query));
+    const scroll=picker.scrollTop;
+    picker.replaceChildren(...matches.map(g=>{
+      const row=document.createElement("label");
+      row.className="flex gap-8";
+      row.style.cssText="padding:6px 0;align-items:center;cursor:pointer";
+      const box=document.createElement("input");
+      box.type="checkbox";
+      box.value=g.session;
+      box.checked=selected.get(g.id)?.session===g.session;
+      box.disabled=g.conflict||(selected.has(g.id)&&!box.checked);
+      box.onchange=()=>{choose(g,box.checked);filterGroups()};
+      row.append(box,[g.name||"未命名群",g.id,g.platform].join(" · ")+(box.disabled?"（其他平台已绑定或已选）":""));
+      return row;
+    }));
+    picker.scrollTop=scroll;
+    chips.replaceChildren(...Array.from(selected.values(),g=>{
+      const chip=document.createElement("button");
+      chip.type="button";chip.className="btn btn-sm";
+      chip.textContent=(g.name||"群")+" · "+g.id+" ×";
+      chip.onclick=()=>{choose(g,false);filterGroups()};
+      return chip;
+    }));
+    status.textContent=directory.length?"已选 "+selected.size+" 个群 · 匹配 "+matches.length+" / "+directory.length+notice:
       notice||"未发现已加入的群，可刷新或手动指定目标。";
+    document.getElementById("select-matches").onclick=()=>{
+      for(const g of matches)if(!g.conflict&&!selected.has(g.id)&&platformCounts.get(g.id)===1)choose(g,true);
+      filterGroups();
+    };
   }
+  document.getElementById("clear-groups").onclick=()=>{selected.clear();filterGroups()};
   search.oninput=filterGroups;
-  picker.onchange=()=>{manual.value="";document.getElementById("manual-target").open=false};
-  manual.oninput=()=>{picker.selectedIndex=-1};
+  manual.oninput=()=>{selected.clear();filterGroups()};
+  window.quickMonitor=button=>submitMonitors(button,Array.from(selected.values(),g=>g.session));
   let version=0;
   async function loadNames(refresh){
     const current=++version;
@@ -494,6 +526,12 @@ async function renderGroups(){
       if(!list.isConnected||version!==current)return;
       groupNames=Object.assign(Object.create(null),r.group_names||{});
       directory=(r.joined_groups||[]).sort((a,b)=>a.name.localeCompare(b.name,"zh-CN"));
+      platformCounts.clear();
+      for(const g of directory)if(!g.conflict)platformCounts.set(g.id,(platformCounts.get(g.id)||0)+1);
+      for(const [id,g] of selected){
+        const current=directory.find(x=>!x.conflict&&x.session===g.session);
+        if(current)selected.set(id,current);else selected.delete(id);
+      }
       notice=!r.available_count?"未能获取群列表，请检查机器人连接和平台支持，或手动指定目标。":
         r.available_count<r.platform_count?"，部分平台未返回群列表。":"";
       filterGroups();
@@ -512,20 +550,23 @@ async function renderGroups(){
   renderList();if(sel)await renderDetail(sel);
   void loadNames(false);
 }
-window.quickMonitor=async button=>{
-  const picker=document.getElementById("joined-groups");
-  const group_id=picker.value||document.getElementById("quick-group").value.trim();
+async function submitMonitors(button,group_ids){
+  const manual=document.getElementById("quick-group").value.trim();
+  if(!group_ids.length&&manual)group_ids.push(manual);
   const input=document.getElementById("quick-ids");
   const ids=[...new Set(input.value.split(/[\s,，;；]+/).filter(Boolean))];
   const result=document.getElementById("quick-result");
-  if(!group_id||!ids.length){result.textContent="请选择目标群并填写玩家";return}
+  if(!group_ids.length||!ids.length){result.textContent="请选择目标群并填写玩家";return}
   button.disabled=true;
   try{
-    const r=await API.post("/api/groups/import-batch",{group_id,text:ids.join("\n")});
+    const r=await API.post("/api/groups/import-batch",{group_ids,text:ids.join("\n")});
     if(!r.ok)throw new Error(r.error||"添加失败");
-    const summary="新增 "+r.imported+" 条"+(r.monitoring?"，当前群监控已开启":"。请确认主群监控、API Key 和推送会话，必要时在群内执行 /steam on");
+    const summary="目标群 "+group_ids.length+" 个 · 新增主监控 "+r.primary+" 条 · 新增分发 "+r.push+" 条 · 已有跳过 "+r.skipped+" 条";
+    const details=Object.entries(r.groups||{}).map(([gid,c])=>"群 "+gid+"：主监控 +"+c.primary+"，分发 +"+c.push+"，跳过 "+c.skipped);
+    if(r.inactive?.length)details.push("主监控未启动，请确认 API Key 或在群内执行 /steam on："+r.inactive.join("、"));
+    if(!button.isConnected)return;
     if(r.imported)await renderGroups();
-    document.getElementById("quick-result").textContent=[summary,...r.errors].join("\n");
+    document.getElementById("quick-result").textContent=[summary,...details,...r.errors].join("\n");
   }catch(e){result.textContent=e.message}finally{button.disabled=false}
 };
 window.addGroup=async()=>{const g=await pagePrompt("添加群聊","群号或官方群 OpenID");if(!g)return;const r=await API.post("/api/groups/add-group",{group_id:g});if(r.ok){toast("已添加");navigateTo("groups")}else toast(r.error||"失败","error")};

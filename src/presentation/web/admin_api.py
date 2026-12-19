@@ -795,84 +795,83 @@ class WebAdminAPI:
             data = await request.json()
         except Exception:
             return json_response({"error": "invalid JSON"}, status_code=400)
-        gid = str(data.get("group_id", "")).strip()
-        text = str(data.get("text", ""))
         from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session
-        session = gid if is_sendable_group_session(gid) else ""
-        if session:
-            gid = extract_group_session_id(session)
-            if getattr(p, "notify_sessions", {}).get(gid, session) != session:
-                return error_response("群已绑定其他会话，请确认目标平台", status_code=400)
-        if not is_valid_group_id(gid):
-            return json_response({"error": "group_id required"}, status_code=400)
-        if not text.strip():
-            return json_response({"error": "text is empty"}, status_code=400)
 
-        existing = set(self.admin.groups.get(gid, []))
-        max_size = self.admin.max_group_size
+        raw_targets = data.get("group_ids", [data.get("group_id")])
+        if not isinstance(raw_targets, list) or not raw_targets:
+            return error_response("请选择目标群", status_code=400)
+        targets = {}
+        for raw in raw_targets:
+            target = str(raw or "").strip()
+            session = target if is_sendable_group_session(target) else ""
+            gid = extract_group_session_id(session) if session else target
+            if not is_valid_group_id(gid):
+                return error_response("无效的群号或会话", status_code=400)
+            if gid in targets and targets[gid] != session:
+                return error_response(f"群 {gid} 命中多个会话，请只选一个平台", status_code=400)
+            targets[gid] = session
 
-        imported = []
-        errors = []
-        for i, line in enumerate(text.split("\n")):
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
+        # Resolve each input once before touching any group, including URL aliases.
+        players, errors, seen = {}, [], set()
+        for i, line in enumerate(str(data.get("text") or "").splitlines(), 1):
+            parts = line.split()
+            if not parts or parts[0].startswith("#") or parts[0] in seen:
                 continue
-            parts = stripped.split()
-            raw_sid = parts[0] if parts else ""
-            qq = parts[1] if len(parts) > 1 else ""
-            nickname = parts[2] if len(parts) > 2 else ""
-
-            if not raw_sid:
-                errors.append(f"第{i+1}行: SteamID为空")
-                continue
-
-            # 解析SteamID（支持好友码/URL/链接）
+            seen.add(parts[0])
             try:
-                sid = await p.resolve_steam_input(raw_sid)
+                sid = await p.resolve_steam_input(parts[0])
             except Exception:
-                errors.append(f"第{i+1}行: 解析失败，请检查链接和 API Key")
+                errors.append(f"第{i}行: 解析失败，请检查链接和 API Key")
                 continue
             if not sid or not sid.isdigit() or len(sid) != 17:
-                errors.append(f"第{i+1}行: 无效SteamID - {raw_sid}")
+                errors.append(f"第{i}行: 无效SteamID - {parts[0]}")
                 continue
+            players.setdefault(sid, parts[1:])
+        if not seen:
+            return error_response("请填写玩家", status_code=400)
 
-            # 去重
-            if sid in existing:
-                errors.append(f"第{i+1}行: {sid} 已存在")
-                continue
+        # Recheck after asynchronous resolution. Do not overwrite another account.
+        sessions = getattr(p, "notify_sessions", {}) or {}
+        for gid, session in targets.items():
+            if session and sessions.get(gid, session) != session:
+                return error_response(f"群 {gid} 已绑定其他会话，请确认目标平台", status_code=400)
 
-            primary_exists = any(
-                sid in steam_ids
-                for candidate, steam_ids in self.admin.groups.items()
-                if candidate != gid
-            )
-            if len(existing) >= max_size and not primary_exists:
-                errors.append(f"第{i+1}行: 群已满 (上限{max_size})")
-                continue
+        counts = {gid: {"primary": 0, "push": 0, "skipped": 0} for gid in targets}
+        for sid, binding in players.items():
+            # Try non-full groups first, then let upstream add routes even to full groups.
+            order = sorted(targets, key=lambda g: len(self.admin.groups.get(g, ())) >= self.admin.max_group_size)
+            changed = False
+            for gid in order:
+                result = self.admin.add_player(gid, sid)
+                if result.changed:
+                    kind = "primary" if result.message == "added as primary monitor" else "push"
+                    counts[gid][kind] += 1
+                    changed = True
+                elif result.message in ("already exists", "already push group"):
+                    counts[gid]["skipped"] += 1
+                else:
+                    errors.append(f"群 {gid} · {sid}：{result.message}")
+            if changed and binding:
+                self.admin.set_binding(binding[0], sid, binding[1] if len(binding) > 1 else "*")
 
-            result = self.admin.add_player(gid, sid)
-            if not result.changed:
-                errors.append(f"第{i+1}行: {result.message}")
-                continue
-            if result.message == "added as primary monitor":
-                existing.add(sid)
-            imported.append(sid)
-
-            # 绑定QQ
-            if qq:
-                self.admin.set_binding(str(qq), sid, nickname or "*")
-
+        totals = {key: sum(c[key] for c in counts.values()) for key in ("primary", "push", "skipped")}
+        imported = totals["primary"] + totals["push"]
         if imported:
-            if session:
-                p.notify_sessions[gid] = session
+            for gid, session in targets.items():
+                if session and (counts[gid]["primary"] or counts[gid]["push"]):
+                    p.notify_sessions[gid] = session
+            if totals["push"]:
+                # Persist empty groups created by add_player for distribution-only targets.
+                p._save_group_steam_ids()
+            if any(targets.values()):
                 p._save_notify_session()
             _resume_web_groups(p)
             self._invalidate_statistics_cache()
         return json_response({
-            "ok": True,
-            "monitoring": gid in getattr(p, "running_groups", set()),
-            "imported": len(imported),
-            "errors": errors,
+            "ok": True, "imported": imported, "errors": errors, "groups": counts, **totals,
+            "monitoring": next(iter(targets)) in getattr(p, "running_groups", set()),
+            "inactive": [gid for gid, c in counts.items()
+                         if c["primary"] and gid not in getattr(p, "running_groups", set())],
         })
 
     async def _api_group_players(self, request):
