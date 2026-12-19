@@ -300,3 +300,5 @@ textarea.form-input { resize:vertical; min-height:80px; }
   .heatmap-activity-card .heatmap-activity-chart { height:340px; }
   .heatmap-activity-toggle { width:100%; align-self:stretch; }
 }
+
+#page-dialog-title { max-height:45vh; overflow:auto; overflow-wrap:anywhere; }

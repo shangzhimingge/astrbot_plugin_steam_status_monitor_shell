@@ -416,7 +416,7 @@ async function renderGroups(){
   const c=document.getElementById("content");
   c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">群聊管理</h2><div class="flex gap-8"><span style="color:var(--text-muted)">${gids.length}个监控群</span><button class="btn btn-sm" onclick="refreshGroupNames()">🔄 刷新群列表</button><button class="btn btn-primary btn-sm" onclick="addGroup()">手动添加空监控组</button></div></div>
     <div class="card mb-20">
-      <div class="card-title">快捷添加监控</div>
+      <div class="card-title">批量管理监控</div>
       <div class="settings-grid">
         <div>
           <label class="form-label" for="group-search">选择机器人已加入的群</label>
@@ -436,6 +436,7 @@ async function renderGroups(){
         <label>SteamID、好友码或主页链接<textarea class="form-input" id="quick-ids" rows="2" placeholder="多个用空格、逗号或换行分隔"></textarea></label>
       </div>
       <button class="btn btn-primary mt-8" onclick="quickMonitor(this)">添加监控</button>
+      <button class="btn btn-danger mt-8" id="delete-monitors">批量删除监控</button>
       <p id="quick-result" role="status" style="white-space:pre-line"></p>
     </div>
     <div class="groups-layout"><div class="card" id="group-list"></div><div class="card" id="group-detail"><div class="empty-state">选择一个群</div></div></div>
@@ -517,7 +518,9 @@ async function renderGroups(){
   document.getElementById("clear-groups").onclick=()=>{selected.clear();filterGroups()};
   search.oninput=filterGroups;
   manual.oninput=()=>{selected.clear();filterGroups()};
-  window.quickMonitor=button=>submitMonitors(button,Array.from(selected.values(),g=>g.session));
+  const targets=()=>Array.from(selected.values(),g=>g.session);
+  window.quickMonitor=button=>submitMonitors(button,targets());
+  document.getElementById("delete-monitors").onclick=event=>submitMonitors(event.currentTarget,targets(),true);
   let version=0;
   async function loadNames(refresh){
     const current=++version;
@@ -550,15 +553,32 @@ async function renderGroups(){
   renderList();if(sel)await renderDetail(sel);
   void loadNames(false);
 }
-async function submitMonitors(button,group_ids){
+async function submitMonitors(button,group_ids,remove=false){
   const manual=document.getElementById("quick-group").value.trim();
   if(!group_ids.length&&manual)group_ids.push(manual);
   const input=document.getElementById("quick-ids");
   const ids=[...new Set(input.value.split(/[\s,，;；]+/).filter(Boolean))];
   const result=document.getElementById("quick-result");
   if(!group_ids.length||!ids.length){result.textContent="请选择目标群并填写玩家";return}
-  button.disabled=true;
+  if(remove){
+    const title="确认从 "+group_ids.length+" 个群移除 "+ids.length+" 个玩家的监控？目标："+group_ids.join("、")+"。玩家："+ids.join("、")+"。删除主监控后由剩余分发群接管；无剩余群时停止监控并清理对应绑定。";
+    if(!await pageConfirm(title)||!button.isConnected)return;
+  }
+  const controls=button.parentElement.querySelectorAll("button,input,textarea");
+  const enabled=Array.from(controls).filter(el=>!el.disabled);
+  enabled.forEach(el=>el.disabled=true);
   try{
+    if(remove){
+      const r=await API.post("/api/groups/delete-batch",{group_ids,steamids:ids});
+      if(!r.ok)throw new Error(r.error||"删除失败");
+      const lines=["删除 "+r.removed+" 条 · 不存在跳过 "+r.skipped+" 条"];
+      for(const [gid,c] of Object.entries(r.groups))lines.push("群 "+gid+"：删除 "+c.removed+"，跳过 "+c.skipped);
+      for(const [sid,gid] of Object.entries(r.promoted))lines.push(sid+" → 新主监控群 "+gid);
+      if(!button.isConnected)return;
+      if(r.removed)await renderGroups();
+      document.getElementById("quick-result").textContent=lines.join("\n");
+      return;
+    }
     const r=await API.post("/api/groups/import-batch",{group_ids,text:ids.join("\n")});
     if(!r.ok)throw new Error(r.error||"添加失败");
     const summary="目标群 "+group_ids.length+" 个 · 新增主监控 "+r.primary+" 条 · 新增分发 "+r.push+" 条 · 已有跳过 "+r.skipped+" 条";
@@ -567,10 +587,10 @@ async function submitMonitors(button,group_ids){
     if(!button.isConnected)return;
     if(r.imported)await renderGroups();
     document.getElementById("quick-result").textContent=[summary,...details,...r.errors].join("\n");
-  }catch(e){result.textContent=e.message}finally{button.disabled=false}
+  }catch(e){result.textContent=e.message}finally{enabled.forEach(el=>el.disabled=false)}
 };
 window.addGroup=async()=>{const g=await pagePrompt("添加群聊","群号或官方群 OpenID");if(!g)return;const r=await API.post("/api/groups/add-group",{group_id:g});if(r.ok){toast("已添加");navigateTo("groups")}else toast(r.error||"失败","error")};
-window.delGroup=async gid=>{if(!await pageConfirm(`删除群 ${gid}？`))return;const r=await API.post("/api/groups/delete-group",{group_id:gid});if(r.ok){toast("已删除");navigateTo("groups")}else toast(r.error||"失败","error")};
+window.delGroup=async gid=>{if(!await pageConfirm(`删除群 ${gid} 的所有监控？仍有分发群的玩家将自动转移主监控。`))return;const r=await API.post("/api/groups/delete-group",{group_id:gid});if(r.ok){toast("已删除");navigateTo("groups")}else toast(r.error||"失败","error")};
 window.showAddSIDModal=gid=>{document.getElementById("addsid-title").textContent=`向群 ${gid} 添加玩家`;document.getElementById("addsid-sid").value="";document.getElementById("addsid-qq").value="";document.getElementById("addsid-nick").value="";const btn=document.getElementById("addsid-confirm");const newBtn=btn.cloneNode(true);btn.parentNode.replaceChild(newBtn,btn);newBtn.onclick=async()=>{const s=document.getElementById("addsid-sid").value,q=document.getElementById("addsid-qq").value,n=document.getElementById("addsid-nick").value;if(!s){toast("请输入SteamID","error");return}const r=await API.post("/api/groups/add",{group_id:gid,steamid:s,qq:q,nickname:n});if(r.ok){toast("添加成功");document.getElementById("addsid-modal").classList.remove("show");navigateTo("groups")}else toast(r.error||"失败","error")};document.getElementById("addsid-modal").classList.add("show")};
 window.removeSteamID=async(gid,sid,name)=>{if(!await pageConfirm(`从群 ${gid} 删除 ${name}？`))return;const r=await API.post("/api/groups/delete",{group_id:gid,steamid:sid});if(r.ok){toast("已删除");navigateTo("groups")}else toast(r.error||"失败","error")};
 window.showBatchModal=gid=>{document.getElementById("batch-text").value="";document.getElementById("batch-result").innerHTML="";const textarea=document.getElementById("batch-text");textarea.dataset.gid=gid;document.getElementById("batch-modal").classList.add("show")};

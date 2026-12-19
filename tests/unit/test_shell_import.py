@@ -206,3 +206,80 @@ async def test_multi_group_session_conflict_no_partial_write(tmp_path):
     response = await WebAdminAPI(p)._api_groups_import_batch(request(payload))
     assert response.status_code == 400
     assert not p.group_steam_ids and not p.push_groups
+
+
+def deletion_plugin(tmp_path):
+    p = Plugin(tmp_path)
+    p.resolve_steam_input = AsyncMock(side_effect=lambda raw: raw)
+    p.API_KEY = "test"
+    p._save_persistent_data = Mock()
+    p._save_group_switches = Mock()
+    p.session_service = Mock()
+    p._bind_data = {}
+    p._save_bind_data = Mock()
+    p.notify_sessions = {gid: "bot:GroupMessage:0_" + gid for gid in ("123", "456", "789", "999")}
+    p._save_notify_session()
+    for gid in p.notify_sessions:
+        p.monitor_admin.add_player(gid, SID)
+    p.running_groups = {"123", "456"}
+    return p
+
+
+@pytest.mark.asyncio
+async def test_batch_delete_promotes_only_survivors_and_persists(tmp_path):
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    p.group_last_states["123"] = {SID: {"gameid": "42"}}
+    p.next_poll_time["123"] = {SID: 17}
+    payload = {"group_ids": [p.notify_sessions["123"], "456", "456"], "steamids": [SID, OTHER, SID]}
+    api = WebAdminAPI(p)
+    data = json.loads((await api._api_groups_delete_batch(request(payload))).body)
+    assert data["removed"] == 3 and data["skipped"] == 1
+    assert data["promoted"] == {SID: "789"}
+    assert p.next_poll_time["789"][SID] == 17 and p.group_last_states["789"][SID]["gameid"] == "42"
+    assert "789" in p.running_groups and "123" not in p.running_groups
+    p.session_service.discard_player.assert_called_once_with(OTHER)
+    restored = Plugin(tmp_path)
+    assert restored.group_steam_ids == {"789": [SID], "999": []}
+    assert restored.push_groups == {SID: ["999"]}
+    assert "999" in restored.notify_sessions
+    again = json.loads((await api._api_groups_delete_batch(request(payload))).body)
+    assert again["removed"] == 0 and again["skipped"] == 4
+
+
+@pytest.mark.asyncio
+async def test_batch_delete_conflict_invalid_and_all_targets(tmp_path):
+    p = deletion_plugin(tmp_path)
+    api = WebAdminAPI(p)
+    for groups, ids in [(["123", "wrong:GroupMessage:456"], [SID]), (["123"], [SID, "bad"]), ([], [SID])]:
+        result = await api._api_groups_delete_batch(request({"group_ids": groups, "steamids": ids}))
+        assert result.status_code == 400 and p.group_steam_ids["123"] == [SID]
+    result = await api._api_groups_delete_batch(request({"group_ids": list(p.notify_sessions), "steamids": [SID]}))
+    assert json.loads(result.body)["removed"] == 4
+    assert not p.push_groups and not p.monitor_admin.primary_group_of(SID)
+    assert "999" in p.notify_sessions
+    p.session_service.discard_player.assert_called_once_with(SID)
+
+
+@pytest.mark.asyncio
+async def test_web_whole_group_promotes_and_preserves_other_routes(tmp_path):
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("999", OTHER)
+    p.monitor_admin.add_player("123", OTHER)
+    api = WebAdminAPI(p)
+    result = await api._api_groups_delete_group(request({"group_id": "123"}))
+    assert json.loads(result.body)["promoted"] == {SID: "456"}
+    assert p.group_steam_ids["999"] == [OTHER] and "123" not in p.group_steam_ids
+    assert p.push_groups == {SID: ["789", "999"]}
+    assert Plugin(tmp_path).group_steam_ids["456"] == [SID]
+
+
+@pytest.mark.asyncio
+async def test_batch_delete_primary_keeps_group_receiving_another_player(tmp_path):
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("999", OTHER)
+    p.monitor_admin.add_player("123", OTHER)
+    api = WebAdminAPI(p)
+    await api._api_groups_delete_batch(request({"group_ids": ["123"], "steamids": [SID]}))
+    assert "123" in p.notify_sessions and p.group_steam_ids["123"] == []
+    assert p.push_groups[OTHER] == ["123"]

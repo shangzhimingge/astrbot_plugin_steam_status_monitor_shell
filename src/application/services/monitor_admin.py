@@ -193,6 +193,29 @@ class MonitorAdminService:
         self._plugin._save_bind_data()
         return True
 
+    def remove_players_from_groups(self, group_ids, steam_ids):
+        """Remove selected routes first, so only surviving groups can be promoted."""
+        counts = {gid: {"removed": 0, "skipped": 0} for gid in group_ids}
+        promoted = {}
+        primaries = {}
+        # A group may own one player and relay another. Remove all selected
+        # routes before evaluating whether an emptied owner still needs its session.
+        for sid in dict.fromkeys(steam_ids):
+            primary = self.primary_group_of(sid)
+            for gid in counts:
+                if gid == primary:
+                    primaries[sid] = gid
+                    continue
+                result = self.remove_player(gid, sid)
+                counts[gid]["removed" if result.changed else "skipped"] += 1
+        for sid, gid in primaries.items():
+            result = self.remove_player(gid, sid)
+            counts[gid]["removed" if result.changed else "skipped"] += 1
+            successor = self.primary_group_of(sid)
+            if result.changed and successor:
+                promoted[sid] = successor
+        return counts, promoted
+
     def remove_player(self, group_id: str, steam_id: str) -> GroupMutationResult:
         """删除当前群关系：分发群只移除自身路由，主群删除时若有分发路由则晋升其一为新主群。"""
         push_groups = getattr(self._plugin, "push_groups", {}) or {}
@@ -233,7 +256,7 @@ class MonitorAdminService:
             
             # 2.3 清理原主群记录
             self.groups[group_id] = [sid for sid in self.groups[group_id] if sid != steam_id]
-            if not self.groups[group_id]:
+            if not self.groups[group_id] and not self._has_push_target(group_id):
                 del self.groups[group_id]
                 # 原主群已空，停止该群的监控轮询
                 running_groups = getattr(self._plugin, 'running_groups', set())
@@ -257,8 +280,10 @@ class MonitorAdminService:
         
         # 场景3: 无分发路由群 - 完全删除
         for owner, owner_ids in list(self.groups.items()):
+            if steam_id not in owner_ids:
+                continue
             self.groups[owner] = [sid for sid in owner_ids if sid != steam_id]
-            if not self.groups[owner]:
+            if not self.groups[owner] and not self._has_push_target(owner):
                 del self.groups[owner]
                 # 群已空，停止该群的监控轮询
                 running_groups = getattr(self._plugin, 'running_groups', set())
@@ -278,6 +303,11 @@ class MonitorAdminService:
         self._forget_owned_games(steam_id)
         return GroupMutationResult(True, "removed primary monitor and all push routes")
     
+    def _has_push_target(self, group_id):
+        return any(str(target) == str(group_id)
+                   for targets in (getattr(self._plugin, "push_groups", {}) or {}).values()
+                   for target in targets)
+
     def _select_promotion_candidate(self, targets: list) -> str:
         """从分发路由群中选择晋升候选。优先选择已启用监控的群，否则返回第一个。"""
         running_groups = getattr(self._plugin, 'running_groups', set())

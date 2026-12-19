@@ -202,6 +202,7 @@ class WebAdminAPI:
         r("GET", "/groups/names", self._api_groups_names)
         r("POST", "/groups/add", self._api_groups_add)
         r("POST", "/groups/delete", self._api_groups_delete)
+        r("POST", "/groups/delete-batch", self._api_groups_delete_batch)
         r("POST", "/groups/add-group", self._api_groups_add_group)
         r("POST", "/groups/delete-group", self._api_groups_delete_group)
         r("POST", "/groups/import-batch", self._api_groups_import_batch)
@@ -734,6 +735,50 @@ class WebAdminAPI:
         self._invalidate_statistics_cache()
         return json_response({"ok": True, "message": result.message})
 
+    async def _api_groups_delete_batch(self, request):
+        from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session
+        try:
+            data = await request.json()
+        except Exception:
+            return error_response("无效请求", status_code=400)
+        if not isinstance(data, dict):
+            return error_response("无效请求", status_code=400)
+        targets, inputs = data.get("group_ids"), data.get("steamids")
+        if not all(isinstance(items, list) and items and all(
+                isinstance(x, str) and x.strip() for x in items) for items in (targets, inputs)):
+            return error_response("请明确指定目标群和监控 ID", status_code=400)
+        players = set()
+        for raw in dict.fromkeys(x.strip() for x in inputs):
+            try:
+                sid = await self.plugin.resolve_steam_input(raw)
+            except Exception:
+                sid = None
+            if not sid or not sid.isdigit() or len(sid) != 17:
+                return error_response(f"无法解析玩家 {raw}，本批未删除", status_code=400)
+            players.add(sid)
+
+        sessions = getattr(self.plugin, "notify_sessions", {}) or {}
+        groups = {}
+        for raw in targets:
+            target = raw.strip()
+            session = target if is_sendable_group_session(target) else ""
+            gid = extract_group_session_id(session) if session else target
+            if not is_valid_group_id(gid):
+                return error_response("目标群无效，本批未删除", status_code=400)
+            if groups.get(gid, session) != session or (session and sessions.get(gid, session) != session):
+                return error_response(f"群 {gid} 会话冲突，请刷新群列表", status_code=400)
+            groups[gid] = session
+
+        counts, promoted = self.admin.remove_players_from_groups(groups, sorted(players))
+        removed = sum(row["removed"] for row in counts.values())
+        if removed:
+            self._invalidate_statistics_cache()
+            if promoted:
+                _resume_web_groups(self.plugin)
+        return json_response({"ok": True, "removed": removed, "groups": counts,
+                              "skipped": len(players) * len(groups) - removed,
+                              "promoted": promoted})
+
     async def _api_groups_delete(self, request):
         p = self.plugin
         try:
@@ -754,6 +799,7 @@ class WebAdminAPI:
                 status_code=404,
             )
         self._invalidate_statistics_cache()
+        _resume_web_groups(p)
         return json_response({"ok": True, "message": result.message})
 
     async def _api_groups_add_group(self, request):
@@ -784,9 +830,16 @@ class WebAdminAPI:
         gid = str(data.get("group_id", "")).strip()
         if not gid:
             return json_response({"error": "invalid group_id"}, status_code=400)
+        # Whole-group cleanup otherwise drops all downstream subscriptions.
+        routed = [sid for sid in self.admin.groups.get(gid, []) if p.push_groups.get(sid)]
+        _, promoted = self.admin.remove_players_from_groups([gid], routed)
+        if promoted:
+            self.admin.groups.setdefault(gid, [])  # still run the upstream group cleanup
         if self.admin.remove_group(gid).changed:
             self._invalidate_statistics_cache()
-        return json_response({"ok": True})
+        if promoted:
+            _resume_web_groups(p)
+        return json_response({"ok": True, "promoted": promoted})
 
     async def _api_groups_import_batch(self, request):
         """批量导入：每行 steamid/链接 [qq] [备注]，空格分隔"""
