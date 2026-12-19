@@ -410,7 +410,22 @@ async function renderPlayerHeatmap(sid){
 
 // ====== Groups ======
 
-async function renderGroups(){
+function monitorPlayerIndex(groups){
+  const players=new Map();
+  for(const [gid,rows] of Object.entries(groups)){
+    for(const row of rows){
+      const sid=String(row.sid);
+      if(!players.has(sid))players.set(sid,{sid,name:row.name||sid,steam:"",primary:"",routes:new Set()});
+      const player=players.get(sid);
+      if(row.is_push_group)player.routes.add(gid);
+      else player.primary=gid;
+      if(row.steam_name)player.steam=row.steam_name;
+    }
+  }
+  return players;
+}
+
+async function renderGroups(restored=[]){
   const [gData,bData]=await Promise.all([API.get("/api/groups"),API.get("/api/bindings")]);
   const groups=gData.groups||{};const gids=Object.keys(groups);const binds={}; (bData.bindings||[]).forEach(b=>{if(b.steamid)binds[b.steamid]={qq:b.qq,nickname:b.nickname}});
   const c=document.getElementById("content");
@@ -436,7 +451,21 @@ async function renderGroups(){
         <label>SteamID、好友码或主页链接<textarea class="form-input" id="quick-ids" rows="2" placeholder="多个用空格、逗号或换行分隔"></textarea></label>
       </div>
       <button class="btn btn-primary mt-8" onclick="quickMonitor(this)">添加监控</button>
-      <button class="btn btn-danger mt-8" id="delete-monitors">批量删除监控</button>
+      <button class="btn btn-danger mt-8" id="delete-monitors">按输入删除</button>
+      <section id="monitored-panel" hidden>
+        <div class="flex-between">
+          <strong>所选群的监控玩家</strong>
+          <span id="player-count" role="status"></span>
+        </div>
+        <input class="form-input mt-8" type="search" id="monitor-search" aria-label="搜索监控玩家" placeholder="搜索 Steam 昵称、SteamID 或备注">
+        <div class="flex gap-8 mt-8">
+          <button class="btn btn-sm" id="check-players">全选匹配玩家</button>
+          <button class="btn btn-sm" id="clear-players">清空勾选</button>
+        </div>
+        <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
+        <p class="form-help">仅删除目标群内的监控或分发。未选群保留，主监控被删除后由剩余分发群接管。</p>
+        <button class="btn btn-danger mt-8" id="remove-players" disabled>删除勾选玩家</button>
+      </section>
       <p id="quick-result" role="status" style="white-space:pre-line"></p>
     </div>
     <div class="groups-layout"><div class="card" id="group-list"></div><div class="card" id="group-detail"><div class="empty-state">选择一个群</div></div></div>
@@ -476,6 +505,59 @@ async function renderGroups(){
   let directory=[],notice="";
   const selected=new Map();
   const platformCounts=new Map();
+  const players=monitorPlayerIndex(groups);
+  const checked=new Set();
+  const panel=document.getElementById("monitored-panel");
+  const playerList=document.getElementById("monitor-players");
+  const playerSearch=document.getElementById("monitor-search");
+  const removePlayers=document.getElementById("remove-players");
+  let selectionKey="",visiblePlayers=[],matching=[];
+  function groupLabel(gid){
+    const name=groupNames[gid]||selected.get(gid)?.name;
+    return (name?name+" ("+gid+")":gid)+(selected.has(gid)?" [已选]":"");
+  }
+  function updatePlayerCount(){
+    document.getElementById("player-count").textContent="匹配 "+matching.length+" / "+visiblePlayers.length+" · 已选 "+checked.size;
+    removePlayers.disabled=!checked.size;
+    removePlayers.textContent="删除勾选玩家 ("+checked.size+")";
+  }
+  function renderPlayers(){
+    panel.hidden=!selected.size;
+    const key=JSON.stringify(targets().sort());
+    if(selectionKey!==key){
+      selectionKey=key;
+      checked.clear();
+      playerSearch.value="";
+      visiblePlayers=Array.from(players.values()).filter(p=>selected.has(p.primary)||Array.from(p.routes).some(g=>selected.has(g)));
+    }
+    const query=playerSearch.value.trim().toLowerCase();
+    matching=visiblePlayers.filter(p=>[p.steam,p.name,p.sid].some(v=>String(v).toLowerCase().includes(query)));
+    playerList.replaceChildren(...matching.map(p=>{
+      const row=document.createElement("label");
+      row.className="monitor-player";
+      const box=document.createElement("input");
+      box.type="checkbox";box.value=p.sid;box.checked=checked.has(p.sid);
+      box.onchange=()=>{if(box.checked)checked.add(p.sid);else checked.delete(p.sid);updatePlayerCount()};
+      const body=document.createElement("span");
+      const title=document.createElement("strong");
+      const note=p.name!==p.sid&&p.name!==p.steam?" · 备注 "+p.name:"";
+      title.textContent=(p.steam||"昵称待同步")+" · "+p.sid+note;
+      body.append(title);
+      for(const text of ["主监控群："+(p.primary?groupLabel(p.primary):"未知"),
+                         "分发群："+(Array.from(p.routes,groupLabel).join("、")||"无")]){
+        const line=document.createElement("span");
+        line.textContent=text;body.append(line);
+      }
+      row.append(box,body);
+      return row;
+    }));
+    if(!matching.length)playerList.textContent=visiblePlayers.length?"没有匹配的玩家":"所选群暂无监控玩家";
+    updatePlayerCount();
+  }
+  playerSearch.oninput=renderPlayers;
+  document.getElementById("check-players").onclick=()=>{matching.forEach(p=>checked.add(p.sid));renderPlayers()};
+  document.getElementById("clear-players").onclick=()=>{checked.clear();renderPlayers()};
+  removePlayers.onclick=()=>submitMonitors(removePlayers,targets(),true,Array.from(checked));
   const chips=document.getElementById("selected-groups");
   function choose(g,checked){
     if(!checked){selected.delete(g.id);return}
@@ -508,6 +590,7 @@ async function renderGroups(){
       chip.onclick=()=>{choose(g,false);filterGroups()};
       return chip;
     }));
+    renderPlayers();
     status.textContent=directory.length?"已选 "+selected.size+" 个群 · 匹配 "+matches.length+" / "+directory.length+notice:
       notice||"未发现已加入的群，可刷新或手动指定目标。";
     document.getElementById("select-matches").onclick=()=>{
@@ -529,6 +612,11 @@ async function renderGroups(){
       if(!list.isConnected||version!==current)return;
       groupNames=Object.assign(Object.create(null),r.group_names||{});
       directory=(r.joined_groups||[]).sort((a,b)=>a.name.localeCompare(b.name,"zh-CN"));
+      for(const session of restored){
+        const g=directory.find(x=>x.session===session&&!x.conflict);
+        if(g)selected.set(g.id,g);
+      }
+      restored=[];
       platformCounts.clear();
       for(const g of directory)if(!g.conflict)platformCounts.set(g.id,(platformCounts.get(g.id)||0)+1);
       for(const [id,g] of selected){
@@ -553,18 +641,18 @@ async function renderGroups(){
   renderList();if(sel)await renderDetail(sel);
   void loadNames(false);
 }
-async function submitMonitors(button,group_ids,remove=false){
+async function submitMonitors(button,group_ids,remove=false,chosen=null){
   const manual=document.getElementById("quick-group").value.trim();
   if(!group_ids.length&&manual)group_ids.push(manual);
   const input=document.getElementById("quick-ids");
-  const ids=[...new Set(input.value.split(/[\s,，;；]+/).filter(Boolean))];
+  const ids=chosen||[...new Set(input.value.split(/[\s,，;；]+/).filter(Boolean))];
   const result=document.getElementById("quick-result");
   if(!group_ids.length||!ids.length){result.textContent="请选择目标群并填写玩家";return}
   if(remove){
     const title="确认从 "+group_ids.length+" 个群移除 "+ids.length+" 个玩家的监控？目标："+group_ids.join("、")+"。玩家："+ids.join("、")+"。删除主监控后由剩余分发群接管；无剩余群时停止监控并清理对应绑定。";
     if(!await pageConfirm(title)||!button.isConnected)return;
   }
-  const controls=button.parentElement.querySelectorAll("button,input,textarea");
+  const controls=button.closest(".card").querySelectorAll("button,input,textarea");
   const enabled=Array.from(controls).filter(el=>!el.disabled);
   enabled.forEach(el=>el.disabled=true);
   try{
@@ -575,7 +663,7 @@ async function submitMonitors(button,group_ids,remove=false){
       for(const [gid,c] of Object.entries(r.groups))lines.push("群 "+gid+"：删除 "+c.removed+"，跳过 "+c.skipped);
       for(const [sid,gid] of Object.entries(r.promoted))lines.push(sid+" → 新主监控群 "+gid);
       if(!button.isConnected)return;
-      if(r.removed)await renderGroups();
+      if(r.removed)await renderGroups(chosen?group_ids:[]);
       document.getElementById("quick-result").textContent=lines.join("\n");
       return;
     }

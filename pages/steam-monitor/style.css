@@ -302,3 +302,13 @@ textarea.form-input { resize:vertical; min-height:80px; }
 }
 
 #page-dialog-title { max-height:45vh; overflow:auto; overflow-wrap:anywhere; }
+
+#monitored-panel { border-top:1px solid var(--border-color); margin-top:18px; padding-top:16px; }
+#player-count { color:var(--text-muted); font-size:12px; }
+#monitor-players { max-height:340px; overflow:auto; }
+.monitor-player { display:flex; gap:12px; padding:12px; align-items:flex-start; cursor:pointer; border-bottom:1px solid var(--border-color); }
+.monitor-player:hover, .monitor-player:has(input:checked) { background:rgba(90,169,214,.1); }
+.monitor-player input { margin-top:4px; accent-color:var(--accent); }
+.monitor-player > span { display:grid; gap:4px; overflow-wrap:anywhere; min-width:0; }
+.monitor-player span span { font-size:13px; color:var(--text-muted); }
+#remove-players:disabled { opacity:.45; cursor:not-allowed; }

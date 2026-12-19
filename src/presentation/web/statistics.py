@@ -121,15 +121,19 @@ def build_groups(plugin):
     groups = getattr(plugin, "group_steam_ids", {}) or {}
     push_groups = getattr(plugin, "push_groups", {}) or {}
     last_states = getattr(plugin, "group_last_states", {}) or {}
+    # Routes may survive without an empty entry in steam_groups.json.
+    visible = {str(gid): dict.fromkeys(map(str, ids)) for gid, ids in list(groups.items())}
+    steam_names = {}
+    for gid, ids in visible.items():
+        for sid in ids:
+            state = last_states.get(gid, {}).get(sid, {})
+            steam_names[sid] = state.get("name") or state.get("personaname") or ""
+    for sid, targets in list(push_groups.items()):
+        for gid in list(targets):
+            visible.setdefault(str(gid), {})[str(sid)] = None
     result = {}
-    for group_id, direct_ids in list(groups.items()):
-        visible_ids = list(direct_ids)
-        visible_ids.extend(
-            sid
-            for sid, target_groups in push_groups.items()
-            if str(group_id) in {str(target) for target in target_groups}
-            and sid not in visible_ids
-        )
+    for group_id, visible_ids in visible.items():
+        direct_ids = set(map(str, groups.get(group_id, ())))
         states = last_states.get(group_id, {})
         result[group_id] = [
             {
@@ -139,6 +143,7 @@ def build_groups(plugin):
                 "game": states.get(str(sid), {}).get("gameextrainfo", ""),
                 "personastate": states.get(str(sid), {}).get("personastate", 0),
                 "is_push_group": sid not in direct_ids,
+                "steam_name": steam_names.get(sid, ""),
             }
             for sid in visible_ids
         ]
