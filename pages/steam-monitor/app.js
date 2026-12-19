@@ -463,7 +463,19 @@ async function renderGroups(restored=[]){
           <button class="btn btn-sm" id="clear-players">清空勾选</button>
         </div>
         <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
-        <p class="form-help">仅删除目标群内的监控或分发。未选群保留，主监控被删除后由剩余分发群接管。</p>
+        <section id="share-panel" hidden>
+          <strong>将勾选玩家添加到其他群</strong>
+          <p class="form-help">下方只选择接收分发的目标群。保留原主监控，不重复轮询。</p>
+          <input class="form-input" type="search" id="share-search" aria-label="搜索分发目标群" placeholder="搜索目标群名或群号">
+          <div class="flex gap-8 mt-8">
+            <button class="btn btn-sm" id="share-all">全选匹配目标</button>
+            <button class="btn btn-sm" id="share-clear">清空目标</button>
+          </div>
+          <div id="share-groups" class="mt-8" role="group" aria-label="分发目标群"></div>
+          <div class="flex gap-8 mt-8" id="share-picked" style="flex-wrap:wrap"></div>
+          <button class="btn btn-primary mt-8" id="share-submit" disabled>添加到其他群</button>
+        </section>
+        <p class="form-help">删除只作用于上方选择的来源群，不影响其他群。主监控被删除后由剩余分发群接管。</p>
         <button class="btn btn-danger mt-8" id="remove-players" disabled>删除勾选玩家</button>
       </section>
       <p id="quick-result" role="status" style="white-space:pre-line"></p>
@@ -516,7 +528,68 @@ async function renderGroups(restored=[]){
     const name=groupNames[gid]||selected.get(gid)?.name;
     return (name?name+" ("+gid+")":gid)+(selected.has(gid)?" [已选]":"");
   }
+  const destinations=new Map();
+  const sharePanel=document.getElementById("share-panel");
+  const shareSearch=document.getElementById("share-search");
+  const shareList=document.getElementById("share-groups");
+  const shareSubmit=document.getElementById("share-submit");
+  function renderDestinations(){
+    sharePanel.hidden=!checked.size;
+    if(!checked.size){
+      destinations.clear();
+      shareSearch.value="";
+      return;
+    }
+    const query=shareSearch.value.trim().toLowerCase();
+    const candidates=directory.filter(g=>!selected.has(g.id)&&!g.conflict);
+    const valid=new Set(candidates.map(g=>g.session));
+    for(const [gid,g] of destinations)if(!valid.has(g.session))destinations.delete(gid);
+    const matches=candidates.filter(g=>g.id.includes(query)||g.name.toLowerCase().includes(query));
+    const scroll=shareList.scrollTop;
+    shareList.replaceChildren(...matches.map(g=>{
+      const row=document.createElement("label");
+      row.className="monitor-player";
+      const box=document.createElement("input");
+      box.type="checkbox";box.value=g.session;
+      box.checked=destinations.get(g.id)?.session===g.session;
+      box.disabled=destinations.has(g.id)&&!box.checked;
+      box.onchange=()=>{
+        if(box.checked)destinations.set(g.id,g);else destinations.delete(g.id);
+        renderDestinations();
+      };
+      const existing=(groups[g.id]||[]).filter(p=>checked.has(String(p.sid))).length;
+      row.append(box,[g.name||"未命名群",g.id,g.platform].join(" · ")+" · 已有 "+existing+"/"+checked.size+" 人，将自动跳过");
+      return row;
+    }));
+    if(!matches.length)shareList.textContent=query?"没有匹配的目标群":"暂无其他可选群，请检查来源群选择或刷新群列表。";
+    shareList.scrollTop=scroll;
+    document.getElementById("share-picked").replaceChildren(...Array.from(destinations.values(),g=>{
+      const chip=document.createElement("button");
+      chip.className="btn btn-sm";
+      chip.textContent=(g.name||"群")+" · "+g.id+" ×";
+      chip.onclick=()=>{destinations.delete(g.id);renderDestinations()};
+      return chip;
+    }));
+    document.getElementById("share-all").onclick=()=>{
+      for(const g of matches)if(platformCounts.get(g.id)===1)destinations.set(g.id,g);
+      renderDestinations();
+    };
+    shareSubmit.disabled=!destinations.size;
+    shareSubmit.textContent="将 "+checked.size+" 位玩家添加到 "+destinations.size+" 个群";
+  }
+  shareSearch.oninput=renderDestinations;
+  document.getElementById("share-clear").onclick=()=>{destinations.clear();renderDestinations()};
+  shareSubmit.onclick=async()=>{
+    const recipients=Array.from(destinations.values());
+    const ids=Array.from(checked);
+    if(!recipients.length||!ids.length)return;
+    const labels=recipients.map(g=>[g.name,g.id,g.platform].join(" · "));
+    const names=ids.map(sid=>players.get(sid).steam||players.get(sid).name||sid);
+    if(!await pageConfirm("确认将 "+names.join("、")+" 添加到 "+labels.join("、")+"？已有关系自动跳过，原主监控不变。")||!shareSubmit.isConnected)return;
+    await submitMonitors(shareSubmit,recipients.map(g=>g.session),false,ids,targets());
+  };
   function updatePlayerCount(){
+    renderDestinations();
     document.getElementById("player-count").textContent="匹配 "+matching.length+" / "+visiblePlayers.length+" · 已选 "+checked.size;
     removePlayers.disabled=!checked.size;
     removePlayers.textContent="删除勾选玩家 ("+checked.size+")";
@@ -641,7 +714,7 @@ async function renderGroups(restored=[]){
   renderList();if(sel)await renderDetail(sel);
   void loadNames(false);
 }
-async function submitMonitors(button,group_ids,remove=false,chosen=null){
+async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=[]){
   const manual=document.getElementById("quick-group").value.trim();
   if(!group_ids.length&&manual)group_ids.push(manual);
   const input=document.getElementById("quick-ids");
@@ -667,13 +740,15 @@ async function submitMonitors(button,group_ids,remove=false,chosen=null){
       document.getElementById("quick-result").textContent=lines.join("\n");
       return;
     }
-    const r=await API.post("/api/groups/import-batch",{group_ids,text:ids.join("\n")});
+    const payload={group_ids,text:ids.join("\n")};
+    if(chosen)payload.existing_only=true;
+    const r=await API.post("/api/groups/import-batch",payload);
     if(!r.ok)throw new Error(r.error||"添加失败");
     const summary="目标群 "+group_ids.length+" 个 · 新增主监控 "+r.primary+" 条 · 新增分发 "+r.push+" 条 · 已有跳过 "+r.skipped+" 条";
     const details=Object.entries(r.groups||{}).map(([gid,c])=>"群 "+gid+"：主监控 +"+c.primary+"，分发 +"+c.push+"，跳过 "+c.skipped);
     if(r.inactive?.length)details.push("主监控未启动，请确认 API Key 或在群内执行 /steam on："+r.inactive.join("、"));
     if(!button.isConnected)return;
-    if(r.imported)await renderGroups();
+    if(r.imported)await renderGroups(restore);
     document.getElementById("quick-result").textContent=[summary,...details,...r.errors].join("\n");
   }catch(e){result.textContent=e.message}finally{enabled.forEach(el=>el.disabled=false)}
 };

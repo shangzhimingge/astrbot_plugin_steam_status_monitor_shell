@@ -889,6 +889,12 @@ class WebAdminAPI:
             if session and sessions.get(gid, session) != session:
                 return error_response(f"群 {gid} 已绑定其他会话，请确认目标平台", status_code=400)
 
+        # A stale player selection must never recreate a deleted primary monitor.
+        if data.get("existing_only") and (errors or any(
+            self.admin.primary_group_of(sid) is None for sid in players
+        )):
+            return error_response("所选玩家已失去主监控或解析失败，请刷新后重选。本批未添加。", status_code=409)
+
         counts = {gid: {"primary": 0, "push": 0, "skipped": 0} for gid in targets}
         for sid, binding in players.items():
             # Try non-full groups first, then let upstream add routes even to full groups.

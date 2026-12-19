@@ -283,3 +283,33 @@ async def test_batch_delete_primary_keeps_group_receiving_another_player(tmp_pat
     await api._api_groups_delete_batch(request({"group_ids": ["123"], "steamids": [SID]}))
     assert "123" in p.notify_sessions and p.group_steam_ids["123"] == []
     assert p.push_groups[OTHER] == ["123"]
+
+
+@pytest.mark.asyncio
+async def test_share_selected_monitors_preserves_owners_and_skips_existing(tmp_path):
+    p = Plugin(tmp_path)
+    p.resolve_steam_input = AsyncMock(side_effect=lambda raw: raw)
+    p.monitor_admin.add_player("123", SID)
+    p.monitor_admin.add_player("456", OTHER)
+    p.monitor_admin.add_player("789", SID)
+    api = WebAdminAPI(p)
+    payload = {"group_ids": ["bot:GroupMessage:0_456", "bot:GroupMessage:0_789"],
+               "text": "\n".join([SID, OTHER]), "existing_only": True}
+    result = json.loads((await api._api_groups_import_batch(request(payload))).body)
+    assert (result["primary"], result["push"], result["skipped"]) == (0, 2, 2)
+    restored = Plugin(tmp_path)
+    assert restored.group_steam_ids == {"123": [SID], "456": [OTHER], "789": []}
+    assert restored.push_groups == {SID: ["789", "456"], OTHER: ["789"]}
+    again = json.loads((await api._api_groups_import_batch(request(payload))).body)
+    assert again["skipped"] == 4 and not again["imported"]
+
+
+@pytest.mark.asyncio
+async def test_share_stale_player_rejects_entire_batch(tmp_path):
+    p = Plugin(tmp_path)
+    p.resolve_steam_input = AsyncMock(side_effect=lambda raw: raw)
+    p.monitor_admin.add_player("123", SID)
+    payload = {"group_ids": ["456"], "text": "\n".join([SID, OTHER]), "existing_only": True}
+    response = await WebAdminAPI(p)._api_groups_import_batch(request(payload))
+    assert response.status_code == 409
+    assert p.group_steam_ids == {"123": [SID]} and not p.push_groups
