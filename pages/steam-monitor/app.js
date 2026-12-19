@@ -425,7 +425,15 @@ function monitorPlayerIndex(groups){
   return players;
 }
 
-async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
+function monitorCoverage(player,selected){
+  // Count each group once, independently of the role filter.
+  const primary=selected.has(player.primary);
+  let pushCount=0;
+  for(const gid of player.routes)if(gid!==player.primary&&selected.has(gid))pushCount++;
+  return {primary,push:pushCount>0,count:Number(primary)+pushCount};
+}
+
+async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const [gData,bData]=await Promise.all([API.get("/api/groups"),API.get("/api/bindings")]);
   const groups=gData.groups||{};const gids=Object.keys(groups);const binds={}; (bData.bindings||[]).forEach(b=>{if(b.steamid)binds[b.steamid]={qq:b.qq,nickname:b.nickname}});
   const c=document.getElementById("content");
@@ -460,12 +468,22 @@ async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
           <strong id="monitor-scope">全部已监控玩家</strong>
           <span id="player-count" role="status"></span>
         </div>
-        <label class="form-label" for="monitor-role">所选群的监控角色</label>
-        <select class="form-input" id="monitor-role" disabled>
-          <option value="all">全部关系（主监控或分发）</option>
-          <option value="primary">仅主监控群</option>
-          <option value="push">仅分发群</option>
-        </select>
+        <div class="settings-grid mt-8">
+          <label class="form-label">监控范围
+            <select class="form-input" id="monitor-coverage" disabled>
+              <option value="any">任一所选群监控</option>
+              <option value="common">所有所选群共同监控</option>
+              <option value="partial">仅部分所选群监控</option>
+            </select>
+          </label>
+          <label class="form-label" for="monitor-role">所选群的监控角色
+            <select class="form-input" id="monitor-role" disabled>
+              <option value="all">全部关系（主监控或分发）</option>
+              <option value="primary">仅主监控群</option>
+              <option value="push">仅分发群</option>
+            </select>
+          </label>
+        </div>
         <p class="form-help" id="role-help"></p>
         <input class="form-input mt-8" type="search" id="monitor-search" aria-label="搜索监控玩家" placeholder="搜索 Steam 昵称、SteamID 或备注">
         <div class="flex gap-8 mt-8">
@@ -557,8 +575,13 @@ async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
   const playerList=document.getElementById("monitor-players");
   const playerSearch=document.getElementById("monitor-search");
   const roleFilter=document.getElementById("monitor-role");
-  roleFilter.value=restoreRole;
-  roleFilter.onchange=renderPlayers;
+  const coverageFilter=document.getElementById("monitor-coverage");
+  const coverageCounts=new Map();
+  roleFilter.value=filters.role||"all";
+  coverageFilter.value=filters.coverage||"any";
+  playerSearch.value=filters.query||"";
+  const currentFilters=()=>({role:roleFilter.value,coverage:coverageFilter.value,query:playerSearch.value});
+  roleFilter.onchange=coverageFilter.onchange=renderPlayers;
   const removePlayers=document.getElementById("remove-players");
   let selectionKey="",visiblePlayers=[],matching=[];
   function groupLabel(gid){
@@ -623,7 +646,7 @@ async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
     const labels=recipients.map(g=>[g.name,g.id,g.platform].join(" · "));
     const names=ids.map(sid=>players.get(sid).steam||players.get(sid).name||sid);
     if(!await pageConfirm("确认将 "+names.join("、")+" 添加到 "+labels.join("、")+"？已有关系自动跳过，原主监控不变。")||!shareSubmit.isConnected)return;
-    await submitMonitors(shareSubmit,recipients.map(g=>g.session),false,ids,targets(),null,roleFilter.value);
+    await submitMonitors(shareSubmit,recipients.map(g=>g.session),false,ids,targets(),null,currentFilters());
   };
   const routePanel=document.getElementById("route-panel");
   const routeList=document.getElementById("route-list");
@@ -715,7 +738,7 @@ async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
       const r=await API.post("/api/groups/edit-routes",{owners,edits});
       if(!r.ok)throw new Error(r.error||"保存失败");
       if(!routeSave.isConnected)return;
-      await renderGroups(targets(),ids,roleFilter.value);
+      await renderGroups(targets(),ids,currentFilters());
       const summary="分发关系已保存：新增 "+r.added+" 条，移除 "+r.removed+" 条";
       document.getElementById("quick-result").textContent=summary;
       toast(summary);
@@ -780,7 +803,7 @@ async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
       if(!r.ok)throw new Error(r.error||"切换失败");
       const summary="新主监控群："+label+" · 已切换 "+Object.keys(r.changed).length+" 人（含新增 "+r.added+" 人） · 跳过 "+r.skipped+" 人 · "+(keep_old?"原主群已转为分发群":"已移除原主群监控关系");
       if(!promoteButton.isConnected)return;
-      await renderGroups(targets(),[],roleFilter.value);
+      await renderGroups(targets(),[],currentFilters());
       document.getElementById("quick-result").textContent=summary;
       toast(summary);
     }catch(e){result.textContent=e.message;toast(e.message,"error")}
@@ -801,22 +824,28 @@ async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
     roleFilter.disabled=!selected.size;
     if(!selected.size)roleFilter.value="all";
     const role=roleFilter.value;
-    document.getElementById("role-help").textContent=selected.size?
-      "任一所选群符合角色即可。切换角色会清空玩家勾选。":"勾选上方群聊后可按角色筛选。";
+    coverageFilter.disabled=selected.size<2;
+    if(coverageFilter.disabled)coverageFilter.value="any";
+    const coverage=coverageFilter.value;
+    document.getElementById("role-help").textContent=selected.size>1?
+      "主监控和分发都计入监控范围；任一所选群符合角色即可。切换范围或角色会清空勾选。":
+      "选择两个或更多群聊后，可筛选共同监控或仅部分群监控的玩家。";
     document.getElementById("delete-scope").textContent=role==="push"?
       "仅移除所选群的分发关系，不影响主监控。":role==="primary"?
       "仅移除所选群的主监控，保留分发群并自动晋升；没有分发群时将停止监控。":selected.size?
       "只移除所选群的关系。删除主监控时由剩余分发群接管。":
       "全部玩家视图：将停止勾选玩家在所有群的监控，并清理其绑定。仅移除部分群，请先在上方勾选群聊。";
-    const key=JSON.stringify([role,...targets().sort()]);
+    const key=JSON.stringify([coverage,role,...targets().sort()]);
     if(selectionKey!==key){
       selectionKey=key;
       checked.clear();
+      coverageCounts.clear();
       visiblePlayers=Array.from(players.values()).filter(p=>{
         if(!selected.size)return true;
-        const primary=selected.has(p.primary);
-        const push=Array.from(p.routes).some(g=>selected.has(g));
-        return role==="primary"?primary:role==="push"?push:primary||push;
+        const {primary,push,count}=monitorCoverage(p,selected);
+        if(!count||coverage==="common"&&count!==selected.size||coverage==="partial"&&count===selected.size)return false;
+        coverageCounts.set(p.sid,count);
+        return role==="all"||(role==="primary"?primary:push);
       });
       if(restorePlayers.length){
         const restoreSet=new Set(restorePlayers);
@@ -835,7 +864,8 @@ async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
       const body=document.createElement("span");
       const title=document.createElement("strong");
       const note=p.name!==p.sid&&p.name!==p.steam?" · 备注 "+p.name:"";
-      title.textContent=(p.steam||"昵称待同步")+" · "+p.sid+note;
+      const scope=selected.size>1?" · 已覆盖 "+coverageCounts.get(p.sid)+"/"+selected.size+" 群":"";
+      title.textContent=(p.steam||"昵称待同步")+" · "+p.sid+note+scope;
       body.append(title);
       for(const text of ["主监控群："+(p.primary?groupLabel(p.primary):"未知"),
                          "分发群："+(Array.from(p.routes,groupLabel).join("、")||"无")]){
@@ -845,7 +875,7 @@ async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
       row.append(box,body);
       return row;
     }));
-    if(!matching.length)playerList.textContent=visiblePlayers.length?"没有匹配的玩家":selected.size?"所选群暂无监控玩家":"暂无已监控玩家";
+    if(!matching.length)playerList.textContent=visiblePlayers.length?"没有匹配的玩家":selected.size?"当前范围和角色下没有玩家":"暂无已监控玩家";
     updatePlayerCount();
   }
   playerSearch.oninput=renderPlayers;
@@ -853,12 +883,12 @@ async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
   document.getElementById("clear-players").onclick=()=>{checked.clear();renderPlayers()};
   removePlayers.onclick=()=>{
     const ids=Array.from(checked);
-    if(selected.size&&roleFilter.value==="all")return submitMonitors(removePlayers,targets(),true,ids);
+    if(selected.size&&roleFilter.value==="all")return submitMonitors(removePlayers,targets(),true,ids,[],null,currentFilters());
     const snapshot=Object.fromEntries(ids.map(sid=>{
       const p=players.get(sid);
       return [sid,{primary:p.primary,routes:Array.from(p.routes)}];
     }));
-    if(selected.size)return submitMonitors(removePlayers,targets(),true,ids,[],snapshot,roleFilter.value);
+    if(selected.size)return submitMonitors(removePlayers,targets(),true,ids,[],snapshot,currentFilters());
     const groups=Array.from(new Set(Object.values(snapshot).flatMap(p=>[p.primary,...p.routes]).filter(Boolean)));
     return submitMonitors(removePlayers,groups,true,ids,[],snapshot);
   };
@@ -954,7 +984,8 @@ async function renderGroups(restored=[],restorePlayers=[],restoreRole="all"){
   renderList();if(sel)await renderDetail(sel);
   void loadNames(false);
 }
-async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=[],snapshot=null,role="all"){
+async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=[],snapshot=null,filters={}){
+  const role=filters.role||"all";
   const manual=document.getElementById("quick-group").value.trim();
   if(!chosen&&!group_ids.length&&manual)group_ids.push(manual);
   const input=document.getElementById("quick-ids");
@@ -981,7 +1012,7 @@ async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=
       for(const [gid,c] of Object.entries(r.groups))lines.push("群 "+gid+"：删除 "+c.removed+(globalRemoval?"":"，跳过 "+c.skipped));
       for(const [sid,gid] of Object.entries(r.promoted))lines.push(sid+" → 新主监控群 "+gid);
       if(!button.isConnected)return;
-      if(r.removed)await renderGroups(chosen&&!globalRemoval?group_ids:[],[],role);
+      if(r.removed)await renderGroups(chosen&&!globalRemoval?group_ids:[],[],filters);
       document.getElementById("quick-result").textContent=lines.join("\n");
       return;
     }
@@ -993,7 +1024,7 @@ async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=
     const details=Object.entries(r.groups||{}).map(([gid,c])=>"群 "+gid+"：主监控 +"+c.primary+"，分发 +"+c.push+"，跳过 "+c.skipped);
     if(r.inactive?.length)details.push("主监控未启动，请确认 API Key 或在群内执行 /steam on："+r.inactive.join("、"));
     if(!button.isConnected)return;
-    if(r.imported)await renderGroups(restore,[],role);
+    if(r.imported)await renderGroups(restore,[],filters);
     document.getElementById("quick-result").textContent=[summary,...details,...r.errors].join("\n");
   }catch(e){result.textContent=e.message}finally{enabled.forEach(el=>el.disabled=false)}
 };
