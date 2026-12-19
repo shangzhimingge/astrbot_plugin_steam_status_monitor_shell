@@ -8,6 +8,20 @@
 
 本插件是专为AstrBot设计的插件，用于定时轮询 Steam Web API，监控指定玩家的在线/离线/游戏状态变更，并在状态变化时推送通知。支持多 SteamID 监控，自动记录游玩日志，支持群聊分组，数据持久化，支持丰富指令。
 
+## 未发布：Shell 迁移与 WebUI 增强
+
+本分支基于 Maoer233 上游 4.14.0，兼容 [Shell 2.4.0](https://github.com/1592363624/astrbot_plugin_steam_status_monitor_shell)。安装本分支的 ZIP，不要直接安装 Fork 默认分支。
+
+1. 先备份 data/config/astrbot_plugin_steam_status_monitor_shell_config.json 和 data/plugin_data/steam_status_monitor/。停用旧插件，卸载时保留配置和数据。不要同时启用两个版本。
+2. 将 ZIP 中的 astrbot_plugin_steam_status_monitor 目录放到 data/plugins/ 下，重载插件。首次启动会检测旧配置（也识别 steam_status_monitor_shell_config.json），导入密钥、轮询参数、日志、失败拉黑开关、群映射，并将监控列表、有效会话、分群游戏状态和成就数据迁入 data/plugin_data/steam_status_monitor_V3/。已删除的旧文件需要先从备份恢复。
+3. 在群聊管理核对监控和分发群。同一玩家只保留一个主监控，其他群复用上游分发。旧会话缺失时可填写完整会话；只有群号且尚未识别平台时，在目标群发送 /steam on。若上游已设置较小群容量，检查日志并调大后重载。
+
+迁移按来源记录标记，保留旧目录。目标非默认配置、已有会话、同名状态文件优先；目标配置与默认值相同时视为未设置。新安装默认容量 20 会按旧群人数扩展。密钥列表转换为逗号分隔字符串。游戏状态查询在请求及重试时轮换 Key，其他接口沿用首个 Key；420/429 优先读取 Retry-After（最多 300 秒），否则指数退避加随机延迟。开始通知按群、玩家和游戏去重 10 秒，不跳过结算。
+
+- 群聊管理 → 快捷添加监控：选群或填群号、OpenID、完整会话，粘贴多个 SteamID、好友码或主页链接（空格、逗号或换行分隔）。批量导入使用实际选中群。
+- 插件设置 → 重新读取插件配置：读取宿主当前插件配置。保存仅提交变更并回读，密钥留空保留；QQ 官方机器人仍使用原独立页。轮询参数、监控映射和 Steam 密钥即时同步，字体包、ITAD 客户端等初始化项请重载生效。
+- 映射示例：76561198123456789|123456 或 76561198123456789|aiocqhttp:GroupMessage:42_123456。此项为增量导入清单，不是实时监控列表；删除玩家请在群聊管理操作。已处理映射不会因重载复活，重新导入请先移除对应行保存再加回。
+
 ## 功能特性
 - 支持定时轮询多个 SteamID 的状态，分群管理，每个群聊可独立配置监控玩家
 - 检测玩家上线、下线、开始/切换/退出游戏等状态变更，自动推送游戏启动/关闭提醒
@@ -61,7 +75,9 @@
 ## 配置项说明
 | 配置项 | 说明 | 默认值 |
 |-------|------|-------|
-| `steam_api_key` | Steam Web API Key | — |
+| `steam_api_key` | Steam Web API Key，多个用逗号分隔 | — |
+| `steam_group_mapping` | 增量导入，每行 SteamID64 加竖线和目标群或会话 | [] |
+| `enable_failure_blacklist` | 成就当天累计失败十次后自动拉黑，不影响明确无统计的游戏及手动操作 | true（迁移时沿用 Shell 设置） |
 | `sgdb_api_key` | SteamGridDB API Key（用于封面图） | — |
 | `fixed_poll_interval` | 固定轮询间隔（秒），为 0 时使用智能轮询 | 0 |
 | `smart_poll_intervals` | 智能轮询各状态间隔（分钟，逗号分隔） | `1,3,5,10,20,30` |

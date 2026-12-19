@@ -415,12 +415,22 @@ async function renderGroups(){
   const groups=gData.groups||{};const gids=Object.keys(groups);const binds={}; (bData.bindings||[]).forEach(b=>{if(b.steamid)binds[b.steamid]={qq:b.qq,nickname:b.nickname}});
   const c=document.getElementById("content");
   c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">群聊管理</h2><div class="flex gap-8"><span style="color:var(--text-muted)">${gids.length}个群</span><button class="btn btn-sm" onclick="refreshGroupNames()">🔄 刷新群名</button><button class="btn btn-primary btn-sm" onclick="addGroup()">+添加群聊</button></div></div>
+    <div class="card mb-20">
+      <div class="card-title">快捷添加监控</div>
+      <div class="settings-grid">
+        <label>目标群或完整会话<input class="form-input" id="quick-group" list="monitor-targets" placeholder="群号 / 平台:GroupMessage:会话ID"></label>
+        <datalist id="monitor-targets">${gids.map(g=>`<option value="${escapeAttr(g)}"></option>`).join("")}</datalist>
+        <label>SteamID、好友码或主页链接<textarea class="form-input" id="quick-ids" rows="2" placeholder="多个用空格、逗号或换行分隔"></textarea></label>
+      </div>
+      <button class="btn btn-primary mt-8" onclick="quickMonitor(this)">添加监控</button>
+      <p id="quick-result" role="status" style="white-space:pre-line"></p>
+    </div>
     <div class="groups-layout"><div class="card" id="group-list"></div><div class="card" id="group-detail"><div class="empty-state">选择一个群</div></div></div>
     <div class="modal-overlay" id="batch-modal"><div class="modal" style="max-width:560px"><div class="modal-title">批量导入</div>
       <p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">每行一条：SteamID/链接  QQ号或用户 OpenID  备注名（后两项可选，支持 # 注释）</p>
       <textarea id="batch-text" class="form-input" style="height:200px;font-family:monospace;font-size:12px" placeholder="76561198123456789 123456789 小明&#10;https://steamcommunity.com/id/MaoerMaster/ 987654321&#10;123456789&#10;# 这是注释行"></textarea>
       <div id="batch-result" style="margin-top:8px;font-size:12px"></div>
-      <div class="modal-actions"><button class="btn" onclick="document.getElementById('batch-modal').classList.remove('show')">取消</button><button class="btn btn-primary" onclick="runBatch(${jsArg(gids[0])})">导入</button></div></div></div>
+      <div class="modal-actions"><button class="btn" onclick="document.getElementById('batch-modal').classList.remove('show')">取消</button><button class="btn btn-primary" onclick="runBatch(this)">导入</button></div></div></div>
     <div class="modal-overlay" id="addsid-modal"><div class="modal" style="max-width:400px"><div class="modal-title" id="addsid-title"></div>
       <div class="form-group"><label class="form-label">SteamID</label><input id="addsid-sid" class="form-input" placeholder="17位SteamID / 链接 / 好友码"></div>
       <div class="form-group"><label class="form-label">QQ号 / 用户 OpenID（可选）</label><input id="addsid-qq" class="form-input"></div>
@@ -446,12 +456,28 @@ async function renderGroups(){
   renderList();if(sel)await renderDetail(sel);
 }
 window.refreshGroupNames=async()=>{try{const r=await API.get("/api/groups/names");groupNames=r.group_names||{};toast("群名称已刷新");navigateTo("groups")}catch(e){toast("刷新失败: "+e.message,"error")}};
+window.quickMonitor=async button=>{
+  const group_id=document.getElementById("quick-group").value.trim();
+  const input=document.getElementById("quick-ids");
+  const ids=[...new Set(input.value.split(/[\s,，;；]+/).filter(Boolean))];
+  const result=document.getElementById("quick-result");
+  if(!group_id||!ids.length){result.textContent="请填写目标群和玩家";return}
+  button.disabled=true;
+  try{
+    const r=await API.post("/api/groups/import-batch",{group_id,text:ids.join("\n")});
+    if(!r.ok)throw new Error(r.error||"添加失败");
+    const summary="新增 "+r.imported+" 条"+(r.monitoring?"，当前群监控已开启":"。请确认主群监控、API Key 和推送会话，必要时在群内执行 /steam on");
+    if(r.imported)await renderGroups();
+    document.getElementById("quick-group").value=group_id;
+    document.getElementById("quick-result").textContent=[summary,...r.errors].join("\n");
+  }catch(e){result.textContent=e.message}finally{button.disabled=false}
+};
 window.addGroup=async()=>{const g=await pagePrompt("添加群聊","群号或官方群 OpenID");if(!g)return;const r=await API.post("/api/groups/add-group",{group_id:g});if(r.ok){toast("已添加");navigateTo("groups")}else toast(r.error||"失败","error")};
 window.delGroup=async gid=>{if(!await pageConfirm(`删除群 ${gid}？`))return;const r=await API.post("/api/groups/delete-group",{group_id:gid});if(r.ok){toast("已删除");navigateTo("groups")}else toast(r.error||"失败","error")};
 window.showAddSIDModal=gid=>{document.getElementById("addsid-title").textContent=`向群 ${gid} 添加玩家`;document.getElementById("addsid-sid").value="";document.getElementById("addsid-qq").value="";document.getElementById("addsid-nick").value="";const btn=document.getElementById("addsid-confirm");const newBtn=btn.cloneNode(true);btn.parentNode.replaceChild(newBtn,btn);newBtn.onclick=async()=>{const s=document.getElementById("addsid-sid").value,q=document.getElementById("addsid-qq").value,n=document.getElementById("addsid-nick").value;if(!s){toast("请输入SteamID","error");return}const r=await API.post("/api/groups/add",{group_id:gid,steamid:s,qq:q,nickname:n});if(r.ok){toast("添加成功");document.getElementById("addsid-modal").classList.remove("show");navigateTo("groups")}else toast(r.error||"失败","error")};document.getElementById("addsid-modal").classList.add("show")};
 window.removeSteamID=async(gid,sid,name)=>{if(!await pageConfirm(`从群 ${gid} 删除 ${name}？`))return;const r=await API.post("/api/groups/delete",{group_id:gid,steamid:sid});if(r.ok){toast("已删除");navigateTo("groups")}else toast(r.error||"失败","error")};
 window.showBatchModal=gid=>{document.getElementById("batch-text").value="";document.getElementById("batch-result").innerHTML="";const textarea=document.getElementById("batch-text");textarea.dataset.gid=gid;document.getElementById("batch-modal").classList.add("show")};
-window.runBatch=async gid=>{const text=document.getElementById("batch-text").value;if(!text.trim())return;const btn=event.target;btn.disabled=true;btn.textContent="导入中...";try{const r=await API.post("/api/groups/import-batch",{group_id:gid,text:text});const res=document.getElementById("batch-result");if(r.ok)res.innerHTML=`<span style="color:var(--accent-green)">✅ 已导入 ${r.imported} 条</span>${r.errors.length?`<br><span style="color:var(--accent-red)">${r.errors.join('<br>')}</span>`:""}`;if(r.imported>0)navigateTo("groups")}catch(e){toast(e.message,"error")}finally{btn.disabled=false;btn.textContent="导入"}};
+window.runBatch=async btn=>{const text=document.getElementById("batch-text").value;if(!text.trim())return;const gid=document.getElementById("batch-text").dataset.gid;btn.disabled=true;btn.textContent="导入中...";try{const r=await API.post("/api/groups/import-batch",{group_id:gid,text:text});const res=document.getElementById("batch-result");if(r.ok)res.innerHTML=`<span style="color:var(--accent-green)">✅ 已导入 ${r.imported} 条</span>${r.errors.length?`<br><span style="color:var(--accent-red)">${r.errors.map(escapeHtml).join('<br>')}</span>`:""}`;if(r.imported>0)navigateTo("groups")}catch(e){toast(e.message,"error")}finally{btn.disabled=false;btn.textContent="导入"}};
 window.showBindModal=sid=>{document.getElementById("bind-qq").value="";document.getElementById("bind-nick").value="";const btn=document.getElementById("bind-confirm");const newBtn=btn.cloneNode(true);btn.parentNode.replaceChild(newBtn,btn);newBtn.onclick=async()=>{const q=document.getElementById("bind-qq").value,n=document.getElementById("bind-nick").value;if(!q){toast("请输入QQ号或用户 OpenID","error");return}const r=await API.post("/api/bindings/add",{qq:q,steamid:sid,nickname:n});if(r.ok){toast("绑定成功");document.getElementById("bind-modal").classList.remove("show");navigateTo("groups")}else toast(r.error||"失败","error")};document.getElementById("bind-modal").classList.add("show")};
 window.unbindQQ=async(sid,qq)=>{if(!await pageConfirm(`解除 ${qq} 的绑定？`))return;const r=await API.post("/api/bindings/delete",{qq});if(r.ok){toast("已解绑");navigateTo("groups")}else toast(r.error||"失败","error")};
 window.editBindNick=async(sid,qq,oldNick)=>{const nick=await pagePrompt("修改备注",oldNick||"");if(nick===null)return;const r=await API.post("/api/bindings/update",{qq,nickname:nick});if(r.ok){toast("已更新");navigateTo("groups")}else toast(r.error||"失败","error")};
@@ -501,10 +527,30 @@ function safeImageUrl(value){
   return""
 }
 
-const SL={steam_api_key:"Steam Web API密钥",sgdb_api_key:"SteamGridDB API密钥",steam_api_base:"Steam Web API代理地址",steam_store_base:"Steam商店代理地址",sgdb_api_base:"SteamGridDB代理地址",fixed_poll_interval:"固定轮询间隔(秒)",smart_poll_intervals:"智能轮询间隔(分)",retry_times:"API重试次数",max_group_size:"单群最大监控人数",detailed_poll_log:"详细轮询日志",enable_achievement_poll:"成就轮询推送",enable_steam_style:"列表新版渲染风格",enable_game_start_notify:"游戏开始通知",enable_game_end_notify:"游戏结束通知",enable_network_fluctuation_notify:"网络波动通知",enable_user_online_notify:"用户上线通知",enable_user_offline_notify:"用户下线通知",notify_send_image:"通知发送图片",notify_send_text:"通知发送文本",notify_quiet_hours:"静默时段(起始,结束)",game_filter_mode:"游戏过滤模式",game_filter_ids:"游戏过滤游戏ID",rank_push_hour:"排行榜推送小时",rank_push_minute:"排行榜推送分钟",enable_proxy:"启用网络代理",proxy_url:"代理链接",cache_avatar_hours:"头像缓存时间(小时)",cache_avatar_frame_hours:"头像框缓存时间(小时)",enable_owned_games_notify:"游戏库新入库播报",owned_games_notify_style:"新入库播报样式",owned_games_auto_compact_threshold:"自动切换合并图的款数阈值",owned_games_compact_page_size:"简洁图片每页游戏数",owned_games_compact_max_pages:"简洁模式单轮最多页数",owned_games_compact_cover_concurrency:"简洁图片封面并发数",owned_games_max_per_notify:"单轮最多渲染卡片数(详细模式)",owned_games_ignore_appids:"游戏库忽略的AppID"};
-const SO=["steam_api_key","sgdb_api_key","steam_api_base","steam_store_base","sgdb_api_base","fixed_poll_interval","smart_poll_intervals","retry_times","max_group_size","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","enable_achievement_poll","enable_steam_style","notify_send_text","notify_send_image","notify_quiet_hours","detailed_poll_log","game_filter_mode","game_filter_ids","rank_push_hour","rank_push_minute","enable_proxy","proxy_url","cache_avatar_hours","cache_avatar_frame_hours","enable_owned_games_notify","owned_games_notify_style","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify","owned_games_ignore_appids"];
-const BK=["detailed_poll_log","enable_achievement_poll","enable_steam_style","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","notify_send_image","notify_send_text","enable_owned_games_notify"];
+const SL={
+  itad_api_key:"IsThereAnyDeal API Key",
+  itad_api_base:"ITAD API 地址",
+  price_currency:"价格主货币",
+  price_region:"价格对比区1",
+  price_compare_regions:"价格对比区2",
+  font_download_enabled:"启动后自动下载 CJK 字体包",
+  font_pack_url:"自定义字体包下载地址",
+  font_download_timeout_sec:"字体包下载超时（秒）",
+  ssl_ca_file:"自定义 CA 证书文件",
+  cache_cover_vertical_hours:"SGDB竖版封面缓存时间（小时）-修改后重启AstrBot生效",
+  cache_cover_horizontal_hours:"横版封面缓存时间（小时）-修改后重启AstrBot生效",
+  owned_games_poll_interval:"游戏库轮询间隔（秒）-修改后重启AstrBot生效",
+  owned_games_include_free:"游戏库包含免费游戏",
+  owned_games_daily_budget:"游戏库每日API预算",
+  owned_games_grace_days:"游戏库抖动抑制窗口（天）",
+enable_failure_blacklist:"成就连续失败自动拉黑",steam_api_key:"Steam Web API 密钥（多个逗号分隔，留空保留）",sgdb_api_key:"SteamGridDB API密钥",steam_api_base:"Steam Web API代理地址",steam_store_base:"Steam商店代理地址",sgdb_api_base:"SteamGridDB代理地址",fixed_poll_interval:"固定轮询间隔(秒)",smart_poll_intervals:"智能轮询间隔(分)",retry_times:"API重试次数",max_group_size:"单群最大监控人数",detailed_poll_log:"详细轮询日志",enable_achievement_poll:"成就轮询推送",enable_steam_style:"列表新版渲染风格",enable_game_start_notify:"游戏开始通知",enable_game_end_notify:"游戏结束通知",enable_network_fluctuation_notify:"网络波动通知",enable_user_online_notify:"用户上线通知",enable_user_offline_notify:"用户下线通知",notify_send_image:"通知发送图片",notify_send_text:"通知发送文本",notify_quiet_hours:"静默时段(起始,结束)",game_filter_mode:"游戏过滤模式",game_filter_ids:"游戏过滤游戏ID",rank_push_hour:"排行榜推送小时",rank_push_minute:"排行榜推送分钟",enable_proxy:"启用网络代理",proxy_url:"代理链接",cache_avatar_hours:"头像缓存时间(小时)",cache_avatar_frame_hours:"头像框缓存时间(小时)",enable_owned_games_notify:"游戏库新入库播报",owned_games_notify_style:"新入库播报样式",owned_games_auto_compact_threshold:"自动切换合并图的款数阈值",owned_games_compact_page_size:"简洁图片每页游戏数",owned_games_compact_max_pages:"简洁模式单轮最多页数",owned_games_compact_cover_concurrency:"简洁图片封面并发数",owned_games_max_per_notify:"单轮最多渲染卡片数(详细模式)",owned_games_ignore_appids:"游戏库忽略的AppID"};
+const SO=["itad_api_key","itad_api_base","price_currency","price_region","price_compare_regions","font_download_enabled","font_pack_url","font_download_timeout_sec","ssl_ca_file","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_include_free","owned_games_daily_budget","owned_games_grace_days","enable_failure_blacklist","steam_api_key","sgdb_api_key","steam_api_base","steam_store_base","sgdb_api_base","fixed_poll_interval","smart_poll_intervals","retry_times","max_group_size","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","enable_achievement_poll","enable_steam_style","notify_send_text","notify_send_image","notify_quiet_hours","detailed_poll_log","game_filter_mode","game_filter_ids","rank_push_hour","rank_push_minute","enable_proxy","proxy_url","cache_avatar_hours","cache_avatar_frame_hours","enable_owned_games_notify","owned_games_notify_style","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify","owned_games_ignore_appids"];
+const BK=["enable_proxy","font_download_enabled","owned_games_include_free","enable_failure_blacklist","detailed_poll_log","enable_achievement_poll","enable_steam_style","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","notify_send_image","notify_send_text","enable_owned_games_notify"];
 const SELV={
+  price_currency:["CNY", "JPY", "USD", "EUR", "GBP", "KRW", "RUB", "UAH", "TRY", "PLN", "BRL", "INR", "HKD", "TWD"].map(v=>({v,t:v})),
+  price_region:["CN", "US", "JP", "KR", "RU", "UA", "TR", "HK", "TW"].map(v=>({v,t:v})),
+  price_compare_regions:["NONE", "UA", "US", "JP", "KR", "RU", "CN", "TR", "HK", "TW"].map(v=>({v,t:v})),
+
   game_filter_mode:[{v:"全部游戏",t:"全部游戏"},{v:"白名单",t:"白名单"},{v:"黑名单",t:"黑名单"}],
   owned_games_notify_style:[
     {v:"auto",t:"自动（按数量决定）"},
@@ -553,11 +599,12 @@ window.saveQQOfficial=async()=>{
   try{const result=await API.post("/api/qq-official/settings",payload);if(result.ok){toast("QQ 官方机器人配置已保存");await renderQQOfficial()}else toast(result.error||"保存失败","error")}catch(error){toast(error.message||"保存失败","error")}
 };
 window.resetQQOfficial=async()=>{if(!await pageConfirm("确认恢复 QQ 官方机器人默认配置？AppID、密钥和面板 ID 将被清空。"))return;try{const result=await API.post("/api/qq-official/settings/reset",{});if(result.ok){toast("已恢复默认配置");await renderQQOfficial()}else toast(result.error||"重置失败","error")}catch(error){toast(error.message||"重置失败","error")}};
-const IK=["fixed_poll_interval","retry_times","max_group_size","cache_avatar_hours","cache_avatar_frame_hours","rank_push_hour","rank_push_minute","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify"];
-const SK=["smart_poll_intervals","proxy_url","game_filter_ids","notify_quiet_hours"];const SEK=["steam_api_key","sgdb_api_key"];
+const IK=["font_download_timeout_sec","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_daily_budget","owned_games_grace_days","fixed_poll_interval","retry_times","max_group_size","cache_avatar_hours","cache_avatar_frame_hours","rank_push_hour","rank_push_minute","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify"];
+const SEK=["itad_api_key","steam_api_key","sgdb_api_key"];
 async function renderSettings(){
   const data=await API.get("/api/settings");const c=document.getElementById("content");
   let h='<h2 class="page-title">插件设置</h2><div class="card">';
+  h+='<button class="btn mb-12" onclick="renderSettings()">重新读取插件配置</button><div class="form-group"><label for="cfg-mapping">监控映射（每行 SteamID64|群号或完整会话，增量添加；删除请到群聊管理）</label><textarea class="form-input" id="cfg-mapping" rows="3">'+escapeHtml((data.steam_group_mapping||[]).join("\n"))+'</textarea></div>';
   for(const k of SO){const l=SL[k]||k;
     if(SEK.includes(k))h+=`<div class="form-group"><label class="form-label">${l}</label><input id="cfg-${k}" class="form-input" type="password"></div>`;
     else if(SELV[k]){h+=`<div class="form-group"><label class="form-label">${l}</label><select id="cfg-${k}" class="form-input">${SELV[k].map(o=>`<option value="${escapeAttr(o.v)}" ${String(data[k])===String(o.v)?"selected":""}>${escapeHtml(o.t)}</option>`).join("")}</select></div>`}
@@ -568,7 +615,35 @@ async function renderSettings(){
   h+=`<details class="card settings-collapsible" id="permission-settings"><summary><span><span class="mdi mdi-shield-account"></span> 指令权限</span><span class="summary-hint">按指令设置 admin / member</span></summary><div id="permission-settings-body" class="collapsible-body"><p class="permission-help">展开后读取 AstrBot 当前权限配置。</p></div></details>`;
   c.innerHTML=h;
   const permissionDetails=document.getElementById("permission-settings");permissionDetails.addEventListener("toggle",()=>{if(permissionDetails.open&&!permissionDetails.dataset.loaded){permissionDetails.dataset.loaded="1";loadPermissionSettings()}});
-  window.saveSet=async()=>{const p={};BK.forEach(k=>p[k]=document.getElementById(`cfg-${k}`).checked);SEK.forEach(k=>{const v=document.getElementById(`cfg-${k}`).value;if(v)p[k]=v});p.enable_proxy=document.getElementById("cfg-enable_proxy").checked;IK.forEach(k=>p[k]=parseInt(document.getElementById(`cfg-${k}`).value)||0);SK.forEach(k=>p[k]=document.getElementById(`cfg-${k}`).value);Object.keys(SELV).forEach(k=>{const el=document.getElementById(`cfg-${k}`);if(el)p[k]=el.value});const r=await API.post("/api/settings/update",p);if(r.ok)toast("已保存，部分需重启生效");else toast(r.error||"失败","error")};
+  window.saveSet=async()=>{
+    const patch={};
+    for(const key of SO){
+      if(SELV[key])continue;
+      const field=document.getElementById("cfg-"+key);
+      if(SEK.includes(key)){
+        if(field.value.trim())patch[key]=field.value.trim();
+        continue;
+      }
+      if(IK.includes(key)&&(!field.value||!Number.isInteger(Number(field.value)))){
+        toast((SL[key]||key)+"需要整数","error");return;
+      }
+      const value=BK.includes(key)?field.checked:IK.includes(key)?Number(field.value):field.value;
+      if(value!==data[key])patch[key]=value;
+    }
+    Object.keys(SELV).forEach(key=>{
+      const value=document.getElementById("cfg-"+key).value;
+      if(value!==data[key])patch[key]=value;
+    });
+    const rows=document.getElementById("cfg-mapping").value.split("\n").map(x=>x.trim()).filter(Boolean);
+    if(JSON.stringify(rows)!==JSON.stringify(data.steam_group_mapping||[]))patch.steam_group_mapping=rows;
+    if(!Object.keys(patch).length){toast("没有改动");return}
+    try{
+      const result=await API.post("/api/settings/update",patch);
+      if(!result.ok)throw new Error(result.error||"保存失败");
+      toast(result.warning||"已同步插件配置，部分需重载生效");
+      await renderSettings();
+    }catch(error){toast(error.message,"error")}
+  };
 }
 
 // ====== Test ======

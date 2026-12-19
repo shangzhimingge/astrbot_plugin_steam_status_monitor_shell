@@ -69,7 +69,7 @@ HELP_TEXT = (
 
 async def config(plugin, event):
     lines = []
-    hidden_keys = {"steam_api_key", "sgdb_api_key"}
+    hidden_keys = {"steam_api_keys", "steam_api_key", "sgdb_api_key", "itad_api_key", "qq_official_secret", "steam_group_mapping"}
     for key, value in plugin.config.items():
         if key in hidden_keys:
             lines.append(f"{key}: ****** (已隐藏)")

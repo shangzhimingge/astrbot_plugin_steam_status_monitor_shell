@@ -69,12 +69,23 @@ def ensure_socks_support(proxy):
             )
 
 
+def sync_keys(plugin):
+    from .shell_import import keys
+    config = plugin.config
+    pool = keys(config.get("steam_api_key"))
+    plugin.steam_api_keys = pool
+    plugin.steam_key_cursor = 0
+    plugin.API_KEY = pool[0] if pool else ""
+    plugin.SGDB_API_KEY = config.get("sgdb_api_key", "")
+    register_sensitive_values(*pool, plugin.SGDB_API_KEY, config.get("itad_api_key", ""),
+                              config.get("qq_official_secret", ""))
+
+
 def apply_runtime_config(plugin, config=None):
     """把配置写到插件运行时属性，不拉任务、不落盘。"""
     config = migrate_legacy_steam_ids(load_config_dict(config))
     plugin.config = config
-    plugin.API_KEY = config.get("steam_api_key", "")
-    register_sensitive_values(plugin.API_KEY, config.get("sgdb_api_key", ""))
+    sync_keys(plugin)
     plugin.SSL_CA_FILE = config.get("ssl_ca_file", "")
     try:
         configure_tls(plugin.SSL_CA_FILE)
@@ -85,7 +96,6 @@ def apply_runtime_config(plugin, config=None):
     plugin.STEAM_API_BASE = (config.get("steam_api_base", "") or "https://api.steampowered.com").rstrip("/")
     plugin.STEAM_STORE_BASE = (config.get("steam_store_base", "") or "https://store.steampowered.com").rstrip("/")
     plugin.SGDB_API_BASE = (config.get("sgdb_api_base", "") or "https://www.steamgriddb.com").rstrip("/")
-    plugin.SGDB_API_KEY = config.get("sgdb_api_key", "")
     plugin.group_steam_ids = config.get("group_steam_ids", {})
     plugin.RETRY_TIMES = config.get("retry_times", 3)
     plugin.ENABLE_PROXY = config.get("enable_proxy", False)
@@ -148,6 +158,8 @@ def apply_hot_update(plugin, key, value):
     """/steam set 热更新：改 config 并同步已暴露的运行时属性。"""
     if key not in plugin.config and key not in OWNED_GAMES_HOT_KEYS:
         return False, f"无效参数: {key}"
+    if key == "steam_group_mapping":
+        return False, "请在插件配置或群聊管理页添加监控映射"
     old = plugin.config.get(key)
     if key in OWNED_GAMES_HOT_KEYS:
         # 游戏库新入库相关配置：老配置尚未合并新键时也允许热更新；
@@ -178,7 +190,7 @@ def apply_hot_update(plugin, key, value):
     elif isinstance(old, list):
         value = [int(x.strip()) for x in value.split(",") if x.strip()]
     plugin.config[key] = value
-    plugin.API_KEY = plugin.config.get("steam_api_key", "")
+    sync_keys(plugin)
     plugin.STEAM_IDS = plugin.config.get("steam_ids", [])
     plugin.RETRY_TIMES = plugin.config.get("retry_times", 3)
     plugin.GROUP_ID = plugin.config.get("notify_group_id", None)
@@ -188,4 +200,6 @@ def apply_hot_update(plugin, key, value):
     )
     if hasattr(plugin.config, "save_config"):
         plugin.config.save_config()
+    if key.endswith(("_key", "_secret")):
+        return True, f"已更新 {key}"
     return True, f"已设置 {key} = {value}"

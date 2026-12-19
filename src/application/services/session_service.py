@@ -1,4 +1,5 @@
 import asyncio
+import time
 from collections import defaultdict
 from typing import Any, Dict, Optional, Tuple
 
@@ -360,6 +361,16 @@ class SessionService:
                     else:
                         asyncio.create_task(result)
 
+    def _duplicate_start(self, session):
+        now = time.monotonic()
+        recent = getattr(self, "_recent_starts", {})
+        key = (session.group_id, session.sid, session.gameid)
+        if key in recent and now - recent[key] < 10:
+            return True
+        self._recent_starts = {k: t for k, t in recent.items() if now - t < 10}
+        self._recent_starts[key] = now
+        return False
+
     async def _on_started(self, session: PlayingSession, *, player_name, game_name, status, skip_push):
         plugin = self._plugin
         recent = plugin.group_recent_games.setdefault(session.group_id, [])
@@ -368,7 +379,7 @@ class SessionService:
             if len(recent) > 8:
                 recent.pop(0)
         monitor_on = getattr(plugin, "group_monitor_enabled", {}).get(session.group_id, True)
-        if not skip_push and monitor_on and not self._skip_game(session.gameid) and plugin.config.get("enable_game_start_notify", True):
+        if not skip_push and monitor_on and not self._skip_game(session.gameid) and plugin.config.get("enable_game_start_notify", True) and not self._duplicate_start(session):
             enqueue_notifications(plugin, session.group_id, [{
                 "type": "start",
                 "name": player_name or session.sid,

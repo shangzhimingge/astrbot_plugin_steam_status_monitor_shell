@@ -35,7 +35,7 @@ class AchievementTrackingMixin:
                 if achievements_b is None:
                     cnt = self.achievement_fail_count.get(fail_key, 0) + 1
                     self.achievement_fail_count[fail_key] = cnt
-                    if cnt >= 10:
+                    if cnt >= 10 and getattr(self, "config", {}).get("enable_failure_blacklist", True):
                         self._blacklist_game(gameid, game_name)
                         break
                     continue
@@ -193,6 +193,8 @@ class AchievementTrackingMixin:
     def _blacklist_game(self, gameid, game_name: str = "") -> bool:
         """当天失败 10 次后拉黑并落盘（含原因与游戏名，重启后保留）。"""
         monitor = getattr(self, "achievement_monitor", None)
+        if not getattr(self, "config", {}).get("enable_failure_blacklist", True):
+            return False
         adder = getattr(monitor, "add_to_blacklist", None) if monitor is not None else None
         if not callable(adder):
             logger.warning(f"[成就黑名单] 成就监控未初始化，无法持久化 gameid={gameid}")

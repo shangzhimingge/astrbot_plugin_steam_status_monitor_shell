@@ -1,8 +1,19 @@
 {
   "steam_api_key": {
-    "description": "Steam Web API Key",
+    "description": "Steam Web API Key（多个用逗号分隔，状态轮询自动轮换）",
     "type": "string",
     "hint": "必填项-请在 https://steamcommunity.com/dev/apikey 获取 "
+  },
+  "steam_group_mapping": {
+    "description": "批量添加监控（增量导入，删除请到群聊管理）",
+    "type": "list",
+    "hint": "每行 SteamID64|群号 或 SteamID64|平台:GroupMessage:会话ID；重载后应用。",
+    "default": []
+  },
+  "enable_failure_blacklist": {
+    "description": "成就获取连续失败时自动加入黑名单（不影响明确无成就的游戏）",
+    "type": "bool",
+    "default": true
   },
   "sgdb_api_key": {
     "description": "SteamGridDB API Key",

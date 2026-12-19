@@ -2,6 +2,7 @@
 """AstrBot Plugin Pages API for the Steam Monitor dashboard."""
 import asyncio
 import base64
+import json
 import mimetypes
 import os
 from datetime import datetime
@@ -18,6 +19,7 @@ from .response_cache import AsyncTTLCache
 from ...application.services.monitor_admin import MonitorAdminService
 from ...shared.network import configure_tls, httpx_client_kwargs
 from ...shared.logging import logger
+from ...shared.paths import PROJECT_ROOT
 from ...shared.utils.notify_session import is_valid_group_id
 from .statistics import (
     MAX_PROFILE_DAYS,
@@ -43,6 +45,8 @@ except ImportError:
 PLUGIN_NAME = "steam_status_monitor_V3"
 
 # WebUI 保存时做范围校验的整数配置：key -> (最小值, 最大值)
+SETTINGS_SCHEMA = json.loads((PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+
 WEB_INT_RANGES = {
     "owned_games_auto_compact_threshold": (1, 20),
     "owned_games_compact_page_size": (1, 20),
@@ -147,6 +151,15 @@ def safe_api(handler):
             return error_response(str(e), status_code=500)
 
     return wrapper
+
+
+def _resume_web_groups(plugin):
+    if not getattr(plugin, "API_KEY", None) or not hasattr(plugin, "running_groups"):
+        return
+    plugin._auto_fill_notify_sessions()
+    for gid in plugin.notify_sessions:
+        if plugin.group_steam_ids.get(gid) and plugin.group_monitor_enabled.get(gid, True):
+            plugin.running_groups.add(gid)
 
 
 class WebAdminAPI:
@@ -812,6 +825,12 @@ class WebAdminAPI:
             return json_response({"error": "invalid JSON"}, status_code=400)
         gid = str(data.get("group_id", "")).strip()
         text = str(data.get("text", ""))
+        from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session
+        session = gid if is_sendable_group_session(gid) else ""
+        if session:
+            gid = extract_group_session_id(session)
+            if getattr(p, "notify_sessions", {}).get(gid, session) != session:
+                return error_response("群已绑定其他会话，请确认目标平台", status_code=400)
         if not is_valid_group_id(gid):
             return json_response({"error": "group_id required"}, status_code=400)
         if not text.strip():
@@ -838,8 +857,8 @@ class WebAdminAPI:
             # 解析SteamID（支持好友码/URL/链接）
             try:
                 sid = await p.resolve_steam_input(raw_sid)
-            except Exception as e:
-                errors.append(f"第{i+1}行: 解析失败 - {e}")
+            except Exception:
+                errors.append(f"第{i+1}行: 解析失败，请检查链接和 API Key")
                 continue
             if not sid or not sid.isdigit() or len(sid) != 17:
                 errors.append(f"第{i+1}行: 无效SteamID - {raw_sid}")
@@ -872,9 +891,14 @@ class WebAdminAPI:
                 self.admin.set_binding(str(qq), sid, nickname or "*")
 
         if imported:
+            if session:
+                p.notify_sessions[gid] = session
+                p._save_notify_session()
+            _resume_web_groups(p)
             self._invalidate_statistics_cache()
         return json_response({
             "ok": True,
+            "monitoring": gid in getattr(p, "running_groups", set()),
             "imported": len(imported),
             "errors": errors,
         })
@@ -1039,9 +1063,10 @@ class WebAdminAPI:
     async def _api_settings_get(self, request):
         p = self.plugin
         config = dict(p.config)
-        for key in ("steam_api_key", "sgdb_api_key"):
+        for key in ("steam_api_key", "sgdb_api_key", "itad_api_key", "qq_official_secret"):
             if config.get(key):
-                config[key] = "******" + config[key][-4:] if len(config[key]) > 4 else "******"
+                config[key] = "******"
+        config.pop("steam_api_keys", None)
         config.pop("web_port", None)
         return json_response(config)
 
@@ -1051,7 +1076,29 @@ class WebAdminAPI:
             data = await request.json()
         except Exception:
             return json_response({"error": "invalid JSON"}, status_code=400)
-        skip_keys = {"steam_api_key", "sgdb_api_key"}
+        from ...plugin.shell_import import mapping, import_rows, keys
+        from ...plugin.runtime_config import sync_keys
+        skip_keys = {"steam_api_key", "sgdb_api_key", "itad_api_key", "qq_official_secret"}
+        if not isinstance(data, dict):
+            return error_response("需要配置对象", status_code=400)
+        if "steam_group_mapping" in data:
+            entries = data["steam_group_mapping"]
+            if not isinstance(entries, list) or not all(isinstance(v, str) for v in entries):
+                return error_response("监控映射应为字符串列表", status_code=400)
+            for index, row in enumerate(entries, 1):
+                try:
+                    mapping(row)
+                except ValueError as exc:
+                    return error_response(f"第{index}行：{exc}", status_code=400)
+        if "enable_failure_blacklist" in data and not isinstance(data["enable_failure_blacklist"], bool):
+            return error_response("黑名单开关应为布尔值", status_code=400)
+        if "steam_api_key" in data:
+            data["steam_api_key"] = ",".join(keys(data["steam_api_key"]))
+        for field in ("steam_api_base", "steam_store_base", "sgdb_api_base"):
+            base = str(data.get(field) or "").strip()
+            if base and not base.startswith(("http://", "https://")):
+                return error_response(f"{field} 必须以 http:// 或 https:// 开头", status_code=400)
+        before = dict(p.config)
         # 这两类键必须先校验再落盘：原实现是「先 p.config[key] = value 再分支处理」，
         # 校验失败时脏值已经写进配置，接口虽返 400 但配置已被污染。
         validated = {}
@@ -1075,70 +1122,78 @@ class WebAdminAPI:
                         f"{key} 取值范围为 {low}-{high}", status_code=400
                     )
                 validated[key] = number
+        updates = {}
         for key, value in data.items():
-            if key in validated:
-                p.config[key] = validated[key]
+            if key not in SETTINGS_SCHEMA or key.startswith("qq_"):
+                return error_response("未知设置或需要使用 QQ 专用配置页", status_code=400)
+            field = SETTINGS_SCHEMA[key]
+            value = validated.get(key, value)
+            if key in skip_keys and str(value).startswith("******"):
                 continue
-            if key in skip_keys:
-                raw = str(value)
-                if not raw.startswith("******"):
-                    p.config[key] = raw
-                continue
-            p.config[key] = value
-            if key == "fixed_poll_interval":
-                p.fixed_poll_interval = int(value) if value else 0
-            elif key == "smart_poll_intervals":
-                if isinstance(value, str):
-                    p.smart_poll_intervals = [int(x.strip()) for x in value.split(",") if x.strip()]
-                    p.config[key] = ",".join(str(x) for x in p.smart_poll_intervals)
-            elif key == "enable_game_start_notify":
-                p.config[key] = bool(value)
-            elif key == "enable_game_end_notify":
-                p.config[key] = bool(value)
-            elif key == "enable_network_fluctuation_notify":
-                p.config[key] = bool(value)
-            elif key == "enable_user_online_notify":
-                p.config[key] = bool(value)
-            elif key == "enable_user_offline_notify":
-                p.config[key] = bool(value)
-            elif key == "enable_achievement_poll":
-                p.config[key] = bool(value)
-            elif key == "enable_steam_style":
-                p.config[key] = bool(value)
-            elif key == "notify_send_image":
-                p.config[key] = bool(value)
-            elif key == "notify_send_text":
-                p.config[key] = bool(value)
-            elif key == "enable_proxy":
-                p.config[key] = bool(value)
-                p.proxy = p.config.get("proxy_url") if bool(value) and p.config.get("proxy_url") else None
-            elif key == "proxy_url":
-                p.config[key] = str(value)
-                p.proxy = str(value) if p.config.get("enable_proxy") and value else None
-            elif key in {"steam_api_base", "steam_store_base", "sgdb_api_base"}:
-                base_url = str(value or "").strip().rstrip("/")
-                if base_url and not base_url.startswith(("http://", "https://")):
-                    return error_response(f"{key} 必须以 http:// 或 https:// 开头", status_code=400)
-                p.config[key] = base_url
-                if key == "steam_api_base":
-                    p.STEAM_API_BASE = base_url or "https://api.steampowered.com"
-                elif key == "steam_store_base":
-                    p.STEAM_STORE_BASE = base_url or "https://store.steampowered.com"
-                else:
-                    p.SGDB_API_BASE = base_url or "https://www.steamgriddb.com"
-                if hasattr(p, "achievement_monitor"):
-                    p.achievement_monitor.steam_api_base = p.STEAM_API_BASE
-            elif key == "ssl_ca_file":
-                try:
-                    configure_tls(value)
-                except ValueError as exc:
-                    return error_response(str(exc), status_code=400)
-                p.SSL_CA_FILE = str(value or "")
+            if field["type"] == "int":
+                if type(value) is not int or value < 0:
+                    return error_response(f"{key} 应为非负整数", status_code=400)
+                if key in ("retry_times", "max_group_size", "owned_games_poll_interval") and not value:
+                    return error_response(f"{key} 应大于零", status_code=400)
+            if field["type"] == "bool" and not isinstance(value, bool):
+                return error_response(f"{key} 应为布尔值", status_code=400)
+            if field["type"] == "string" and not isinstance(value, str):
+                return error_response(f"{key} 应为字符串", status_code=400)
+            if "options" in field and value not in field["options"]:
+                return error_response(f"{key} 不在可选范围", status_code=400)
+            if key.endswith("_base"):
+                value = value.strip().rstrip("/")
+            if key == "smart_poll_intervals":
+                parts = [x.strip() for x in value.split(",")]
+                if len(parts) != 6 or not all(x.isdecimal() and int(x) > 0 for x in parts):
+                    return error_response("智能轮询间隔需要六个正整数", status_code=400)
+                value = ",".join(parts)
+            updates[key] = value
+        if "ssl_ca_file" in updates:
+            try:
+                configure_tls(updates["ssl_ca_file"])
+            except (OSError, ValueError) as exc:
+                return error_response(str(exc), status_code=400)
+        p.config.update(updates)
+        try:
+            if hasattr(p.config, "save_config"):
+                p.config.save_config()
+        except Exception:
+            p.config.clear()
+            p.config.update(before)
+            if "ssl_ca_file" in updates:
+                configure_tls(before.get("ssl_ca_file"))
+            return error_response("插件配置保存失败，请检查文件权限", status_code=500)
+        if "smart_poll_intervals" in updates:
+            p.smart_poll_intervals = list(map(int, updates["smart_poll_intervals"].split(",")))
+        for field, fallback in (("steam_api_base", "https://api.steampowered.com"),
+                                ("steam_store_base", "https://store.steampowered.com"),
+                                ("sgdb_api_base", "https://www.steamgriddb.com")):
+            if field in updates:
+                setattr(p, field.upper(), updates[field] or fallback)
+        if "ssl_ca_file" in updates:
+            p.SSL_CA_FILE = updates["ssl_ca_file"]
+        if "enable_proxy" in updates or "proxy_url" in updates:
+            p.ENABLE_PROXY = p.config.get("enable_proxy", False)
+            p.PROXY_URL = p.config.get("proxy_url", "")
+            p.proxy = (p.PROXY_URL or None) if p.ENABLE_PROXY else None
         if hasattr(p, "achievement_monitor"):
             p.achievement_monitor.proxy = p.proxy
-        if hasattr(p.config, "save_config"):
-            p.config.save_config()
-        return json_response({"ok": True})
+            p.achievement_monitor.steam_api_base = p.STEAM_API_BASE
+        sync_keys(p)
+        for key, attr in (("fixed_poll_interval", "fixed_poll_interval"), ("retry_times", "RETRY_TIMES"), ("max_group_size", "max_group_size"),
+                          ("detailed_poll_log", "detailed_poll_log"), ("rank_push_hour", "rank_push_hour"),
+                          ("rank_push_minute", "rank_push_minute")):
+            if key in data:
+                setattr(p, attr, p.config[key])
+        warning = ""
+        if "steam_group_mapping" in data:
+            if not import_rows(p):
+                warning = "配置已保存，部分映射未导入，请检查群容量或文件权限后重载"
+            self._invalidate_statistics_cache()
+        if "steam_group_mapping" in data or "steam_api_key" in data:
+            _resume_web_groups(p)
+        return json_response({"ok": True, "warning": warning})
 
     # ────── QQ Official Settings ──────
 

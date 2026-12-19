@@ -4,7 +4,6 @@ from astrbot.api.event import filter, AstrMessageEvent
 import time
 import asyncio
 import json
-import os
 from ..application.services.monitor_admin import MonitorAdminService
 from ..application.services.monitor_control import MonitorControlService
 from ..application.services.ranking import RankingService
@@ -63,6 +62,14 @@ class SteamStatusMonitorV3(
         self._session_meta = {}           # {(group_id, sid): {player_name, game_name, avatar_url}}
         self.superpower = SuperpowerPicker(ABILITIES_PATH)
         self._game_name_cache = {}  # 修复: 游戏名缓存，防止 AttributeError
+        from ..infrastructure.persistence.data_dir import ensure_plugin_data_dir
+        from .shell_import import prepare, import_rows
+        self.data_dir = str(ensure_plugin_data_dir())
+        legacy = []
+        try:
+            legacy = prepare(config, self.data_dir)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning(f"[Shell] 导入未完成，请检查旧配置和数据文件后重载：{type(exc).__name__}")
         apply_runtime_config(self, config)
         self.price_candidates = PriceCandidateCache()
         self.next_poll_time = {}  # {group_id: {steamid: next_time}}
@@ -71,11 +78,6 @@ class SteamStatusMonitorV3(
         self._presence_online_since = {}
         self._presence_pending_offline = {}
         self._presence_settled_offline_at = {}
-        # 数据持久化目录：统一到 AstrBot 规范的 data/plugin_data/<plugin_name>/；
-        # 升级后首次启动自动迁移旧目录 data/steam_status_monitor/ 的数据（仅一次，旧目录保留作备份）
-        from ..infrastructure.persistence.data_dir import ensure_plugin_data_dir
-        self.data_dir = str(ensure_plugin_data_dir())
-        os.makedirs(self.data_dir, exist_ok=True)
         self.font_pack = FontPackService(
             self.data_dir,
             proxy=self.proxy,
@@ -85,8 +87,14 @@ class SteamStatusMonitorV3(
         )
         self._font_pack_task = self.font_pack.ensure_ready()
         self._load_group_steam_ids()  # 新增：优先从 steam_groups.json 加载
-        self._load_persistent_data()
         self._load_notify_session()
+        self._load_push_groups()
+        self.monitor_admin = MonitorAdminService(self)
+        try:
+            import_rows(self, legacy)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning(f"[Shell] 映射未完全导入，请检查文件后重载：{type(exc).__name__}")
+        self._load_persistent_data()
         # 成就监控
         self.achievement_monitor = AchievementMonitor(self.data_dir, steam_api_base=self.STEAM_API_BASE, proxy=self.proxy)
         # 首次启动：校验历史成就黑名单，自动移出被误拉黑（本身有成就）的游戏；仅执行一次
@@ -124,7 +132,6 @@ class SteamStatusMonitorV3(
         # 保存任务引用，便于 terminate 时取消，防止重载/禁用后残留多实例并发
         self._poll_loop_task = asyncio.create_task(self.global_poll_and_log_loop())
         self._init_poll_task = asyncio.create_task(self.init_poll_time_once())
-        self._load_push_groups()  # <--- 修复：确保push_groups属性初始化
         # --- 排行榜功能：游玩时长记录 + 去重缓存 + 每日推送开关 ---
         self.play_records = {}              # {date_str: {steamid: {gameid: {name, minutes}}}}
         self.session_records = {}           # {steamid: [session_dict]} 甘特图/热力图数据
@@ -140,7 +147,6 @@ class SteamStatusMonitorV3(
             initialize_steam_store_client(self)
         )
         self.monitor_control = MonitorControlService(self)
-        self.monitor_admin = MonitorAdminService(self)
         self.player_status_view = PlayerStatusViewService(self)
         self.rank_view = RankViewService(self)
         self.rank_push_groups = []          # 开启了每日排行榜推送的群列表

@@ -1,0 +1,161 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+
+from src.application.services.achievement_tracking import AchievementTrackingMixin
+from src.application.services.monitor_admin import MonitorAdminService
+from src.application.services.session_service import SessionService
+from src.domain.monitoring import MonitorStateStore, StateBackedMonitorMixin
+from src.infrastructure.clients.steam import SteamClientMixin, _status_backoff
+from src.infrastructure.persistence.plugin_data import PersistenceMixin
+from src.plugin.runtime_config import sync_keys
+from src.plugin.shell_import import prepare, import_rows, read, write, mapping
+from src.presentation.web.admin_api import WebAdminAPI
+
+
+SID = "76561198123456789"
+OTHER = "76561198123456780"
+SESSION = "bot:GroupMessage:42_123"
+
+
+class Config(dict):
+    def save_config(self):
+        write(self.config_path, self)
+
+
+class Plugin(StateBackedMonitorMixin, PersistenceMixin, SteamClientMixin):
+    def __init__(self, root):
+        dest = root / "steam_status_monitor_V3"
+        dest.mkdir(exist_ok=True)
+        self.data_dir = str(dest)
+        self.config = Config(read(root / "target.json"))
+        self.config.config_path = root / "target.json"
+        rows = prepare(self.config, dest)
+        self.max_group_size = self.config.get("max_group_size", 20)
+        self.monitor_state = MonitorStateStore()
+        self.monitor_admin = MonitorAdminService(self)
+        self._load_group_steam_ids()
+        self._load_notify_session()
+        self._load_push_groups()
+        self._platform_id = None
+        self.group_monitor_enabled = {}
+        self.running_groups = set()
+        sync_keys(self)
+        import_rows(self, rows)
+
+
+def request(payload):
+    return SimpleNamespace(json=AsyncMock(return_value=payload))
+
+
+def test_migrate_reload_and_delete(tmp_path):
+    old = tmp_path / "steam_status_monitor"
+    old.mkdir()
+    write(old / "steam_groups.json", {"123": [SID], "456": [SID]})
+    write(old / "group_123_states.json", {SID: {"gameid": "42"}})
+    source = tmp_path / "astrbot_plugin_steam_status_monitor_shell_config.json"
+    write(source, {"steam_api_key": ["one", "two", "one"], "fixed_poll_interval": 25,
+                   "steam_group_mapping": [SID + "|" + SESSION], "sgdb_api_key": "old"})
+    write(tmp_path / "target.json", {"sgdb_api_key": "keep"})
+    p = Plugin(tmp_path)
+    assert p.steam_api_keys == ["one", "two"]
+    assert p.config["sgdb_api_key"] == "keep"
+    assert p.config["fixed_poll_interval"] == 25
+    assert p.config["enable_failure_blacklist"] is False
+    assert p.group_steam_ids["123"] == [SID]
+    assert p.push_groups == {SID: ["456"]}
+    assert p.notify_sessions == {"123": SESSION}
+    assert read(tmp_path / "steam_status_monitor_V3/group_123_states.json")[SID]["gameid"] == "42"
+    p.group_steam_ids.clear()
+    p._save_group_steam_ids()
+    assert not Plugin(tmp_path).group_steam_ids
+    assert read(source)["sgdb_api_key"] == "old"
+
+
+def test_bad_source_retry(tmp_path):
+    file = tmp_path / "steam_status_monitor_shell_config.json"
+    file.write_text("{")
+    with pytest.raises(ValueError):
+        Plugin(tmp_path)
+    write(file, {"steam_api_keys": ["one", "two"]})
+    assert Plugin(tmp_path).API_KEY == "one"
+    assert mapping(SID + "|qq:GroupMessage:ABCDEF_123")[1] == "ABCDEF_123"
+
+
+@pytest.mark.asyncio
+async def test_settings_persist_and_quick_import(tmp_path):
+    p = Plugin(tmp_path)
+    api = WebAdminAPI(p)
+    await api._api_settings_update(request({"steam_api_key": "secret1,secret2",
+        "steam_group_mapping": [SID + "|" + SESSION], "retry_times": 5,
+        "enable_failure_blacklist": False}))
+    assert p.API_KEY == "secret1" and p.RETRY_TIMES == 5
+    assert p.running_groups == {"123"}
+    result = await api._api_settings_get(request({}))
+    assert "secret1" not in str(result.body)
+    await api._api_settings_update(request({"steam_api_key": "******", "retry_times": 4}))
+    assert p.steam_api_keys == ["secret1", "secret2"]
+    p.resolve_steam_input = AsyncMock(return_value=OTHER)
+    await api._api_groups_import_batch(request({"group_id": "bot:GroupMessage:42_456", "text": OTHER}))
+    new = Plugin(tmp_path)
+    assert new.config["retry_times"] == 4
+    assert new.config["enable_failure_blacklist"] is False
+    assert new.notify_sessions["456"] == "bot:GroupMessage:42_456"
+    assert new.group_steam_ids["456"] == [OTHER]
+    assert new.group_steam_ids["123"] == [SID]
+
+
+@pytest.mark.asyncio
+async def test_invalid_mapping_and_write_failure(tmp_path):
+    p = Plugin(tmp_path)
+    api = WebAdminAPI(p)
+    await api._api_settings_update(request({"retry_times": 8, "steam_group_mapping": ["bad"]}))
+    assert not p.config
+    p.config.save_config = Mock(side_effect=OSError())
+    await api._api_settings_update(request({"steam_api_key": "test", "retry_times": 5}))
+    assert not p.config and not p.API_KEY
+
+
+@pytest.mark.asyncio
+async def test_status_rotation(tmp_path):
+    p = Plugin(tmp_path)
+    p.config.update(steam_api_key="a,b")
+    sync_keys(p)
+    p.STEAM_API_BASE = "https://example.invalid"
+    p.proxy = None
+    get = AsyncMock(side_effect=[
+        Mock(status_code=429), Mock(status_code=200, json=lambda: {"response": {}}),
+        Mock(status_code=200, json=lambda: {"response": {"players": [{"steamid": SID}]}})])
+    with patch("src.infrastructure.clients.steam.httpx.AsyncClient") as client, patch("asyncio.sleep"):
+        client.return_value.__aenter__.return_value.get = get
+        assert SID in await p.fetch_player_statuses_batch([SID], retry=3)
+    assert [call.args[0].split("?key=")[1][0] for call in get.await_args_list] == ["a", "b", "a"]
+
+
+def test_start_dedup_and_failure_blacklist():
+    service = SessionService(None)
+    session = SimpleNamespace(group_id="123", sid=SID, gameid="42")
+    with patch("src.application.services.session_service.time.monotonic", side_effect=[0, 9, 10]):
+        assert not service._duplicate_start(session)
+        assert service._duplicate_start(session)
+        assert not service._duplicate_start(session)
+    owner = SimpleNamespace(config={"enable_failure_blacklist": False}, achievement_monitor=Mock())
+    assert not AchievementTrackingMixin._blacklist_game(owner, "42")
+    owner.achievement_monitor.add_to_blacklist.assert_not_called()
+
+
+def test_retry_after_and_large_group(tmp_path):
+    response = SimpleNamespace(status_code=429, headers={"Retry-After": "7"})
+    assert _status_backoff(response, 1) == 7
+    response.headers["Retry-After"] = "Thu, 01 Jan 1970 00:01:00 GMT"
+    with patch("src.infrastructure.clients.steam.time.time", return_value=50):
+        assert _status_backoff(response, 1) == 10
+    old = tmp_path / "steam_status_monitor"
+    old.mkdir()
+    players = [str(int(SID) + i) for i in range(25)]
+    write(old / "steam_groups.json", {"123": players})
+    p = Plugin(tmp_path)
+    assert p.group_steam_ids["123"] == players
+    assert p.max_group_size == 25

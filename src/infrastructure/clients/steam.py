@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+import random
+from email.utils import parsedate_to_datetime
 import time
 
 import httpx
@@ -170,6 +172,30 @@ def classify_steam_store_error(exc) -> ProviderError:
     return ProviderError("UPSTREAM_ERROR", "Steam 商店请求失败", retryable=True)
 
 
+def _status_backoff(response, delay):
+    if getattr(response, "status_code", None) in (420, 429):
+        value = getattr(response, "headers", {}).get("Retry-After")
+        if isinstance(value, str):
+            try:
+                seconds = float(value)
+            except ValueError:
+                try:
+                    seconds = parsedate_to_datetime(value).timestamp() - time.time()
+                except (ValueError, TypeError, OverflowError, OSError):
+                    seconds = None
+            if seconds is not None:
+                return min(300, max(0, seconds))
+    return random.uniform(0.5, 1.5) * delay
+
+
+def _status_url(owner, ids):
+    pool = getattr(owner, "steam_api_keys", None) or [owner.API_KEY]
+    index = getattr(owner, "steam_key_cursor", 0) % len(pool)
+    owner.steam_key_cursor = (index + 1) % len(pool)
+    return (f"{owner.STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
+            f"?key={pool[index]}&steamids={ids}")
+
+
 class SteamClientMixin:
     def _remember_store_error(self, error: ProviderError):
         self.last_store_error = error
@@ -201,16 +227,13 @@ class SteamClientMixin:
 
     async def fetch_player_status(self, steam_id, retry=None):
         '''拉取单个玩家的 Steam 状态，失败自动重试多次并指数退避'''
-        url = (
-            f"{self.STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
-            f"?key={self.API_KEY}&steamids={steam_id}"
-        )
         delay = 1
         retry = retry if retry is not None else self.RETRY_TIMES
         for attempt in range(retry):
+            resp = None
             try:
                 async with httpx.AsyncClient(timeout=15, **httpx_client_kwargs(self.proxy)) as client:
-                    resp = await client.get(url)
+                    resp = await client.get(_status_url(self, steam_id))
                     if resp.status_code != 200:
                         raise Exception(f"HTTP {resp.status_code}")
                     try:
@@ -236,7 +259,7 @@ class SteamClientMixin:
             except Exception as e:
                 logger.warning(f"拉取 Steam 状态失败: {format_exception(e)} (SteamID: {steam_id}, 第{attempt+1}次重试)")
                 if attempt < retry - 1:
-                    await asyncio.sleep(delay)
+                    await asyncio.sleep(_status_backoff(resp, delay))
                     delay *= 2
         logger.error(f"SteamID {steam_id} 状态获取失败，已重试{retry}次")
         return None
@@ -256,23 +279,19 @@ class SteamClientMixin:
         id_batches = [steam_ids[i:i+BATCH_SIZE] for i in range(0, len(steam_ids), BATCH_SIZE)]
         for batch in id_batches:
             ids_str = ",".join(batch)
-            url = (
-                f"{self.STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
-                f"?key={self.API_KEY}&steamids={ids_str}"
-            )
             delay = 1
             for attempt in range(retry):
+                resp = None
                 try:
                     async with httpx.AsyncClient(timeout=15, **httpx_client_kwargs(self.proxy)) as client:
-                        resp = await client.get(url)
+                        resp = await client.get(_status_url(self, ids_str))
                         if resp.status_code != 200:
                             raise Exception(f"HTTP {resp.status_code}")
                         data = resp.json()
                         resp_data = data.get('response')
-                        if not isinstance(resp_data, dict):
-                            logger.warning(f"[批量查询] Steam 返回异常响应（类型={type(resp_data).__name__}，值={resp_data}），疑似 API Key 无效或触发限流，本批降级处理")
-                            resp_data = {}
-                        players = resp_data.get('players') or []
+                        players = resp_data.get("players") if isinstance(resp_data, dict) else None
+                        if not isinstance(players, list) or not all(isinstance(p, dict) for p in players):
+                            raise ValueError("Steam 玩家列表格式异常")
                         for player in players:
                             sid = player.get('steamid')
                             if sid and sid in batch:
@@ -293,7 +312,7 @@ class SteamClientMixin:
                 except Exception as e:
                     logger.warning(f"[批量查询] 失败: {format_exception(e)} (本批 {len(batch)} 个 ID, 第{attempt+1}次重试)")
                     if attempt < retry - 1:
-                        await asyncio.sleep(delay)
+                        await asyncio.sleep(_status_backoff(resp, delay))
                         delay *= 2
                     else:
                         logger.error(
