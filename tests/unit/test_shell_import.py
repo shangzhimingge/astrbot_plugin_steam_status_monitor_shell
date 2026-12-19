@@ -515,3 +515,67 @@ async def test_promote_new_group_remove_old_batch_and_validate_flag(tmp_path):
     assert restored.push_groups == {SID: ["456", "789", "999"]}
     assert restored.group_steam_ids["555"] == [SID, OTHER]
     assert restored.group_steam_ids["123"] == restored.group_steam_ids["456"] == []
+
+
+@pytest.mark.asyncio
+async def test_edit_routes_mixed_delta_preserves_owners_state_and_untouched_routes(tmp_path):
+    from src.domain.monitoring.session import PlayingSession
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    p.monitor_admin.add_player("789", OTHER)
+    p.playing_sessions["123", SID] = PlayingSession(SID, "42", 101, "playing", "123")
+    p.next_poll_time["123"] = {SID: 200}
+    joined_platform(p, "555")
+    p._save_push_groups = Mock(wraps=p._save_push_groups)
+    payload = {"owners": {SID: "123", OTHER: "456"}, "edits": {
+        "555": {"enabled": True, "previous": [], "platform": "bot"},
+        "789": {"enabled": False, "previous": [SID, OTHER]},
+        "456": {"enabled": False, "previous": [SID]},
+    }}
+    response = await WebAdminAPI(p)._api_groups_edit_routes(request(payload))
+    assert json.loads(response.body) == {"ok": True, "added": 2, "removed": 3}
+    p._save_push_groups.assert_called_once()
+    p._save_persistent_data.assert_not_called()
+    assert p.playing_sessions["123", SID].started_at == 101
+    assert p.next_poll_time["123"][SID] == 200 and p.running_groups == {"123", "456"}
+    restored = Plugin(tmp_path)
+    assert restored.notify_sessions["555"] == "bot:GroupMessage:0_555"
+    assert restored.push_groups == {SID: ["999", "555"], OTHER: ["555"]}
+    assert restored.group_steam_ids["123"] == [SID] and restored.group_steam_ids["456"] == [OTHER]
+
+
+@pytest.mark.asyncio
+async def test_edit_routes_partial_fill_and_primary_exclusion(tmp_path):
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    bot = joined_platform(p, "789")
+    bot.get_group_list.return_value.append({"group_id": "123"})
+    payload = {"owners": {SID: "123", OTHER: "456"}, "edits": {
+        "789": {"enabled": True, "previous": [SID], "platform": "bot"},
+        "123": {"enabled": True, "previous": [], "platform": "bot"},
+    }}
+    response = await WebAdminAPI(p)._api_groups_edit_routes(request(payload))
+    assert json.loads(response.body)["added"] == 2
+    assert p.push_groups[SID] == ["456", "789", "999"]
+    assert set(p.push_groups[OTHER]) == {"123", "789"}
+
+
+@pytest.mark.asyncio
+async def test_edit_routes_reject_stale_batch_before_writing(tmp_path):
+    p = deletion_plugin(tmp_path)
+    joined_platform(p, "555")
+    api = WebAdminAPI(p)
+    payload = {"owners": {SID: "123"}, "edits": {
+        "555": {"enabled": True, "previous": [], "platform": "bot"},
+        "789": {"enabled": False, "previous": []},
+    }}
+    assert (await api._api_groups_edit_routes(request(payload))).status_code == 409
+    payload["edits"]["789"]["previous"] = [SID]
+    payload["owners"][SID] = "456"
+    assert (await api._api_groups_edit_routes(request(payload))).status_code == 409
+    payload["owners"][SID] = "123"
+    payload["edits"]["555"]["platform"] = "wrong"
+    assert (await api._api_groups_edit_routes(request(payload))).status_code == 409
+    payload["edits"]["789"]["enabled"] = "false"
+    assert (await api._api_groups_edit_routes(request(payload))).status_code == 400
+    assert p.push_groups[SID] == ["456", "789", "999"] and "555" not in p.notify_sessions

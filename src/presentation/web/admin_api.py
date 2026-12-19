@@ -203,6 +203,7 @@ class WebAdminAPI:
         r("POST", "/groups/add", self._api_groups_add)
         r("POST", "/groups/delete", self._api_groups_delete)
         r("POST", "/groups/delete-batch", self._api_groups_delete_batch)
+        r("POST", "/groups/edit-routes", self._api_groups_edit_routes)
         r("POST", "/groups/promote", self._api_groups_promote)
         r("POST", "/groups/add-group", self._api_groups_add_group)
         r("POST", "/groups/delete-group", self._api_groups_delete_group)
@@ -735,6 +736,45 @@ class WebAdminAPI:
             self.admin.set_binding(qq, sid, nick or "*")
         self._invalidate_statistics_cache()
         return json_response({"ok": True, "message": result.message})
+
+    async def _api_groups_edit_routes(self, request):
+        from .group_names import group_directory
+
+        try:
+            data = await request.json()
+        except Exception:
+            return error_response("无效请求", status_code=400)
+        owners = data.get("owners") if isinstance(data, dict) else None
+        edits = data.get("edits") if isinstance(data, dict) else None
+        if not isinstance(owners, dict) or not owners or not all(
+            isinstance(sid, str) and sid.isdigit() and len(sid) == 17
+            and isinstance(owner, str) and is_valid_group_id(owner)
+            for sid, owner in owners.items()
+        ):
+            return error_response("请重新勾选已监控玩家", status_code=400)
+        if not isinstance(edits, dict) or not edits:
+            return error_response("请选择要修改的分发群", status_code=400)
+        for gid, edit in edits.items():
+            if not (isinstance(gid, str) and is_valid_group_id(gid) and isinstance(edit, dict)
+                    and isinstance(edit.get("enabled"), bool)
+                    and isinstance(edit.get("previous"), list)
+                    and all(isinstance(sid, str) and sid in owners for sid in edit["previous"])
+                    and (not edit["enabled"] or isinstance(edit.get("platform"), str))):
+                return error_response("分发群或玩家选择无效", status_code=400)
+        sessions = {}
+        if any(edit["enabled"] for edit in edits.values()):
+            directory = await group_directory(self.plugin, refresh=True, include_names=False)
+            for group in directory["joined_groups"]:
+                gid = group["id"]
+                if not group["conflict"] and edits.get(gid, {}).get("platform") == group["platform"]:
+                    sessions[gid] = group["session"]
+        try:
+            added, removed = self.admin.edit_push_routes(owners, edits, sessions)
+        except ValueError as exc:
+            return error_response(f"{exc}。本批未修改。", status_code=409)
+        if added or removed:
+            self._invalidate_statistics_cache()
+        return json_response({"ok": True, "added": added, "removed": removed})
 
     async def _api_groups_promote(self, request):
         try:

@@ -425,7 +425,7 @@ function monitorPlayerIndex(groups){
   return players;
 }
 
-async function renderGroups(restored=[]){
+async function renderGroups(restored=[],restorePlayers=[]){
   const [gData,bData]=await Promise.all([API.get("/api/groups"),API.get("/api/bindings")]);
   const groups=gData.groups||{};const gids=Object.keys(groups);const binds={}; (bData.bindings||[]).forEach(b=>{if(b.steamid)binds[b.steamid]={qq:b.qq,nickname:b.nickname}});
   const c=document.getElementById("content");
@@ -463,6 +463,19 @@ async function renderGroups(restored=[]){
           <button class="btn btn-sm" id="clear-players">清空勾选</button>
         </div>
         <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
+        <section id="route-panel" hidden>
+          <strong>批量编辑分发群</strong>
+          <p class="form-help">半选表示仅部分玩家已分发。点击补齐，再点全部移除；未改动的群保持原样。主监控关系不参与编辑。</p>
+          <input class="form-input" type="search" id="route-search" placeholder="搜索分发群名或群号" aria-label="搜索分发群">
+          <div class="mt-8" id="route-list" role="group" aria-label="分发群"></div>
+          <div class="flex-between mt-8">
+            <span id="route-summary" role="status"></span>
+            <div class="flex gap-8">
+              <button class="btn btn-sm" id="route-reset">撤销修改</button>
+              <button class="btn btn-primary" id="route-save" disabled>保存分发关系</button>
+            </div>
+          </div>
+        </section>
         <section id="promote-panel" hidden>
           <label class="form-label" for="promote-target">切换主监控群</label>
           <input class="form-input mt-8" id="promote-search" type="search" aria-label="搜索新主监控群" placeholder="搜索机器人已加入的群名或群号">
@@ -599,6 +612,103 @@ async function renderGroups(restored=[]){
     if(!await pageConfirm("确认将 "+names.join("、")+" 添加到 "+labels.join("、")+"？已有关系自动跳过，原主监控不变。")||!shareSubmit.isConnected)return;
     await submitMonitors(shareSubmit,recipients.map(g=>g.session),false,ids,targets());
   };
+  const routePanel=document.getElementById("route-panel");
+  const routeList=document.getElementById("route-list");
+  const routeSearch=document.getElementById("route-search");
+  const routeSave=document.getElementById("route-save");
+  const routeReset=document.getElementById("route-reset");
+  const routeEdits=new Map();
+  let routeKey="";
+  function renderRoutes(){
+    routePanel.hidden=!checked.size;
+    const key=JSON.stringify(Array.from(checked).sort());
+    if(routeKey!==key){
+      routeKey=key;
+      routeEdits.clear();
+      routeSearch.value="";
+    }
+    if(!checked.size)return;
+    const rows=Array.from(checked,sid=>players.get(sid));
+    const options=directory.filter(g=>!g.conflict);
+    const listed=new Set(options.map(g=>g.id));
+    for(const p of rows)for(const id of p.routes){
+      if(!listed.has(id)){
+        options.push({id,name:groupNames[id],platform:"",offline:true});
+        listed.add(id);
+      }
+    }
+    const query=routeSearch.value.trim().toLowerCase();
+    const scroll=routeList.scrollTop;
+    const items=[];
+    for(const g of options){
+      if(!g.id.includes(query)&&!(g.name||"").toLowerCase().includes(query))continue;
+      const eligible=rows.filter(p=>p.primary!==g.id);
+      const previous=eligible.filter(p=>p.routes.has(g.id)).map(p=>p.sid);
+      const edit=routeEdits.get(g.id);
+      const mixed=previous.length>0&&previous.length<eligible.length;
+      const row=document.createElement("label");
+      row.className="monitor-player";
+      const box=document.createElement("input");
+      box.type="checkbox";
+      box.value=g.id;
+      box.disabled=!eligible.length||!!(edit&&edit.platform!==g.platform);
+      box.indeterminate=!edit&&mixed;
+      box.checked=edit?edit.enabled:previous.length>0&&!mixed;
+      const body=document.createElement("span");
+      const label=[g.name||"未命名群",g.id,g.platform||"未连接，仅可移除"].join(" · ");
+      body.append(label);
+      const detail=document.createElement("span");
+      const locked=rows.length-eligible.length;
+      detail.textContent="已分发 "+previous.length+"/"+eligible.length+(locked?" · 主监控 "+locked+" 人已保护":"")+
+        (edit&&!box.disabled?(edit.enabled?" · 将补齐":" · 将移除"):"");
+      body.append(detail);
+      box.onchange=()=>{
+        const enabled=g.offline?false:box.checked;
+        if((edit&&g.offline)||(!mixed&&enabled===(previous.length>0)))routeEdits.delete(g.id);
+        else routeEdits.set(g.id,{enabled,previous,platform:g.platform,label,
+          count:enabled?eligible.length-previous.length:previous.length});
+        renderRoutes();
+      };
+      row.append(box,body);
+      if(mixed&&edit){
+        const undo=document.createElement("button");
+        undo.className="btn btn-sm";undo.textContent="恢复半选";
+        undo.onclick=e=>{e.preventDefault();routeEdits.delete(g.id);renderRoutes()};
+        row.append(undo);
+      }
+      items.push(row);
+    }
+    routeList.replaceChildren(...items);
+    if(!items.length)routeList.textContent="没有匹配的分发群";
+    routeList.scrollTop=scroll;
+    let added=0,removed=0;
+    for(const change of routeEdits.values()){
+      if(change.enabled)added+=change.count;else removed+=change.count;
+    }
+    document.getElementById("route-summary").textContent="待新增 "+added+" 条 · 待移除 "+removed+" 条";
+    routeSave.disabled=routeReset.disabled=!routeEdits.size;
+  }
+  routeSearch.oninput=renderRoutes;
+  routeReset.onclick=()=>{routeEdits.clear();renderRoutes()};
+  routeSave.onclick=async()=>{
+    const ids=Array.from(checked);
+    const owners=Object.fromEntries(ids.map(sid=>[sid,players.get(sid).primary]));
+    const edits=Object.fromEntries(Array.from(routeEdits,([gid,{enabled,previous,platform}])=>[gid,{enabled,previous,platform}]));
+    const lines=Array.from(routeEdits.values(),e=>e.label+(e.enabled?" 新增 ":" 移除 ")+e.count+" 条");
+    if(!lines.length||!await pageConfirm("确认修改 "+ids.length+" 位玩家的分发关系？"+lines.join("；")+"。主监控群不变。")||!routeSave.isConnected)return;
+    const enabled=routeSave.closest(".card").querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled");
+    enabled.forEach(el=>el.disabled=true);
+    try{
+      const r=await API.post("/api/groups/edit-routes",{owners,edits});
+      if(!r.ok)throw new Error(r.error||"保存失败");
+      if(!routeSave.isConnected)return;
+      await renderGroups(targets(),ids);
+      const summary="分发关系已保存：新增 "+r.added+" 条，移除 "+r.removed+" 条";
+      document.getElementById("quick-result").textContent=summary;
+      toast(summary);
+    }catch(e){toast(e.message,"error")}
+    finally{enabled.forEach(el=>el.disabled=false)}
+  };
   const promotePanel=document.getElementById("promote-panel");
   const promoteTarget=document.getElementById("promote-target");
   const promoteHelp=document.getElementById("promote-help");
@@ -664,6 +774,7 @@ async function renderGroups(restored=[]){
     finally{promoteButton.disabled=!promoteTarget.value}
   };
   function updatePlayerCount(){
+    renderRoutes();
     renderPromotion();
     renderDestinations();
     document.getElementById("player-count").textContent="匹配 "+matching.length+" / "+visiblePlayers.length+" · 已选 "+checked.size;
@@ -678,6 +789,11 @@ async function renderGroups(restored=[]){
       checked.clear();
       playerSearch.value="";
       visiblePlayers=Array.from(players.values()).filter(p=>selected.has(p.primary)||Array.from(p.routes).some(g=>selected.has(g)));
+      if(selected.size&&restorePlayers.length){
+        const restoreSet=new Set(restorePlayers);
+        for(const p of visiblePlayers)if(restoreSet.has(p.sid))checked.add(p.sid);
+        restorePlayers=[];
+      }
     }
     const query=playerSearch.value.trim().toLowerCase();
     matching=visiblePlayers.filter(p=>[p.steam,p.name,p.sid].some(v=>String(v).toLowerCase().includes(query)));

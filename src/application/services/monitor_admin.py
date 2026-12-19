@@ -497,12 +497,52 @@ class MonitorAdminService:
         self._plugin._save_group_steam_ids()
         return GroupMutationResult(True)
 
+    def edit_push_routes(self, owners, edits, sessions):
+        """Validate a snapshot, then update only explicitly edited distribution edges."""
+        plugin = self._plugin
+        routes = plugin.push_groups
+        for sid, owner in owners.items():
+            if self.primary_group_of(sid) != owner:
+                raise ValueError(f"{sid} 主监控群已变化，请刷新后重选")
+        additions, removals = [], []
+        for gid, edit in edits.items():
+            eligible = {sid for sid, owner in owners.items() if owner != gid}
+            current = {sid for sid in eligible if gid in routes.get(sid, ())}
+            if current != set(edit["previous"]):
+                raise ValueError(f"群 {gid} 分发关系已变化，请刷新后重选")
+            if edit["enabled"]:
+                if not eligible - current:
+                    continue
+                session = sessions.get(gid)
+                if (not is_sendable_group_session(session)
+                        or extract_group_session_id(session) != gid
+                        or plugin.notify_sessions.get(gid) not in (None, "", session)):
+                    raise ValueError(f"群 {gid} 未加入或会话冲突，请刷新群列表")
+                additions.extend((gid, sid) for sid in eligible - current)
+            else:
+                removals.extend((gid, sid) for sid in current)
+
+        # No await between validation and mutation. Reuse the single-route
+        # operations without writing the whole routing table for every player.
+        for gid, sid in additions:
+            self.add_push_route(gid, sid, persist=False)
+        for gid, sid in removals:
+            self.remove_push_route(gid, sid, persist=False)
+        bindings = {gid: sessions[gid] for gid, _ in additions if not plugin.notify_sessions.get(gid)}
+        if bindings:
+            plugin.notify_sessions.update(bindings)
+            plugin._save_notify_session()
+        if additions or removals:
+            plugin._save_push_groups()
+        return len(additions), len(removals)
+
     def add_push_route(
         self,
         group_id: str,
         steam_id: str,
         *,
         notify_session: Optional[str] = None,
+        persist: bool = True,
     ) -> GroupMutationResult:
         if not is_valid_group_id(group_id):
             return GroupMutationResult(False, "请在群聊中使用该命令，私聊无法设置联动推送。")
@@ -517,7 +557,8 @@ class MonitorAdminService:
         already = group_id in targets
         if not already:
             targets.append(group_id)
-            self._plugin._save_push_groups()
+            if persist:
+                self._plugin._save_push_groups()
         self._remember_notify_session(group_id, notify_session)
         if already:
             return GroupMutationResult(False, "本群已在该SteamID的推送组中。")
@@ -529,6 +570,7 @@ class MonitorAdminService:
         steam_id: str,
         *,
         explicit_target: bool = False,
+        persist: bool = True,
     ) -> GroupMutationResult:
         if not str(steam_id).isdigit() or len(str(steam_id)) != 17:
             return GroupMutationResult(False, "SteamID无效（需为64位数字串，17位）")
@@ -539,7 +581,8 @@ class MonitorAdminService:
         targets.remove(group_id)
         if not targets:
             push_groups.pop(steam_id, None)
-        self._plugin._save_push_groups()
+        if persist:
+            self._plugin._save_push_groups()
         if explicit_target:
             return GroupMutationResult(True, f"已从 SteamID {steam_id} 的联动推送组中移除群 {group_id}。")
         return GroupMutationResult(True, f"本群已从 SteamID {steam_id} 的联动推送组移除。")
