@@ -1,4 +1,5 @@
-from dataclasses import dataclass, field
+import asyncio
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional
 
 from ...domain.monitoring import MonitorStateStore
@@ -245,17 +246,7 @@ class MonitorAdminService:
             new_primary = self._select_promotion_candidate(targets)
             logger.info(f"[状态晋升] SteamID {steam_id} 主群 {group_id} 删除，晋升 {new_primary} 为新主群")
             
-            # 2.1 迁移主监控关系
-            self.groups.setdefault(new_primary, []).append(steam_id)
-            targets.remove(new_primary)
-            if not targets:
-                push_groups.pop(steam_id, None)
-            
-            # 2.2 迁移状态数据
-            self._migrate_state_data(group_id, new_primary, steam_id)
-            
-            # 2.3 清理原主群记录
-            self.groups[group_id] = [sid for sid in self.groups[group_id] if sid != steam_id]
+            self._transfer_primary(group_id, new_primary, steam_id, keep_old=False)
             if not self.groups[group_id] and not self._has_push_target(group_id):
                 del self.groups[group_id]
                 # 原主群已空，停止该群的监控轮询
@@ -303,6 +294,58 @@ class MonitorAdminService:
         self._forget_owned_games(steam_id)
         return GroupMutationResult(True, "removed primary monitor and all push routes")
     
+    def promote_players(self, target, expected):
+        """Validate the whole selection before changing any ownership."""
+        plugin = self._plugin
+        changes = {}
+        routes = getattr(plugin, "push_groups", {})
+        for sid, old in expected.items():
+            if self.primary_group_of(sid) != old:
+                raise ValueError(f"{sid} 的主监控群已变化，请刷新后重选")
+            if old == target:
+                continue
+            if target not in routes.get(sid, ()):
+                raise ValueError(f"{target} 不是 {sid} 的分发群，请先添加分发")
+            service = getattr(plugin, "_session_service", None)
+            if service and service.is_busy(old, sid):
+                raise ValueError(f"{sid} 正在更新游戏状态，请稍后重试")
+            changes[sid] = old
+        if not changes:
+            return changes
+        if len(self.groups.get(target, ())) + len(changes) > self.max_group_size:
+            raise ValueError(f"目标群监控人数将超过上限 {self.max_group_size}，请减少勾选人数")
+        enabled = getattr(plugin, "group_monitor_enabled", {})
+        if not enabled.get(target, True):
+            raise ValueError("目标群监控已关闭，请先在该群开启监控")
+        sessions = getattr(plugin, "notify_sessions", {})
+        for gid in {target, *changes.values()}:
+            if not is_sendable_group_session(sessions.get(gid)):
+                raise ValueError(f"群 {gid} 缺少有效推送会话，请先在群内执行 /steam on")
+        for sid, old in changes.items():
+            self._transfer_primary(old, target, sid, keep_old=True)
+        plugin._save_group_steam_ids()
+        plugin._save_push_groups()
+        plugin._save_persistent_data(force=True)
+        return changes
+
+    def _transfer_primary(self, old, new, sid, *, keep_old):
+        """Shared ownership change for automatic promotion and explicit swaps."""
+        plugin = self._plugin
+        routes = plugin.push_groups[sid]
+        self.groups.setdefault(new, []).append(sid)
+        self.groups[old] = [player for player in self.groups[old] if player != sid]
+        routes[:] = list(dict.fromkeys(g for g in routes if g != new))
+        if keep_old and old not in routes:
+            routes.append(old)
+        if not routes:
+            plugin.push_groups.pop(sid, None)
+        self._migrate_state_data(old, new, sid)
+        if keep_old:
+            if not self.groups[old]:
+                plugin.running_groups.discard(old)
+            if getattr(plugin, "API_KEY", None):
+                plugin.running_groups.add(new)
+
     def _has_push_target(self, group_id):
         return any(str(target) == str(group_id)
                    for targets in (getattr(self._plugin, "push_groups", {}) or {}).values()
@@ -343,6 +386,40 @@ class MonitorAdminService:
                 state.next_poll_time.pop(old_group, None)
             state.next_poll_time.setdefault(new_group, {})[steam_id] = poll_time
             logger.info(f"[状态晋升] 迁移 next_poll_time: {old_group}[{steam_id}] -> {new_group}[{steam_id}]")
+
+        plugin = self._plugin
+        old_key, new_key = (old_group, steam_id), (new_group, steam_id)
+        session = state.playing_sessions.pop(old_key, None)
+        if session is not None:
+            state.playing_sessions[new_key] = replace(session, group_id=new_group)
+        meta = getattr(plugin, "_session_meta", {})
+        if old_key in meta:
+            meta[new_key] = meta.pop(old_key)
+        pending = state.group_pending_logs.get(old_group, {})
+        if steam_id in pending:
+            state.group_pending_logs.setdefault(new_group, {})[steam_id] = pending.pop(steam_id)
+        queue = state.pending_end_notifications
+        for item in list(queue.get(old_group, [])):
+            if str(item.get("sid")) == steam_id:
+                queue[old_group].remove(item)
+                queue.setdefault(new_group, []).append(item)
+        # A running coroutine captures its original group. Re-keying it alone
+        # would keep comparing achievements against the wrong snapshot.
+        snapshots = getattr(plugin, "achievement_snapshots", {})
+        tasks = getattr(plugin, "achievement_poll_tasks", {})
+        for key in set(snapshots) | set(tasks):
+            if key[:2] != old_key:
+                continue
+            new_task_key = (*new_key, key[2])
+            if key in snapshots:
+                snapshots[new_task_key] = snapshots.pop(key)
+            task = tasks.pop(key, None)
+            if task and not task.done():
+                task.cancel()
+                info = meta.get(new_key, {})
+                tasks[new_task_key] = asyncio.create_task(plugin.achievement_periodic_check(
+                    *new_task_key, info.get("player_name") or steam_id, info.get("game_name") or "未知游戏"
+                ))
 
     def _clear_runtime_state(self, steam_id: str) -> None:
         state = self._state

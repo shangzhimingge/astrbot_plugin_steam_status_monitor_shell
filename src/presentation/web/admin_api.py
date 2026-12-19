@@ -203,6 +203,7 @@ class WebAdminAPI:
         r("POST", "/groups/add", self._api_groups_add)
         r("POST", "/groups/delete", self._api_groups_delete)
         r("POST", "/groups/delete-batch", self._api_groups_delete_batch)
+        r("POST", "/groups/promote", self._api_groups_promote)
         r("POST", "/groups/add-group", self._api_groups_add_group)
         r("POST", "/groups/delete-group", self._api_groups_delete_group)
         r("POST", "/groups/import-batch", self._api_groups_import_batch)
@@ -734,6 +735,30 @@ class WebAdminAPI:
             self.admin.set_binding(qq, sid, nick or "*")
         self._invalidate_statistics_cache()
         return json_response({"ok": True, "message": result.message})
+
+    async def _api_groups_promote(self, request):
+        try:
+            data = await request.json()
+        except Exception:
+            return error_response("无效请求", status_code=400)
+        target = data.get("target") if isinstance(data, dict) else None
+        expected = data.get("owners") if isinstance(data, dict) else None
+        if not isinstance(target, str) or not is_valid_group_id(target):
+            return error_response("请选择目标分发群", status_code=400)
+        if not isinstance(expected, dict) or not expected or not all(
+            isinstance(sid, str) and sid.isdigit() and len(sid) == 17
+            and isinstance(owner, str) and is_valid_group_id(owner)
+            for sid, owner in expected.items()
+        ):
+            return error_response("请重新勾选监控玩家", status_code=400)
+        try:
+            changed = self.admin.promote_players(target, expected)
+        except ValueError as exc:
+            return error_response(str(exc) + "。本批未切换。", status_code=409)
+        if changed:
+            self._invalidate_statistics_cache()
+        return json_response({"ok": True, "target": target, "changed": changed,
+                              "skipped": len(expected) - len(changed)})
 
     async def _api_groups_delete_batch(self, request):
         from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session

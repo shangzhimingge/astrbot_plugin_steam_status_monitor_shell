@@ -20,6 +20,10 @@ class SessionService:
         self._plugin = plugin
         self._locks: Dict[SessionKey, asyncio.Lock] = defaultdict(asyncio.Lock)
 
+    def is_busy(self, group_id, sid):
+        lock = self._locks.get(self._key(group_id, sid))
+        return bool(lock and lock.locked())
+
     def get(self, group_id, sid) -> Optional[PlayingSession]:
         return self._sessions().get(self._key(group_id, sid))
 

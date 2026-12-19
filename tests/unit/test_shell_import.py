@@ -313,3 +313,84 @@ async def test_share_stale_player_rejects_entire_batch(tmp_path):
     response = await WebAdminAPI(p)._api_groups_import_batch(request(payload))
     assert response.status_code == 409
     assert p.group_steam_ids == {"123": [SID]} and not p.push_groups
+
+
+@pytest.mark.asyncio
+async def test_promote_players_live_and_reload(tmp_path):
+    import asyncio
+    from src.domain.monitoring.session import PlayingSession
+    from src.application.services.notification_tracking import NotificationTrackingMixin
+
+    p = Plugin(tmp_path)
+    p.session_service = p._session_service = SessionService(p)
+    p.API_KEY = "test"
+    p.notify_sessions = {gid: "bot:GroupMessage:0_" + gid for gid in ("123", "456", "789", "999")}
+    p._save_notify_session()
+    p.running_groups = {"123", "456"}
+    for sid, owner in ((SID, "123"), (OTHER, "456")):
+        for gid in (owner, "789", "999"):
+            p.monitor_admin.add_player(gid, sid)
+    p.group_last_states["123"] = {SID: {"gameid": "42", "name": "test"}}
+    p.group_last_quit_times["123"] = {SID: {"41": 100}}
+    p.next_poll_time["123"] = {SID: 200}
+    p.group_pending_logs["123"] = {SID: {"42": "pending"}}
+    p._pending_end_notifications["123"] = [{"sid": SID}, {"sid": OTHER}]
+    p.playing_sessions["123", SID] = PlayingSession(SID, "42", 101, "playing", "123")
+    p.playing_sessions["456", OTHER] = PlayingSession(OTHER, "43", 111, "confirming_exit", "456", 500, 320)
+    p._session_meta = {("123", SID): {"game_name": "game", "player_name": "test"}}
+    old_task = asyncio.create_task(asyncio.sleep(60))
+    p.achievement_poll_tasks = {("123", SID, "42"): old_task}
+    p.achievement_snapshots = {("123", SID, "42"): ["a"]}
+    p.achievement_periodic_check = AsyncMock()
+    api = WebAdminAPI(p)
+    payload = {"target": "789", "owners": {SID: "123", OTHER: "456"}}
+    response = await api._api_groups_promote(request(payload))
+    assert json.loads(response.body)["changed"] == payload["owners"]
+    await asyncio.sleep(0)
+    assert old_task.cancelled()
+    p.achievement_periodic_check.assert_awaited_once_with("789", SID, "42", "test", "game")
+    assert p.achievement_snapshots == {("789", SID, "42"): ["a"]}
+    assert p.running_groups == {"789"}
+    assert p.next_poll_time["789"][SID] == 200
+    assert p._pending_end_notifications["789"] == [{"sid": SID}]
+    assert p._pending_end_notifications["123"] == [{"sid": OTHER}]
+    assert set(NotificationTrackingMixin._get_notify_sessions(p, "789", SID)) == {
+        p.notify_sessions[g] for g in ("123", "789", "999")
+    }
+    restored = Plugin(tmp_path)
+    restored.session_service = SessionService(restored)
+    restored._load_persistent_data()
+    assert restored.group_steam_ids == {"123": [], "456": [], "789": [SID, OTHER], "999": []}
+    assert restored.push_groups == {SID: ["999", "123"], OTHER: ["999", "456"]}
+    assert restored.notify_sessions == p.notify_sessions
+    assert restored.group_last_states["789"][SID]["gameid"] == "42"
+    assert restored.group_last_quit_times["789"][SID] == {"41": 100}
+    assert restored.group_pending_logs["789"][SID] == {"42": "pending"}
+    assert restored.session_service.get("789", SID).started_at == 101
+    assert restored.session_service.get("789", OTHER).exit_deadline == 500
+    assert restored.session_service.get("123", SID) is None
+    assert restored._session_meta["789", SID]["game_name"] == "game"
+
+
+@pytest.mark.asyncio
+async def test_promote_batch_rejects_stale_or_partial_and_skips_existing(tmp_path):
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    api = WebAdminAPI(p)
+    for target, owners in [("789", {SID: "123", OTHER: "456"}), ("456", {SID: "999"})]:
+        response = await api._api_groups_promote(request({"target": target, "owners": owners}))
+        assert response.status_code == 409 and p.group_steam_ids["123"] == [SID]
+    payload = {"target": "456", "owners": {SID: "123", OTHER: "456"}}
+    p.max_group_size = 1
+    assert (await api._api_groups_promote(request(payload))).status_code == 409
+    p.max_group_size = 2
+    p.group_monitor_enabled["456"] = False
+    assert (await api._api_groups_promote(request(payload))).status_code == 409
+    p.group_monitor_enabled["456"] = True
+    p._session_service = SessionService(p)
+    async with p._session_service._locks["123", SID]:
+        assert (await api._api_groups_promote(request(payload))).status_code == 409
+    assert p.group_steam_ids["123"] == [SID]
+    result = json.loads((await api._api_groups_promote(request(payload))).body)
+    assert result["skipped"] == 1 and result["changed"] == {SID: "123"}
+    assert p.push_groups[SID] == ["789", "999", "123"]

@@ -45,6 +45,9 @@ class StatusChangeTrackingMixin:
             current_gameid = status.get("gameid")
             current_game = status.get("gameextrainfo")
             current_game_name = await self.get_chinese_game_name(current_gameid, current_game) if current_gameid else (current_game or "")
+            # The batch request or name lookup may have overlapped a primary switch.
+            if hasattr(self, "monitor_admin") and sid not in self.group_steam_ids.get(group_id, ()):
+                continue
             player_name = self._resolve_bind_name(sid, status.get("name") or sid)
             previous = last_states.get(sid)
             _, events = await self.session_service.handle(
