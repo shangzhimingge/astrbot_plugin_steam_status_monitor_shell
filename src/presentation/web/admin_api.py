@@ -178,7 +178,7 @@ class WebAdminAPI:
 
     def _invalidate_statistics_cache(self):
         """Invalidate cached responses affected by group/player mutations."""
-        self._response_cache.invalidate("dashboard", "groups", "heatmap", "player_search_index")
+        self._response_cache.invalidate("dashboard", "groups", "group_names", "heatmap", "player_search_index")
 
     def register_routes(self, context):
         """Register all routes used by ``pages/steam-monitor``."""
@@ -688,44 +688,16 @@ class WebAdminAPI:
         return json_response({"groups": groups})
 
     async def _api_groups_names(self, request):
-        """获取所有群聊的名称（通过 AstrBot API）"""
-        p = self.plugin
-        group_names = {}
-        
-        for group_id in (p.group_steam_ids or {}).keys():
-            try:
-                # 尝试从 notify_sessions 获取 session 信息
-                session = (p.notify_sessions or {}).get(group_id, "")
-                if not session:
-                    group_names[group_id] = group_id
-                    continue
-                
-                # 解析 session 获取 platform_id
-                parts = session.split(":", 2)
-                if len(parts) < 3:
-                    group_names[group_id] = group_id
-                    continue
-                
-                platform_id = parts[0]
-                
-                # 调用 AstrBot API 获取群信息
-                try:
-                    platform = p.context.get_platform_inst(platform_id)
-                    if platform and hasattr(platform, "get_group_info"):
-                        info = await platform.get_group_info(group_id)
-                        if info and isinstance(info, dict):
-                            group_names[group_id] = info.get("group_name", group_id)
-                        else:
-                            group_names[group_id] = group_id
-                    else:
-                        group_names[group_id] = group_id
-                except Exception as e:
-                    logger.debug(f"获取群 {group_id} 名称失败: {e}")
-                    group_names[group_id] = group_id
-            except Exception as e:
-                logger.debug(f"处理群 {group_id} 时出错: {e}")
-                group_names[group_id] = group_id
-        
+        from .group_names import resolve_names
+
+        refresh = request.query.get("refresh") == "1"
+        if refresh:
+            self._response_cache.invalidate("group_names")
+        sessions = getattr(self.plugin, "notify_sessions", {}) or {}
+        routes = tuple((gid, sessions.get(gid)) for gid in self.plugin.group_steam_ids)
+        group_names = await self._response_cache.get_or_create(
+            ("group_names", routes), 60, lambda: resolve_names(self.plugin, refresh)
+        )
         return json_response({"group_names": group_names})
 
     async def _api_groups_add(self, request):

@@ -409,7 +409,7 @@ async function renderPlayerHeatmap(sid){
 }
 
 // ====== Groups ======
-let groupNames={};
+
 async function renderGroups(){
   const [gData,bData]=await Promise.all([API.get("/api/groups"),API.get("/api/bindings")]);
   const groups=gData.groups||{};const gids=Object.keys(groups);const binds={}; (bData.bindings||[]).forEach(b=>{if(b.steamid)binds[b.steamid]={qq:b.qq,nickname:b.nickname}});
@@ -441,21 +441,39 @@ async function renderGroups(){
       <div class="form-group"><label class="form-label">备注名（可选）</label><input id="bind-nick" class="form-input"></div>
       <div class="modal-actions"><button class="btn" onclick="document.getElementById('bind-modal').classList.remove('show')">取消</button><button class="btn btn-primary" id="bind-confirm">确认</button></div></div></div>`;
   let sel=gids[0]||null;
+  let groupNames=Object.create(null);
   function renderList(){const l=document.getElementById("group-list");l.innerHTML=gids.map(gid=>{const gname=groupNames[gid]||`群${gid}`;const displayName=gname===gid?gname:`<div style="font-weight:500">${escapeHtml(gname)}</div><div style="font-size:11px;color:var(--text-muted)">${escapeHtml(gid)}</div>`;return`<div class="group-list-item${gid===sel?" active":""}" style="display:flex;justify-content:space-between;align-items:center" onclick="selG(${jsArg(gid)})"><div style="flex:1">${displayName}<span style="color:var(--text-muted);margin-left:8px">(${groups[gid].length}人)</span></div><button class="btn btn-danger btn-sm" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();delGroup(${jsArg(gid)})">✕</button></div>`}).join("")}
   window.selG=g=>{sel=g;renderList();renderDetail(g)};
   async function renderDetail(gid){
     const ps=groups[gid]||[];const d=document.getElementById("group-detail");
     const gname=groupNames[gid]||`群${gid}`;
-    let h=`<div class="flex-between mb-16"><div><span class="card-title" style="margin-bottom:0">${escapeHtml(gname)}</span>${gname!==`群${gid}`&&gname!==gid?`<div style="font-size:12px;color:var(--text-muted);margin-top:4px">OpenID: ${escapeHtml(gid)}</div>`:``}</div><div class="flex gap-8"><button class="btn btn-primary btn-sm" onclick="showAddSIDModal(${jsArg(gid)})">+添加</button><button class="btn btn-sm" onclick="showBatchModal(${jsArg(gid)})">📋批量导入</button></div></div>`;
+    let h=`<div class="flex-between mb-16"><div><span class="card-title" style="margin-bottom:0">${escapeHtml(gname)}</span>${gname!==`群${gid}`&&gname!==gid?`<div style="font-size:12px;color:var(--text-muted);margin-top:4px">ID: ${escapeHtml(gid)}</div>`:``}</div><div class="flex gap-8"><button class="btn btn-primary btn-sm" onclick="showAddSIDModal(${jsArg(gid)})">+添加</button><button class="btn btn-sm" onclick="showBatchModal(${jsArg(gid)})">📋批量导入</button></div></div>`;
     if(!ps.length){h+='<div class="empty-state"><span class="mdi mdi-account-off"></span><p>暂无玩家</p></div>';d.innerHTML=h;return}
     h+='<table class="table"><thead><tr><th></th><th>玩家</th><th style="width:140px">绑定账号</th><th>备注</th><th>状态</th><th>操作</th></tr></thead><tbody>';
     ps.forEach(p=>{const bg=p.gameid?'<span class="badge badge-playing">游戏中</span>':p.personastate>0?'<span class="badge badge-online">在线</span>':'<span class="badge badge-offline">离线</span>';const b=binds[p.sid];const qqCell=b?`<span class="monospace" onclick="editBindNick(${jsArg(p.sid)},${jsArg(b.qq)},${jsArg(b.nickname)})" style="cursor:pointer" title="点击修改备注">${escapeHtml(b.qq)}</span><button class="btn btn-danger btn-sm" style="padding:0 5px;margin-left:6px;font-size:10px" onclick="event.stopPropagation();unbindQQ(${jsArg(p.sid)},${jsArg(b.qq)})" title="解绑">✕</button>`:`<button class="btn btn-sm" onclick="showBindModal(${jsArg(p.sid)})" title="绑定QQ">绑定</button>`;const nickCell=b?`<span onclick="editBindNick(${jsArg(p.sid)},${jsArg(b.qq)},${jsArg(b.nickname)})" style="cursor:pointer;color:var(--accent)" title="点击修改备注">${escapeHtml(b.nickname&&b.nickname!=="*"?b.nickname:"-")}</span>`:"-";h+=`<tr><td><div data-avatar-sid="${escapeAttr(p.sid)}" style="width:28px;height:28px;border-radius:6px;background:var(--bg-tertiary);display:flex;align-items:center;justify-content:center"><span class="mdi mdi-loading mdi-spin" style="font-size:14px;color:var(--text-muted)"></span></div></td><td>${escapeHtml(p.name)}</td><td>${qqCell}</td><td>${nickCell}</td><td>${bg}</td><td><button class="btn btn-danger btn-sm" onclick="removeSteamID(${jsArg(gid)},${jsArg(p.sid)},${jsArg(p.name)})">删除</button></td></tr>`});
     h+='</tbody></table>';d.innerHTML=h;
     Promise.all(ps.map(p=>loadAvatar(p.sid).then(av=>{const el=document.querySelector(`[data-avatar-sid="${CSS.escape(String(p.sid))}"]`);if(el&&av)el.innerHTML=`<img src="${safeImageUrl(av)}" style="width:28px;height:28px;border-radius:6px;background:var(--bg-tertiary)">`})));
   }
+  const list=document.getElementById("group-list");
+  let version=0;
+  async function loadNames(refresh){
+    const current=++version;
+    try{
+      const r=await API.get(refresh?"/api/groups/names?refresh=1":"/api/groups/names");
+      if(!list.isConnected||version!==current)return;
+      groupNames=Object.assign(Object.create(null),r.group_names||{});
+      const targets=document.getElementById("monitor-targets");
+      for(const option of targets.options)option.label=groupNames[option.value]||option.value;
+      renderList();
+      if(sel)await renderDetail(sel);
+      const count=gids.filter(g=>groupNames[g]).length;
+      if(refresh)toast(count?"已获取 "+count+"/"+gids.length+" 个群名":"未获取到群名，请检查群会话绑定和机器人连接",count?"success":"error");
+    }catch(e){if(refresh)toast("刷新失败: "+e.message,"error")}
+  }
+  window.refreshGroupNames=()=>loadNames(true);
   renderList();if(sel)await renderDetail(sel);
+  if(gids.length)void loadNames(false);
 }
-window.refreshGroupNames=async()=>{try{const r=await API.get("/api/groups/names");groupNames=r.group_names||{};toast("群名称已刷新");navigateTo("groups")}catch(e){toast("刷新失败: "+e.message,"error")}};
 window.quickMonitor=async button=>{
   const group_id=document.getElementById("quick-group").value.trim();
   const input=document.getElementById("quick-ids");
