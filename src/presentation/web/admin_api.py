@@ -744,20 +744,35 @@ class WebAdminAPI:
         target = data.get("target") if isinstance(data, dict) else None
         expected = data.get("owners") if isinstance(data, dict) else None
         if not isinstance(target, str) or not is_valid_group_id(target):
-            return error_response("请选择目标分发群", status_code=400)
+            return error_response("请选择目标群", status_code=400)
         if not isinstance(expected, dict) or not expected or not all(
             isinstance(sid, str) and sid.isdigit() and len(sid) == 17
             and isinstance(owner, str) and is_valid_group_id(owner)
             for sid, owner in expected.items()
         ):
             return error_response("请重新勾选监控玩家", status_code=400)
+        session = None
+        if "platform" in data:
+            from .group_names import group_directory
+
+            platform = data["platform"]
+            if not isinstance(platform, str) or not platform.strip():
+                return error_response("请选择机器人平台", status_code=400)
+            directory = await group_directory(self.plugin, refresh=True, platform_id=platform)
+            match = next((g for g in directory["joined_groups"]
+                          if g["id"] == target and g["platform"] == platform), None)
+            if not match or match["conflict"]:
+                return error_response("目标群不可用或会话冲突，请刷新机器人群列表。本批未切换。", status_code=409)
+            session = match["session"]
+        added = sum(old != target and target not in self.plugin.push_groups.get(sid, ())
+                    for sid, old in expected.items())
         try:
-            changed = self.admin.promote_players(target, expected)
+            changed = self.admin.promote_players(target, expected, target_session=session)
         except ValueError as exc:
             return error_response(str(exc) + "。本批未切换。", status_code=409)
         if changed:
             self._invalidate_statistics_cache()
-        return json_response({"ok": True, "target": target, "changed": changed,
+        return json_response({"ok": True, "target": target, "changed": changed, "added": added,
                               "skipped": len(expected) - len(changed)})
 
     async def _api_groups_delete_batch(self, request):

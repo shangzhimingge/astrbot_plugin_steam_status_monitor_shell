@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional
 
 from ...domain.monitoring import MonitorStateStore
 from ...shared.logging import logger
-from ...shared.utils.notify_session import is_sendable_group_session, is_valid_group_id
+from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session, is_valid_group_id
 
 
 @dataclass(frozen=True)
@@ -294,7 +294,7 @@ class MonitorAdminService:
         self._forget_owned_games(steam_id)
         return GroupMutationResult(True, "removed primary monitor and all push routes")
     
-    def promote_players(self, target, expected):
+    def promote_players(self, target, expected, *, target_session=None):
         """Validate the whole selection before changing any ownership."""
         plugin = self._plugin
         changes = {}
@@ -304,8 +304,8 @@ class MonitorAdminService:
                 raise ValueError(f"{sid} 的主监控群已变化，请刷新后重选")
             if old == target:
                 continue
-            if target not in routes.get(sid, ()):
-                raise ValueError(f"{target} 不是 {sid} 的分发群，请先添加分发")
+            if not target_session and target not in routes.get(sid, ()):
+                raise ValueError("请从机器人已加入的群列表选择目标群")
             service = getattr(plugin, "_session_service", None)
             if service and service.is_busy(old, sid):
                 raise ValueError(f"{sid} 正在更新游戏状态，请稍后重试")
@@ -318,9 +318,14 @@ class MonitorAdminService:
         if not enabled.get(target, True):
             raise ValueError("目标群监控已关闭，请先在该群开启监控")
         sessions = getattr(plugin, "notify_sessions", {})
+        if target_session and sessions.get(target) not in (None, "", target_session):
+            raise ValueError("目标群已绑定其他会话")
         for gid in {target, *changes.values()}:
-            if not is_sendable_group_session(sessions.get(gid)):
+            session = target_session if gid == target and target_session else sessions.get(gid)
+            if not is_sendable_group_session(session) or extract_group_session_id(session) != gid:
                 raise ValueError(f"群 {gid} 缺少有效推送会话，请先在群内执行 /steam on")
+        if target_session and not sessions.get(target):
+            self._remember_notify_session(target, target_session)
         for sid, old in changes.items():
             self._transfer_primary(old, target, sid, keep_old=True)
         plugin._save_group_steam_ids()
@@ -331,7 +336,9 @@ class MonitorAdminService:
     def _transfer_primary(self, old, new, sid, *, keep_old):
         """Shared ownership change for automatic promotion and explicit swaps."""
         plugin = self._plugin
-        routes = plugin.push_groups[sid]
+        # A verified joined group can become primary directly. Do not persist
+        # a temporary push route or start a second poll for the same player.
+        routes = plugin.push_groups.setdefault(sid, [])
         self.groups.setdefault(new, []).append(sid)
         self.groups[old] = [player for player in self.groups[old] if player != sid]
         routes[:] = list(dict.fromkeys(g for g in routes if g != new))

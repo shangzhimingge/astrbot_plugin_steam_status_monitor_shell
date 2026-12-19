@@ -107,7 +107,7 @@ async def _joined(platform, refresh):
     return result if isinstance(result, (list, tuple)) else None
 
 
-async def group_directory(plugin, refresh=False):
+async def group_directory(plugin, refresh=False, *, platform_id=None):
     """Read-only directory: never add groups or change bindings during discovery."""
     manager = getattr(plugin.context, "platform_manager", None)
     platforms = list(getattr(manager, "platform_insts", ()) or ())
@@ -118,7 +118,7 @@ async def group_directory(plugin, refresh=False):
     async def collect(platform):
         try:
             pid = str(platform.meta().id)
-            if not pid or ":" in pid:
+            if not pid or ":" in pid or (platform_id is not None and pid != platform_id):
                 return False
             groups = await asyncio.wait_for(_joined(platform, refresh), 4)
             if groups is None:
@@ -149,6 +149,6 @@ async def group_directory(plugin, refresh=False):
             return False
 
     results = await asyncio.gather(*(collect(platform) for platform in platforms))
-    names = await resolve_names(plugin, refresh, known)
+    names = await resolve_names(plugin, refresh, known) if platform_id is None else known
     return {"group_names": names, "joined_groups": list(joined.values()),
             "platform_count": len(results), "available_count": sum(results)}

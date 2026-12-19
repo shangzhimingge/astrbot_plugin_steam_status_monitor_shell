@@ -394,3 +394,79 @@ async def test_promote_batch_rejects_stale_or_partial_and_skips_existing(tmp_pat
     result = json.loads((await api._api_groups_promote(request(payload))).body)
     assert result["skipped"] == 1 and result["changed"] == {SID: "123"}
     assert p.push_groups[SID] == ["789", "999", "123"]
+
+
+def joined_platform(p, gid):
+    bot = SimpleNamespace(meta=lambda: SimpleNamespace(id="bot"),
+                          get_group_list=AsyncMock(return_value=[{"group_id": gid, "group_name": "目标群"}]))
+    p.context = SimpleNamespace(platform_manager=SimpleNamespace(platform_insts=[bot]),
+                                get_platform_inst=lambda pid: bot if pid == "bot" else None)
+    return bot
+
+
+@pytest.mark.asyncio
+async def test_direct_primary_new_group_preserves_routes_and_session(tmp_path):
+    from src.domain.monitoring.session import PlayingSession
+    from src.application.services.notification_tracking import NotificationTrackingMixin
+
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    joined_platform(p, "555")
+    p.session_service = p._session_service = SessionService(p)
+    del p._save_persistent_data
+    p.playing_sessions["123", SID] = PlayingSession(SID, "42", 101, "playing", "123")
+    p.group_last_states["123"] = {SID: {"name": "Test", "gameid": "42"}}
+    p.next_poll_time["123"] = {SID: 200}
+    payload = {"platform": "bot", "target": "555", "owners": {SID: "123", OTHER: "456"}}
+    result = json.loads((await WebAdminAPI(p)._api_groups_promote(request(payload))).body)
+    assert result["added"] == 2 and result["changed"] == payload["owners"]
+    assert p.next_poll_time["555"][SID] == 200
+    assert p.running_groups == {"555"}
+    restored = Plugin(tmp_path)
+    restored.session_service = SessionService(restored)
+    restored._load_persistent_data()
+    assert restored.notify_sessions["555"] == "bot:GroupMessage:0_555"
+    assert restored.group_steam_ids["555"] == [SID, OTHER]
+    assert restored.push_groups[SID] == ["456", "789", "999", "123"]
+    assert restored.push_groups[OTHER] == ["456"]
+    assert restored.session_service.get("555", SID).started_at == 101
+    assert restored.group_last_states["555"][SID]["gameid"] == "42"
+    assert len(NotificationTrackingMixin._get_notify_sessions(restored, "555", SID)) == 5
+
+
+@pytest.mark.asyncio
+async def test_direct_primary_mixed_batch_and_revalidation(tmp_path):
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    third = "76561198123456781"
+    p.monitor_admin.add_player("789", third)
+    bot = joined_platform(p, "789")
+    api = WebAdminAPI(p)
+    payload = {"platform": "bot", "target": "789", "owners": {SID: "123", OTHER: "456", third: "789"}}
+    result = json.loads((await api._api_groups_promote(request(payload))).body)
+    assert result["added"] == 1 and result["skipped"] == 1 and len(result["changed"]) == 2
+    assert p.group_steam_ids["789"] == [third, SID, OTHER]
+    assert p.notify_sessions["789"] == "bot:GroupMessage:0_789"
+    assert "789" not in p.push_groups[SID]
+    assert p.push_groups[OTHER] == ["456"]
+    bot.get_group_list.return_value = []
+    response = await api._api_groups_promote(request({"platform": "bot", "target": "777", "owners": {SID: "789"}}))
+    assert response.status_code == 409 and "777" not in p.notify_sessions
+    assert bot.get_group_list.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_direct_primary_validation_before_any_writes(tmp_path):
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    joined_platform(p, "555")
+    payload = {"platform": "bot", "target": "555", "owners": {SID: "123", OTHER: "456"}}
+    p.max_group_size = 1
+    api = WebAdminAPI(p)
+    assert (await api._api_groups_promote(request(payload))).status_code == 409
+    assert "555" not in p.notify_sessions and "555" not in p.group_steam_ids
+    p.max_group_size = 20
+    p.notify_sessions["555"] = "other:GroupMessage:0_555"
+    assert (await api._api_groups_promote(request(payload))).status_code == 409
+    assert p.notify_sessions["555"].startswith("other:")
+    assert p.group_steam_ids["123"] == [SID] and OTHER not in p.push_groups

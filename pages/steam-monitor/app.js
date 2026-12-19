@@ -465,7 +465,8 @@ async function renderGroups(restored=[]){
         <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
         <section id="promote-panel" hidden>
           <label class="form-label" for="promote-target">切换主监控群</label>
-          <select class="form-input" id="promote-target"></select>
+          <input class="form-input mt-8" id="promote-search" type="search" aria-label="搜索新主监控群" placeholder="搜索机器人已加入的群名或群号">
+          <select class="form-input mt-8" id="promote-target"></select>
           <p class="form-help" id="promote-help" role="status"></p>
           <button class="btn btn-primary mt-8" id="promote-submit" disabled>提升为主监控群</button>
         </section>
@@ -598,35 +599,51 @@ async function renderGroups(restored=[]){
   const promoteTarget=document.getElementById("promote-target");
   const promoteHelp=document.getElementById("promote-help");
   const promoteButton=document.getElementById("promote-submit");
+  const promoteSearch=document.getElementById("promote-search");
+  let promotionOptions=[];
   function renderPromotion(){
     promotePanel.hidden=!checked.size;
+    if(!checked.size)promoteSearch.value="";
+    const query=promoteSearch.value.trim().toLowerCase();
     const rows=Array.from(checked,sid=>players.get(sid));
-    const candidates=new Set(rows.flatMap(p=>Array.from(p.routes)));
-    const common=Array.from(candidates).filter(gid=>rows.every(p=>p.primary&&(p.primary===gid||p.routes.has(gid))));
-    promoteTarget.replaceChildren(new Option("选择共同分发群",""),...common.map(gid=>new Option(groupLabel(gid),gid)));
-    promoteTarget.disabled=!common.length;
+    promotionOptions=directory.filter(g=>!g.conflict&&(g.id.includes(query)||g.name.toLowerCase().includes(query)));
+    // Retain legacy promotion for already-bound routes when a platform has no directory.
+    if(!directory.length&&rows.length){
+      for(const id of rows[0].routes){
+        if(rows.every(p=>p.primary===id||p.routes.has(id))&&groupLabel(id).toLowerCase().includes(query))
+          promotionOptions.push({id,name:groupNames[id],platform:null});
+      }
+    }
+    promoteTarget.replaceChildren(new Option("选择新主监控群",""),...promotionOptions.map((g,i)=>
+      new Option([g.name||"未命名群",g.id,g.platform||"已有分发"].join(" · "),String(i))));
+    promoteTarget.disabled=!promotionOptions.length;
     promoteButton.disabled=true;
-    promoteHelp.textContent=common.length?"原主群将转为分发群，其他分发群保持不变。":"没有共同分发群，请先添加分发或调整勾选。";
+    promoteHelp.textContent=promotionOptions.length?"可直接选择未监控的群，原主群自动转为分发群。":"没有匹配的可用群，请调整搜索或刷新群列表。";
   }
+  promoteSearch.oninput=renderPromotion;
   promoteTarget.onchange=()=>{
-    const gid=promoteTarget.value;
-    promoteButton.disabled=!gid;
-    const count=Array.from(checked).filter(sid=>players.get(sid).primary!==gid).length;
-    promoteHelp.textContent=gid?"将切换 "+count+" 人，已是主群的 "+(checked.size-count)+" 人跳过。原主群转为分发群。":"请选择目标分发群。";
+    const g=promotionOptions[promoteTarget.value];
+    const rows=Array.from(checked,sid=>players.get(sid));
+    const count=g?rows.filter(p=>p.primary!==g.id).length:0;
+    const add=g?rows.filter(p=>p.primary!==g.id&&!p.routes.has(g.id)).length:0;
+    promoteButton.disabled=!count;
+    promoteHelp.textContent=g?"自动添加并提升 "+add+" 人 · 已有分发提升 "+(count-add)+" 人 · 已是主群跳过 "+(rows.length-count)+" 人":"请选择目标群。";
   };
   promoteButton.onclick=async()=>{
-    const target=promoteTarget.value;
-    if(!target||!checked.size)return;
+    const g=promotionOptions[promoteTarget.value];
+    if(!g||!checked.size)return;
+    const target=g.id;
+    const label=[g.name||"未命名群",target,g.platform||"已有分发"].join(" · ");
     const rows=Array.from(checked,sid=>players.get(sid));
     const owners=Object.fromEntries(rows.map(p=>[p.sid,p.primary]));
     const changes=rows.filter(p=>p.primary!==target).map(p=>(p.steam||p.name)+" ("+p.sid+")："+groupLabel(p.primary));
-    if(!await pageConfirm("确认将 "+groupLabel(target)+" 提升为主监控群？以下玩家的原主群将转为分发群："+changes.join("；"))||!promoteButton.isConnected)return;
+    if(!await pageConfirm("确认将 "+label+" 设为主监控群？"+promoteHelp.textContent+" 以下玩家的原主群将转为分发群："+changes.join("；"))||!promoteButton.isConnected)return;
     promoteButton.disabled=true;
     const result=document.getElementById("quick-result");
     try{
-      const r=await API.post("/api/groups/promote",{target,owners});
+      const r=await API.post("/api/groups/promote",{target,owners,...(g.platform?{platform:g.platform}:{})});
       if(!r.ok)throw new Error(r.error||"切换失败");
-      const summary="新主监控群："+groupLabel(target)+" · 已切换 "+Object.keys(r.changed).length+" 人 · 跳过 "+r.skipped+" 人";
+      const summary="新主监控群："+label+" · 已切换 "+Object.keys(r.changed).length+" 人（含新增 "+r.added+" 人） · 跳过 "+r.skipped+" 人";
       if(!promoteButton.isConnected)return;
       await renderGroups(targets());
       document.getElementById("quick-result").textContent=summary;
