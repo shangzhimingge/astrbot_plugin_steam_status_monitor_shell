@@ -710,15 +710,46 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const unlinkSubmit=document.getElementById("unlink-submit");
   const unlinkReset=document.getElementById("unlink-reset");
   const mixedSubmit=document.getElementById("mixed-submit");
+  const preferred=new Map();
+  function updateSuccessors(){
+    const candidates=new Map();
+    for(const sid of new Set([...gapChoices.keys(),...unlinkChoices.keys()])){
+      const p=players.get(sid);
+      const removed=unlinkChoices.get(sid)||new Set();
+      const options=new Map();
+      for(const gid of p.routes){
+        if(!removed.has(gid)&&gid!==p.primary)options.set(gid,groupLabel(gid)+" · 剩余分发");
+      }
+      for(const group of selected.values()){
+        if(gapChoices.get(sid)?.has(group.session))
+          options.set(group.id,groupLabel(group.id)+" · 本次新增");
+      }
+      candidates.set(sid,options);
+    }
+    for(const [sid,gid] of preferred)if(!candidates.get(sid)?.has(gid))preferred.delete(sid);
+    for(const select of playerList.querySelectorAll(".successor-choice")){
+      const sid=select.dataset.sid;
+      const options=candidates.get(sid);
+      select.parentElement.hidden=!options;
+      if(!options)continue;
+      const losing=unlinkChoices.get(sid)?.has(players.get(sid).primary);
+      const fallback=losing?(options.size?"自动晋升剩余分发群":"无剩余群，将停止监控"):"保留当前主监控群";
+      select.replaceChildren(new Option(fallback,""),...Array.from(options,([gid,label])=>new Option(label,gid)));
+      select.value=preferred.get(sid)||"";
+      select.disabled=!options.size;
+    }
+  }
   function updateMixed(){
-    const mixed=gapChoices.size>0&&unlinkChoices.size>0;
+    updateSuccessors();
+    const mixed=!!preferred.size||(gapChoices.size>0&&unlinkChoices.size>0);
+    mixedSubmit.textContent=preferred.size?"提交增删与主群切换":"一键提交全部增删";
     document.getElementById("mixed-bar").hidden=!mixed;
     gapSubmit.hidden=unlinkSubmit.hidden=mixed;
     mixedSubmit.disabled=!!routeEdits.size;
     if(mixed){
       const ids=new Set([...gapChoices.keys(),...unlinkChoices.keys()]);
       const size=map=>Array.from(map.values()).reduce((n,set)=>n+set.size,0);
-      document.getElementById("mixed-summary").textContent=ids.size+" 位玩家 · 新增 "+size(gapChoices)+" 条 · 移除 "+size(unlinkChoices)+" 条（含搜索隐藏项）";
+      document.getElementById("mixed-summary").textContent=ids.size+" 位玩家 · 新增 "+size(gapChoices)+" 条 · 移除 "+size(unlinkChoices)+" 条 · 指定新主群 "+preferred.size+" 人（含搜索隐藏项）";
     }
     for(const btn of playerList.querySelectorAll(".fill-player"))btn.hidden=mixed;
     document.getElementById("fill-coverage").hidden=selected.size<2||mixed;
@@ -759,9 +790,9 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   }
   unlinkReset.onclick=()=>{unlinkChoices.clear();renderPlayers()};
   unlinkSubmit.onclick=mixedSubmit.onclick=async()=>{
-    if(!unlinkChoices.size||routeEdits.size)return;
+    if((!unlinkChoices.size&&!preferred.size)||routeEdits.size)return;
     const mixed=gapChoices.size>0;
-    const submit=mixed?mixedSubmit:unlinkSubmit;
+    const submit=mixed||preferred.size?mixedSubmit:unlinkSubmit;
     const per_player={},snapshot={},groups=new Set(),lines=[];
     const additions=Object.create(null);
     const bySession=new Map(Array.from(selected.values(),g=>[g.session,g]));
@@ -780,7 +811,9 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         add.push(groupLabel(g.id));
       }
       const survives=add.length||Array.from(p.routes).some(gid=>!set.has(gid));
-      const effect=!set.has(p.primary)?"主监控不变":survives?"剩余分发群接管":"停止监控并清理绑定";
+      const effect=preferred.has(sid)?
+        "新主群 "+groupLabel(preferred.get(sid))+(set.has(p.primary)?"（移除原主群）":"（原主群转为分发）"):
+        !set.has(p.primary)?"主监控不变":survives?"自动晋升剩余分发群":"停止监控并清理绑定";
       const actions=[];
       if(add.length)actions.push("新增 "+add.join("、"));
       if(set.size)actions.push("移除 "+Array.from(set,groupLabel).join("、"));
@@ -789,7 +822,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const group_ids=Array.from(groups,gid=>selected.get(gid)?.session||gid);
     const payload={group_ids,steamids:Object.keys(per_player),per_player,snapshot,role:roleFilter.value};
     if(mixed)payload.additions=additions;
-    const title=mixed?"确认一次提交以下新增和移除关系？":"确认仅移除以下监控关系？";
+    if(preferred.size)payload.preferred=Object.fromEntries(preferred);
+    const title=preferred.size?"确认以下监控关系与主群变更？":mixed?"确认一次提交以下新增和移除关系？":"确认仅移除以下监控关系？";
     if(!await pageConfirm(title+lines.join("；"))||!submit.isConnected)return;
     const enabled=submit.closest(".card").querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled");
     enabled.forEach(el=>el.disabled=true);
@@ -809,7 +843,18 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     // Keep group inputs outside the player label: each action has a separate scope.
     const card=document.createElement("div");
     card.className="coverage-row";
-    card.append(playerLabel,removalChoices(player));
+    const label=document.createElement("label");
+    label.className="successor-label";
+    label.hidden=true;
+    const select=document.createElement("select");
+    select.className="form-input successor-choice";
+    select.dataset.sid=player.sid;
+    select.onchange=()=>{
+      if(select.value)preferred.set(player.sid,select.value);else preferred.delete(player.sid);
+      updateMixed();
+    };
+    label.append("新主监控群（可选）",select);
+    card.append(playerLabel,removalChoices(player),label);
     if(!partial)return card;
     const missing=document.createElement("div");
     missing.className="coverage-gaps";
@@ -848,7 +893,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       return submitMonitors(button,Array.from(sessions),false,[player.sid],targets(),null,restore);
     };
     missing.append(button);
-    card.append(missing);
+    card.insertBefore(missing,label);
     return card;
   }
   const fillButton=document.getElementById("fill-missing");
@@ -1068,6 +1113,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     if(selectionKey!==key){
       if(selectionKey)gapChoices.clear();
       unlinkChoices.clear();
+      preferred.clear();
       selectionKey=key;
       checked.clear();
       coverageCounts.clear();

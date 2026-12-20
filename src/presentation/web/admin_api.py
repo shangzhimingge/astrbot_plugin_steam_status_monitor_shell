@@ -839,8 +839,12 @@ class WebAdminAPI:
         if not isinstance(data, dict):
             return error_response("无效请求", status_code=400)
         targets, inputs = data.get("group_ids"), data.get("steamids")
-        if not all(isinstance(items, list) and items and all(
-                isinstance(x, str) and x.strip() for x in items) for items in (targets, inputs)):
+        preferred = data.get("preferred", {})
+        if not isinstance(preferred, dict) or (preferred and "per_player" not in data):
+            return error_response("新主监控群参数无效", status_code=400)
+        if not (inputs and (targets or (mixed and preferred)) and all(
+                isinstance(items, list) and all(isinstance(x, str) and x.strip() for x in items)
+                for items in (targets, inputs))):
             return error_response("请明确指定目标群和监控 ID", status_code=400)
         players = set()
         for raw in dict.fromkeys(x.strip() for x in inputs):
@@ -851,6 +855,10 @@ class WebAdminAPI:
             if not sid or not sid.isdigit() or len(sid) != 17:
                 return error_response(f"无法解析玩家 {raw}，本批未删除", status_code=400)
             players.add(sid)
+
+        if not all(sid in players and isinstance(gid, str) and is_valid_group_id(gid)
+                   for sid, gid in preferred.items()):
+            return error_response("玩家或指定主监控群无效", status_code=400)
 
         additions = {}
         new_sessions = {}
@@ -945,6 +953,15 @@ class WebAdminAPI:
             if per_player is None and role == "all" and set(groups) != confirmed_groups:
                 return error_response("群聊范围与确认内容不一致，本批未删除", status_code=409)
 
+        successors = {}
+        if preferred:
+            try:
+                successors = self.admin.plan_successors(
+                    preferred, per_player, additions, {**sessions, **new_sessions}
+                )
+            except ValueError as exc:
+                return error_response(f"{exc}。本批未修改。", status_code=409)
+
         # All network calls and snapshot checks are complete. New routes must
         # exist before the normal removal flow selects a surviving primary.
         added = 0
@@ -955,10 +972,10 @@ class WebAdminAPI:
             except ValueError as exc:
                 return error_response(f"{exc}。本批未修改。", status_code=409)
         counts, promoted = self.admin.remove_players_from_groups(
-            groups, sorted(players), role=role, per_player=per_player
+            groups, sorted(players), role=role, per_player=per_player, successors=successors
         )
         removed = sum(row["removed"] for row in counts.values())
-        if removed:
+        if removed or added or promoted:
             self._invalidate_statistics_cache()
             if promoted:
                 _resume_web_groups(self.plugin)

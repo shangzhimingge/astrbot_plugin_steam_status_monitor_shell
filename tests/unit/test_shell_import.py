@@ -833,3 +833,77 @@ async def test_mixed_changes_validate_all_before_writing(tmp_path):
     result = json.loads((await api._api_groups_change_batch(request(payload))).body)
     assert result["promoted"] == {SID: "456"}
     assert p.push_groups[SID] == ["789", "999", "555"]
+
+
+@pytest.mark.asyncio
+async def test_individual_successors_existing_new_and_auto(tmp_path):
+    from src.domain.monitoring.session import PlayingSession
+    p = deletion_plugin(tmp_path)
+    third = "76561198123456781"
+    for sid in (OTHER, third):
+        for gid in ("123", "456", "789"):
+            p.monitor_admin.add_player(gid, sid)
+    joined_platform(p, "555")
+    p.session_service = p._session_service = SessionService(p)
+    del p._save_persistent_data
+    players = [SID, OTHER, third]
+    for i, sid in enumerate(players):
+        p.playing_sessions["123", sid] = PlayingSession(sid, "42", 100+i, "playing", "123")
+        p.next_poll_time.setdefault("123", {})[sid] = 200+i
+    data = {
+        "group_ids": ["123", "789"], "steamids": players,
+        "per_player": {SID: ["123", "789"], OTHER: ["123"], third: ["123"]},
+        "snapshot": {sid: {"primary": "123", "routes": list(p.push_groups[sid])} for sid in players},
+        "additions": {"555": {"platform": "bot", "players": [SID, OTHER]}},
+        "preferred": {SID: "999", OTHER: "555"},
+    }
+    response = await WebAdminAPI(p)._api_groups_change_batch(request(data))
+    result = json.loads(response.body)
+    assert result["promoted"] == {SID: "999", OTHER: "555", third: "456"}
+    assert result["removed"] == 4 and result["added"] == 2
+    restored = Plugin(tmp_path)
+    restored.session_service = SessionService(restored)
+    restored._load_persistent_data()
+    assert restored.push_groups == {SID: ["456", "555"], OTHER: ["456", "789"], third: ["789"]}
+    for i, sid in enumerate(players):
+        gid = result["promoted"][sid]
+        assert p.next_poll_time[gid][sid] == 200+i
+        assert restored.monitor_admin.primary_group_of(sid) == gid
+        assert restored.session_service.get(gid, sid).started_at == 100+i
+
+
+@pytest.mark.asyncio
+async def test_preferred_keeps_unremoved_primary_as_route(tmp_path):
+    p = deletion_plugin(tmp_path)
+    joined_platform(p, "555")
+    payload = {"group_ids": [], "steamids": [SID], "per_player": {SID: []},
+               "snapshot": {SID: {"primary": "123", "routes": ["456", "789", "999"]}},
+               "additions": {"555": {"platform": "bot", "players": [SID]}},
+               "preferred": {SID: "555"}}
+    response = await WebAdminAPI(p)._api_groups_change_batch(request(payload))
+    assert json.loads(response.body)["promoted"] == {SID: "555"}
+    restored = Plugin(tmp_path)
+    assert restored.push_groups[SID] == ["456", "789", "999", "123"]
+    assert restored.group_steam_ids["555"] == [SID]
+
+
+@pytest.mark.asyncio
+async def test_preferred_batch_rejects_conflicts_before_any_write(tmp_path):
+    p = deletion_plugin(tmp_path)
+    joined_platform(p, "555")
+    p.monitor_admin.add_player("456", OTHER)
+    data = {"group_ids": ["123", "456"], "steamids": [SID, OTHER],
+            "per_player": {SID: ["123", "456"], OTHER: ["456"]},
+            "snapshot": {SID: {"primary": "123", "routes": ["456", "789", "999"]},
+                         OTHER: {"primary": "456", "routes": []}},
+            "additions": {"555": {"platform": "bot", "players": [SID, OTHER]}}}
+    api = WebAdminAPI(p)
+    for target in ("456", "777", "123"):
+        data["preferred"] = {SID: target, OTHER: "555"}
+        assert (await api._api_groups_change_batch(request(data))).status_code == 409
+    p.max_group_size = 1
+    data["preferred"] = {SID: "555", OTHER: "555"}
+    assert (await api._api_groups_change_batch(request(data))).status_code == 409
+    assert "555" not in p.notify_sessions
+    assert p.group_steam_ids["123"] == [SID] and p.group_steam_ids["456"] == [OTHER]
+    assert p.push_groups == {SID: ["456", "789", "999"]}

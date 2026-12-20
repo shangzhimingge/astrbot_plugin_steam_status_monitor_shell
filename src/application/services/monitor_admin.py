@@ -194,7 +194,43 @@ class MonitorAdminService:
         self._plugin._save_bind_data()
         return True
 
-    def remove_players_from_groups(self, group_ids, steam_ids, *, role="all", per_player=None):
+    def plan_successors(self, preferred, removals, additions, sessions):
+        """Check the final graph, including cross-group swaps, before writing."""
+        plugin = self._plugin
+        plan = {}
+        sizes = {gid: len(ids) for gid, ids in self.groups.items()}
+        for sid, removed in removals.items():
+            old = self.primary_group_of(sid)
+            if sid not in preferred and old not in removed:
+                continue
+            if not old:
+                raise ValueError(f"{sid} 没有主监控群，请刷新")
+            service = getattr(plugin, "_session_service", None)
+            if service and service.is_busy(old, sid):
+                raise ValueError(f"{sid} 正在更新状态，请稍后重试")
+            remaining = [g for g in plugin.push_groups.get(sid, ()) if g not in removed and g != old]
+            remaining.extend(g for g, edit in additions.items() if sid in edit["add_only"])
+            target = preferred.get(sid)
+            if target is not None:
+                if target not in remaining:
+                    raise ValueError(f"{sid} 的指定主群不在剩余分发群或新增群中")
+                if not plugin.group_monitor_enabled.get(target, True):
+                    raise ValueError(f"群 {target} 已关闭监控")
+                session = sessions.get(target)
+                if not is_sendable_group_session(session) or extract_group_session_id(session) != target:
+                    raise ValueError(f"群 {target} 缺少有效推送会话")
+            elif remaining:
+                target = self._select_promotion_candidate(remaining)
+            sizes[old] -= 1
+            if target:
+                sizes[target] = sizes.get(target, 0) + 1
+                plan[sid] = target
+        for gid in set(preferred.values()):
+            if sizes[gid] > self.max_group_size:
+                raise ValueError(f"群 {gid} 将超过监控上限 {self.max_group_size}")
+        return plan
+
+    def remove_players_from_groups(self, group_ids, steam_ids, *, role="all", per_player=None, successors=None):
         """Remove selected routes first, so only surviving groups can be promoted."""
         counts = {gid: {"removed": 0, "skipped": 0} for gid in group_ids}
         promoted = {}
@@ -212,15 +248,28 @@ class MonitorAdminService:
                     continue
                 result = self.remove_player(gid, sid)
                 counts[gid]["removed" if result.changed else "skipped"] += 1
+        successors = successors or {}
+        # Changing ownership without removing the old group keeps it subscribed.
+        for sid, new in successors.items():
+            if sid not in primaries:
+                old = self.primary_group_of(sid)
+                self._transfer_primary(old, new, sid, keep_old=True)
+                if not self.groups[old]:
+                    self._plugin.running_groups.discard(old)
+                promoted[sid] = new
+        if promoted:
+            self._plugin._save_group_steam_ids()
+            self._plugin._save_push_groups()
+            self._plugin._save_persistent_data(force=True)
         for sid, gid in primaries.items():
-            result = self.remove_player(gid, sid)
+            result = self.remove_player(gid, sid, successor=successors.get(sid))
             counts[gid]["removed" if result.changed else "skipped"] += 1
             successor = self.primary_group_of(sid)
             if result.changed and successor:
                 promoted[sid] = successor
         return counts, promoted
 
-    def remove_player(self, group_id: str, steam_id: str) -> GroupMutationResult:
+    def remove_player(self, group_id: str, steam_id: str, *, successor=None) -> GroupMutationResult:
         """删除当前群关系：分发群只移除自身路由，主群删除时若有分发路由则晋升其一为新主群。"""
         push_groups = getattr(self._plugin, "push_groups", {}) or {}
         direct_owner = next(
@@ -246,7 +295,7 @@ class MonitorAdminService:
         # 场景2: 删除主群监控 - 检查是否需要状态晋升
         if targets:
             # 存在分发路由群，执行状态晋升
-            new_primary = self._select_promotion_candidate(targets)
+            new_primary = successor or self._select_promotion_candidate(targets)
             logger.info(f"[状态晋升] SteamID {steam_id} 主群 {group_id} 删除，晋升 {new_primary} 为新主群")
             
             self._transfer_primary(group_id, new_primary, steam_id, keep_old=False)
