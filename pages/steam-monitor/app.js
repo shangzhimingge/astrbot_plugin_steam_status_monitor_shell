@@ -731,6 +731,23 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   function joinedTargets(query){
     return directory.filter(g=>!g.conflict&&(g.id.includes(query)||g.name.toLowerCase().includes(query)));
   }
+  const targetKey=g=>platformCounts.get(g.id)>1?g.session:g.id;
+  function successorTargets(query){
+    return joinedTargets(query).filter(g=>!selected.has(g.id)||selected.get(g.id).session===g.session);
+  }
+  function stageSuccessor(sid,g){
+    const p=players.get(sid);
+    const removed=unlinkChoices.get(sid);
+    if(removed?.delete(g.id)&&!removed.size)unlinkChoices.delete(sid);
+    autoAdds.delete(sid);
+    if(p.primary===g.id){
+      preferred.delete(sid);
+      keepByPlayer.delete(sid);
+      return;
+    }
+    if(!p.routes.has(g.id)&&!gapChoices.get(sid)?.has(g.session))autoAdds.set(sid,g);
+    preferred.set(sid,g.id);
+  }
   bulkSearch.oninput=()=>updateSuccessors();
   function renderBulkSuccessor(candidates){
     const scope=checked.size?[...checked]:[...relationIds()];
@@ -741,8 +758,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       return;
     }
     const query=bulkSearch.value.trim().toLowerCase();
-    const options=joinedTargets(query).filter(g=>!selected.has(g.id)||selected.get(g.id).session===g.session);
-    const key=g=>platformCounts.get(g.id)>1?g.session:g.id;
+    const options=successorTargets(query);
     if(!directory.length){
       for(const id of candidates.get(scope[0]).keys()){
         if(scope.every(sid=>candidates.get(sid).has(id))&&groupLabel(id).toLowerCase().includes(query))
@@ -751,12 +767,12 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     }
     const previous=bulkTarget.value;
     bulkTarget.replaceChildren(new Option(options.length?"选择机器人已加入的群":"暂无匹配群聊",""),
-      ...options.map(g=>new Option([g.name||"未命名群",g.id,g.platform||"已有分发"].join(" · "),key(g))));
-    if(options.some(g=>key(g)===previous))bulkTarget.value=previous;
+      ...options.map(g=>new Option([g.name||"未命名群",g.id,g.platform||"已有分发"].join(" · "),targetKey(g))));
+    if(options.some(g=>targetKey(g)===previous))bulkTarget.value=previous;
     bulkTarget.disabled=!options.length;
     bulkApply.textContent="应用到 "+scope.length+(checked.size?" 位勾选玩家":" 位待增删玩家");
     bulkTarget.onchange=()=>{
-      const id=options.find(g=>key(g)===bulkTarget.value)?.id;
+      const id=options.find(g=>targetKey(g)===bulkTarget.value)?.id;
       bulkApply.disabled=!id||!!routeEdits.size;
       const count=fn=>scope.filter(sid=>fn(players.get(sid))).length;
       const add=count(p=>p.primary!==id&&!p.routes.has(id)&&!candidates.get(p.sid).has(id));
@@ -768,23 +784,58 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     };
     bulkTarget.onchange();
     bulkApply.onclick=()=>{
-      const g=options.find(item=>key(item)===bulkTarget.value);
+      const g=options.find(item=>targetKey(item)===bulkTarget.value);
       if(!g||routeEdits.size)return;
       for(const sid of scope){
-        const p=players.get(sid);
-        const removed=unlinkChoices.get(sid);
-        if(removed?.delete(g.id)&&!removed.size)unlinkChoices.delete(sid);
-        autoAdds.delete(sid);
-        if(p.primary===g.id){
-          preferred.delete(sid);
-          keepByPlayer.delete(sid);
-          continue;
-        }
-        if(!p.routes.has(g.id)&&!gapChoices.get(sid)?.has(g.session))autoAdds.set(sid,g);
-        preferred.set(sid,g.id);
-        keepByPlayer.set(sid,bulkKeep.checked);
+        stageSuccessor(sid,g);
+        if(preferred.has(sid))keepByPlayer.set(sid,bulkKeep.checked);
       }
       renderPlayers();
+    };
+  }
+  function renderPlayerTargets(select,options,fallback){
+    const sid=select.dataset.sid;
+    const search=select.previousElementSibling;
+    const query=search.value.trim().toLowerCase();
+    const current=preferred.get(sid)||"";
+    const choices=[new Option(fallback,"")];
+    const joined=successorTargets(query);
+    const matches=new Set(joined.map(g=>g.id));
+    for(const [gid,label] of options){
+      if(gid===current||matches.has(gid)||label.toLowerCase().includes(query))
+        choices.push(new Option(label,gid));
+    }
+    const targets=new Map();
+    const auto=autoAdds.get(sid);
+    for(const g of joined){
+      const otherPlatform=auto?.id===g.id&&auto.session!==g.session;
+      if(options.has(g.id)&&!otherPlatform)continue;
+      const removing=unlinkChoices.get(sid)?.has(g.id);
+      if(!removing&&players.get(sid).primary===g.id)continue;
+      const action=removing?"取消移除":"自动补齐";
+      targets.set(targetKey(g),g);
+      choices.push(new Option([g.name||"未命名群",g.id,g.platform,action].join(" · "),targetKey(g)));
+    }
+    if(query&&choices.length===1){
+      const empty=new Option("没有匹配的群聊","none");
+      empty.disabled=true;
+      choices.push(empty);
+    }
+    select.replaceChildren(...choices);
+    select.value=current;
+    select.disabled=choices.length===1;
+    search.oninput=()=>renderPlayerTargets(select,options,fallback);
+    select.onchange=()=>{
+      const group=targets.get(select.value);
+      search.value="";
+      if(group){
+        const cancel=unlinkChoices.get(sid)?.has(group.id);
+        stageSuccessor(sid,group);
+        if(cancel)renderPlayers();else updateMixed();
+        return;
+      }
+      if(select.value)preferred.set(sid,select.value);else preferred.delete(sid);
+      updateMixed();
     };
   }
   function updateSuccessors(){
@@ -825,9 +876,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       select.parentElement.hidden=!options;
       if(!options)continue;
       const fallback=losing?(options.size?"自动晋升剩余分发群":"无剩余群，将停止监控"):"保留当前主监控群";
-      select.replaceChildren(new Option(fallback,""),...Array.from(options,([gid,label])=>new Option(label,gid)));
-      select.value=preferred.get(sid)||"";
-      select.disabled=!options.size;
+      renderPlayerTargets(select,options,fallback);
     }
   }
   function updateMixed(){
@@ -952,17 +1001,19 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     // Keep group inputs outside the player label: each action has a separate scope.
     const card=document.createElement("div");
     card.className="coverage-row";
-    const label=document.createElement("label");
+    const label=document.createElement("div");
     label.className="successor-label";
     label.hidden=true;
     const select=document.createElement("select");
     select.className="form-input successor-choice";
     select.dataset.sid=player.sid;
-    select.onchange=()=>{
-      if(select.value)preferred.set(player.sid,select.value);else preferred.delete(player.sid);
-      updateMixed();
-    };
-    label.append("新主监控群（可选）",select);
+    const search=document.createElement("input");
+    search.type="search";
+    search.className="form-input successor-search";
+    search.placeholder="搜索群名或群号";
+    search.setAttribute("aria-label",player.sid+" 搜索主监控群");
+    select.setAttribute("aria-label",player.sid+" 新主监控群");
+    label.append("新主监控群（可选）",search,select);
     const keepLabel=document.createElement("label");
     keepLabel.className="successor-label";
     keepLabel.hidden=true;

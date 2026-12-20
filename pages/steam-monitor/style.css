@@ -337,4 +337,4 @@ textarea.form-input { resize:vertical; min-height:80px; }
 .unlink-options label:has(:disabled), #unlink-bar button:disabled { opacity:.5; cursor:not-allowed; }
 
 .successor-label:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:6px 12px 0 36px; font-size:13px; }
-.successor-label .successor-choice { flex:1; min-width:160px; max-width:100%; }
+.successor-label .successor-search, .successor-label .successor-choice { flex:1; min-width:160px; max-width:100%; }
