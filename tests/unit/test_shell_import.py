@@ -907,3 +907,54 @@ async def test_preferred_batch_rejects_conflicts_before_any_write(tmp_path):
     assert "555" not in p.notify_sessions
     assert p.group_steam_ids["123"] == [SID] and p.group_steam_ids["456"] == [OTHER]
     assert p.push_groups == {SID: ["456", "789", "999"]}
+
+
+@pytest.mark.asyncio
+async def test_per_player_keep_policy_mixed_batch_and_reload(tmp_path):
+    from src.domain.monitoring.session import PlayingSession
+    from src.application.services.notification_tracking import NotificationTrackingMixin
+    p = deletion_plugin(tmp_path)
+    joined_platform(p, "555")
+    p.monitor_admin.add_player("456", OTHER)
+    p.monitor_admin.add_player("789", OTHER)
+    p.session_service = p._session_service = SessionService(p)
+    del p._save_persistent_data
+    for sid, owner in ((SID, "123"), (OTHER, "456")):
+        p.playing_sessions[owner, sid] = PlayingSession(sid, "42", 100, "playing", owner)
+        p.next_poll_time[owner] = {sid: 301}
+    payload = {
+        "group_ids": ["999"], "steamids": [SID, OTHER],
+        "per_player": {SID: ["999"], OTHER: []},
+        "snapshot": {SID: {"primary": "123", "routes": ["456", "789", "999"]},
+                     OTHER: {"primary": "456", "routes": ["789"]}},
+        "additions": {"555": {"platform": "bot", "players": [SID, OTHER]}},
+        "preferred": {SID: "789", OTHER: "555"},
+        "keep_old_by_player": {SID: True, OTHER: False},
+    }
+    data = json.loads((await WebAdminAPI(p)._api_groups_change_batch(request(payload))).body)
+    assert data["promoted"] == payload["preferred"]
+    assert data["removed"] == 2 and data["added"] == 2
+    restored = Plugin(tmp_path)
+    restored.session_service = SessionService(restored)
+    restored._load_persistent_data()
+    assert restored.push_groups == {SID: ["456", "555", "123"], OTHER: ["789"]}
+    assert restored.notify_sessions["456"] in NotificationTrackingMixin._get_notify_sessions(restored, "789", SID)
+    assert restored.notify_sessions["456"] not in NotificationTrackingMixin._get_notify_sessions(restored, "555", OTHER)
+    for sid, owner in payload["preferred"].items():
+        assert p.next_poll_time[owner][sid] == 301
+        assert restored.session_service.get(owner, sid).started_at == 100
+
+
+@pytest.mark.asyncio
+async def test_auto_successor_can_keep_old_and_reject_invalid_policy(tmp_path):
+    p = deletion_plugin(tmp_path)
+    payload = {"group_ids": ["123"], "steamids": [SID], "per_player": {SID: ["123"]},
+               "snapshot": {SID: {"primary": "123", "routes": ["456", "789", "999"]}}}
+    api = WebAdminAPI(p)
+    for invalid in ({SID: "false"}, {OTHER: False}, None):
+        response = await api._api_groups_delete_batch(request(dict(payload, keep_old_by_player=invalid)))
+        assert response.status_code == 400 and p.group_steam_ids["123"] == [SID]
+    payload["keep_old_by_player"] = {SID: True}
+    data = json.loads((await api._api_groups_delete_batch(request(payload))).body)
+    assert data["removed"] == 0 and data["promoted"] == {SID: "456"}
+    assert Plugin(tmp_path).push_groups == {SID: ["789", "999", "123"]}

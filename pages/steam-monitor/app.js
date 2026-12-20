@@ -711,6 +711,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const unlinkReset=document.getElementById("unlink-reset");
   const mixedSubmit=document.getElementById("mixed-submit");
   const preferred=new Map();
+  const keepByPlayer=new Map();
   function updateSuccessors(){
     const candidates=new Map();
     for(const sid of new Set([...gapChoices.keys(),...unlinkChoices.keys()])){
@@ -727,12 +728,19 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       candidates.set(sid,options);
     }
     for(const [sid,gid] of preferred)if(!candidates.get(sid)?.has(gid))preferred.delete(sid);
+    for(const sid of keepByPlayer.keys()){
+      if(!candidates.get(sid)?.size||(!preferred.has(sid)&&!unlinkChoices.get(sid)?.has(players.get(sid).primary)))
+        keepByPlayer.delete(sid);
+    }
     for(const select of playerList.querySelectorAll(".successor-choice")){
       const sid=select.dataset.sid;
       const options=candidates.get(sid);
+      const keep=select.parentElement.nextElementSibling;
+      const losing=unlinkChoices.get(sid)?.has(players.get(sid).primary);
+      keep.hidden=!options?.size||(!losing&&!preferred.has(sid));
+      keep.querySelector("input").checked=keepByPlayer.get(sid)??!losing;
       select.parentElement.hidden=!options;
       if(!options)continue;
-      const losing=unlinkChoices.get(sid)?.has(players.get(sid).primary);
       const fallback=losing?(options.size?"自动晋升剩余分发群":"无剩余群，将停止监控"):"保留当前主监控群";
       select.replaceChildren(new Option(fallback,""),...Array.from(options,([gid,label])=>new Option(label,gid)));
       select.value=preferred.get(sid)||"";
@@ -741,15 +749,23 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   }
   function updateMixed(){
     updateSuccessors();
-    const mixed=!!preferred.size||(gapChoices.size>0&&unlinkChoices.size>0);
-    mixedSubmit.textContent=preferred.size?"提交增删与主群切换":"一键提交全部增删";
+    const mixed=!!preferred.size||!!keepByPlayer.size||(gapChoices.size>0&&unlinkChoices.size>0);
+    mixedSubmit.textContent=preferred.size||keepByPlayer.size?"提交增删与主群切换":"一键提交全部增删";
     document.getElementById("mixed-bar").hidden=!mixed;
     gapSubmit.hidden=unlinkSubmit.hidden=mixed;
     mixedSubmit.disabled=!!routeEdits.size;
+    document.getElementById("unlink-summary").hidden=mixed&&!routeEdits.size;
     if(mixed){
       const ids=new Set([...gapChoices.keys(),...unlinkChoices.keys()]);
+      let removed=0;
+      for(const sid of ids){
+        const set=unlinkChoices.get(sid)||new Set();
+        const primarySelected=set.has(players.get(sid).primary);
+        const keep=keepByPlayer.get(sid)??!primarySelected;
+        removed+=set.size-Number(primarySelected)+Number(!keep);
+      }
       const size=map=>Array.from(map.values()).reduce((n,set)=>n+set.size,0);
-      document.getElementById("mixed-summary").textContent=ids.size+" 位玩家 · 新增 "+size(gapChoices)+" 条 · 移除 "+size(unlinkChoices)+" 条 · 指定新主群 "+preferred.size+" 人（含搜索隐藏项）";
+      document.getElementById("mixed-summary").textContent=ids.size+" 位玩家 · 新增 "+size(gapChoices)+" 条 · 移除 "+removed+" 条 · 指定新主群 "+preferred.size+" 人（含搜索隐藏项）";
     }
     for(const btn of playerList.querySelectorAll(".fill-player"))btn.hidden=mixed;
     document.getElementById("fill-coverage").hidden=selected.size<2||mixed;
@@ -781,6 +797,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         const set=unlinkChoices.get(p.sid)||new Set();
         if(box.checked)set.add(gid);else set.delete(gid);
         if(set.size)unlinkChoices.set(p.sid,set);else unlinkChoices.delete(p.sid);
+        if(primary)keepByPlayer.delete(p.sid);
         updateUnlink();
       };
       label.append(box,groupLabel(gid)+(primary?" · 主监控":" · 分发"));
@@ -792,8 +809,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   unlinkSubmit.onclick=mixedSubmit.onclick=async()=>{
     if((!unlinkChoices.size&&!preferred.size)||routeEdits.size)return;
     const mixed=gapChoices.size>0;
-    const submit=mixed||preferred.size?mixedSubmit:unlinkSubmit;
-    const per_player={},snapshot={},groups=new Set(),lines=[];
+    const submit=mixed||preferred.size||keepByPlayer.size?mixedSubmit:unlinkSubmit;
+    const per_player={},snapshot={},groups=new Set(),lines=[],policies={};
     const additions=Object.create(null);
     const bySession=new Map(Array.from(selected.values(),g=>[g.session,g]));
     for(const sid of new Set([...unlinkChoices.keys(),...gapChoices.keys()])){
@@ -811,19 +828,25 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         add.push(groupLabel(g.id));
       }
       const survives=add.length||Array.from(p.routes).some(gid=>!set.has(gid));
-      const effect=preferred.has(sid)?
-        "新主群 "+groupLabel(preferred.get(sid))+(set.has(p.primary)?"（移除原主群）":"（原主群转为分发）"):
-        !set.has(p.primary)?"主监控不变":survives?"自动晋升剩余分发群":"停止监控并清理绑定";
+      const switching=preferred.has(sid)||(set.has(p.primary)&&survives);
+      const keep=keepByPlayer.get(sid)??!set.has(p.primary);
+      if(switching)policies[sid]=keep;
+      const effect=switching?
+        (preferred.has(sid)?"新主群 "+groupLabel(preferred.get(sid)):"自动晋升剩余分发群")+
+          (keep?"，原主群转为分发：":"，移除原主群：")+groupLabel(p.primary):
+        set.has(p.primary)?"停止监控并清理绑定":"主监控不变";
       const actions=[];
       if(add.length)actions.push("新增 "+add.join("、"));
-      if(set.size)actions.push("移除 "+Array.from(set,groupLabel).join("、"));
+      const removed=Array.from(set).filter(gid=>!switching||gid!==p.primary);
+      if(removed.length)actions.push("移除 "+removed.map(groupLabel).join("、"));
       lines.push((p.steam||p.name)+" ("+sid+")："+actions.join("，")+" → "+effect);
     }
     const group_ids=Array.from(groups,gid=>selected.get(gid)?.session||gid);
     const payload={group_ids,steamids:Object.keys(per_player),per_player,snapshot,role:roleFilter.value};
     if(mixed)payload.additions=additions;
     if(preferred.size)payload.preferred=Object.fromEntries(preferred);
-    const title=preferred.size?"确认以下监控关系与主群变更？":mixed?"确认一次提交以下新增和移除关系？":"确认仅移除以下监控关系？";
+    if(Object.keys(policies).length)payload.keep_old_by_player=policies;
+    const title=Object.keys(policies).length?"确认以下监控关系与主群变更？":mixed?"确认一次提交以下新增和移除关系？":"确认仅移除以下监控关系？";
     if(!await pageConfirm(title+lines.join("；"))||!submit.isConnected)return;
     const enabled=submit.closest(".card").querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled");
     enabled.forEach(el=>el.disabled=true);
@@ -854,7 +877,19 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       updateMixed();
     };
     label.append("新主监控群（可选）",select);
-    card.append(playerLabel,removalChoices(player),label);
+    const keepLabel=document.createElement("label");
+    keepLabel.className="successor-label";
+    keepLabel.hidden=true;
+    const keep=document.createElement("input");
+    keep.type="checkbox";
+    keep.className="successor-keep-old";
+    keep.checked=true;
+    keep.onchange=()=>{
+      keepByPlayer.set(player.sid,keep.checked);
+      updateMixed();
+    };
+    keepLabel.append(keep,"保留原主监控群作为分发群 · "+groupLabel(player.primary));
+    card.append(playerLabel,removalChoices(player),label,keepLabel);
     if(!partial)return card;
     const missing=document.createElement("div");
     missing.className="coverage-gaps";
@@ -1114,6 +1149,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       if(selectionKey)gapChoices.clear();
       unlinkChoices.clear();
       preferred.clear();
+      keepByPlayer.clear();
       selectionKey=key;
       checked.clear();
       coverageCounts.clear();

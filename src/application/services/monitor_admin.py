@@ -230,7 +230,7 @@ class MonitorAdminService:
                 raise ValueError(f"群 {gid} 将超过监控上限 {self.max_group_size}")
         return plan
 
-    def remove_players_from_groups(self, group_ids, steam_ids, *, role="all", per_player=None, successors=None):
+    def remove_players_from_groups(self, group_ids, steam_ids, *, role="all", per_player=None, successors=None, keep_old_by_player=None):
         """Remove selected routes first, so only surviving groups can be promoted."""
         counts = {gid: {"removed": 0, "skipped": 0} for gid in group_ids}
         promoted = {}
@@ -249,11 +249,17 @@ class MonitorAdminService:
                 result = self.remove_player(gid, sid)
                 counts[gid]["removed" if result.changed else "skipped"] += 1
         successors = successors or {}
-        # Changing ownership without removing the old group keeps it subscribed.
+        # An explicit removal wins by default for older clients. The per-player
+        # switch can also retain an old group after automatic promotion.
+        policies = keep_old_by_player or {}
         for sid, new in successors.items():
-            if sid not in primaries:
+            keep = policies.get(sid, sid not in primaries)
+            if sid not in primaries or keep:
+                primaries.pop(sid, None)
                 old = self.primary_group_of(sid)
-                self._transfer_primary(old, new, sid, keep_old=True)
+                self._transfer_primary(old, new, sid, keep_old=keep)
+                if not keep:
+                    counts.setdefault(old, {"removed": 0, "skipped": 0})["removed"] += 1
                 if not self.groups[old]:
                     self._plugin.running_groups.discard(old)
                 promoted[sid] = new

@@ -953,12 +953,23 @@ class WebAdminAPI:
             if per_player is None and role == "all" and set(groups) != confirmed_groups:
                 return error_response("群聊范围与确认内容不一致，本批未删除", status_code=409)
 
+        policies = data.get("keep_old_by_player", {})
+        if not isinstance(policies, dict) or any(
+            per_player is None or sid not in players or not isinstance(keep, bool)
+            for sid, keep in policies.items()
+        ):
+            return error_response("原主群保留选项无效，本批未修改", status_code=400)
         successors = {}
-        if preferred:
+        if preferred or policies:
             try:
                 successors = self.admin.plan_successors(
                     preferred, per_player, additions, {**sessions, **new_sessions}
                 )
+                for sid, keep in policies.items():
+                    if sid not in successors:
+                        raise ValueError(f"{sid} 没有可切换的新主监控群")
+                    if keep and not is_sendable_group_session(sessions.get(snapshot[sid]["primary"])):
+                        raise ValueError(f"{sid} 原主群缺少有效推送会话")
             except ValueError as exc:
                 return error_response(f"{exc}。本批未修改。", status_code=409)
 
@@ -972,7 +983,8 @@ class WebAdminAPI:
             except ValueError as exc:
                 return error_response(f"{exc}。本批未修改。", status_code=409)
         counts, promoted = self.admin.remove_players_from_groups(
-            groups, sorted(players), role=role, per_player=per_player, successors=successors
+            groups, sorted(players), role=role, per_player=per_player, successors=successors,
+            keep_old_by_player=policies,
         )
         removed = sum(row["removed"] for row in counts.values())
         if removed or added or promoted:
