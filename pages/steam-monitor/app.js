@@ -494,6 +494,11 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
           <button class="btn btn-primary" id="fill-missing" disabled>一键补齐所选群</button>
           <span class="form-help" id="fill-preview" role="status"></span>
         </div>
+        <div class="mt-8" id="gap-batch" hidden>
+          <button class="btn btn-primary" id="gap-submit" disabled>一键补齐勾选关系</button>
+          <button class="btn btn-sm" id="gap-reset" disabled>清空缺失群勾选</button>
+          <span class="form-help" id="gap-summary" role="status"></span>
+        </div>
         <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
         <section id="route-panel" hidden>
           <strong>批量编辑分发群</strong>
@@ -659,6 +664,39 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const routeReset=document.getElementById("route-reset");
   const routeEdits=new Map();
   const gapChoices=filters.gapChoices||new Map();
+  const gapSubmit=document.getElementById("gap-submit");
+  const gapReset=document.getElementById("gap-reset");
+  function updateGapBatch(){
+    const partial=coverageFilter.value==="partial";
+    document.getElementById("gap-batch").hidden=!partial;
+    if(!partial)return;
+    const count=Array.from(gapChoices.values()).reduce((sum,s)=>sum+s.size,0);
+    gapSubmit.disabled=!count||!!routeEdits.size;
+    gapReset.disabled=!count;
+    document.getElementById("gap-summary").textContent=count?
+      "已勾选 "+gapChoices.size+" 位玩家、"+count+" 条关系（含搜索隐藏项）":
+      "在各玩家下方分别勾选缺失群，无需勾选玩家。";
+  }
+  gapReset.onclick=()=>{gapChoices.clear();renderPlayers()};
+  gapSubmit.onclick=async()=>{
+    if(!gapChoices.size||routeEdits.size)return;
+    const owners=Object.create(null),edits=Object.create(null);
+    const bySession=new Map(Array.from(selected.values(),g=>[g.session,g]));
+    let count=0;
+    for(const [sid,sessions] of gapChoices){
+      const player=players.get(sid);
+      if(!player?.primary)return toast("玩家主监控已变更，请刷新后重选","error");
+      for(const session of sessions){
+        const g=bySession.get(session);
+        if(!g)return toast("群聊选择已变化，请刷新后重选","error");
+        owners[sid]=player.primary;
+        edits[g.id]??={enabled:true,platform:g.platform,add_only:[]};
+        edits[g.id].add_only.push(sid);
+        count++;
+      }
+    }
+    await saveRouteEdits(gapSubmit,owners,edits,Array.from(checked),count);
+  };
   function partialCoverageRow(player,playerLabel){
     // Keep group inputs outside the player label: each action has a separate scope.
     const card=document.createElement("div");
@@ -693,6 +731,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       input.onchange=()=>{
         if(input.checked)sessions.add(group.session);else sessions.delete(group.session);
         update();
+        updateGapBatch();
       };
       label.append(input,name);
       missing.append(label);
@@ -717,6 +756,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     });
   }
   function updateFill(){
+    updateGapBatch();
     document.getElementById("fill-coverage").hidden=selected.size<2;
     const ids=missingPlayers();
     const missing=ids.reduce((sum,sid)=>sum+selected.size-coverageCounts.get(sid),0);
@@ -814,19 +854,23 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const edits=Object.fromEntries(Array.from(routeEdits,([gid,{enabled,previous,platform}])=>[gid,{enabled,previous,platform}]));
     const lines=Array.from(routeEdits.values(),e=>e.label+(e.enabled?" 新增 ":" 移除 ")+e.count+" 条");
     if(!lines.length||!await pageConfirm("确认修改 "+ids.length+" 位玩家的分发关系？"+lines.join("；")+"。主监控群不变。")||!routeSave.isConnected)return;
-    const enabled=routeSave.closest(".card").querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled");
+    await saveRouteEdits(routeSave,owners,edits,ids);
+  };
+  async function saveRouteEdits(button,owners,edits,ids,fillCount=0){
+    const enabled=button.closest(".card").querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled");
     enabled.forEach(el=>el.disabled=true);
     try{
       const r=await API.post("/api/groups/edit-routes",{owners,edits});
       if(!r.ok)throw new Error(r.error||"保存失败");
-      if(!routeSave.isConnected)return;
+      if(!button.isConnected)return;
       await renderGroups(targets(),ids,currentFilters());
-      const summary="分发关系已保存：新增 "+r.added+" 条，移除 "+r.removed+" 条";
+      const summary=fillCount?"已补齐 "+r.added+" 条分发关系，已有跳过 "+(fillCount-r.added)+" 条":
+        "分发关系已保存：新增 "+r.added+" 条，移除 "+r.removed+" 条";
       document.getElementById("quick-result").textContent=summary;
       toast(summary);
     }catch(e){toast(e.message,"error")}
     finally{enabled.forEach(el=>el.disabled=false)}
-  };
+  }
   const promotePanel=document.getElementById("promote-panel");
   const promoteTarget=document.getElementById("promote-target");
   const promoteHelp=document.getElementById("promote-help");
@@ -930,6 +974,13 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         coverageCounts.set(p.sid,count);
         return role==="all"||(role==="primary"?primary:push);
       });
+      for(const [sid,sessions] of gapChoices){
+        const player=players.get(sid);
+        for(const g of selected.values()){
+          if(player?.primary===g.id||player?.routes.has(g.id))sessions.delete(g.session);
+        }
+        if(!sessions.size||!coverageCounts.has(sid))gapChoices.delete(sid);
+      }
       if(restorePlayers.length){
         const restoreSet=new Set(restorePlayers);
         for(const p of visiblePlayers)if(restoreSet.has(p.sid))checked.add(p.sid);

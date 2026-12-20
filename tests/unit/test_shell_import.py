@@ -679,3 +679,42 @@ async def test_fill_selected_groups_only_adds_missing_distribution_edges(tmp_pat
     assert restored.push_groups == {SID: ["456", "999", "789"], OTHER: ["789", "123", "456"]}
     again = json.loads((await api._api_groups_import_batch(request(payload))).body)
     assert again["imported"] == 0 and again["skipped"] == 6
+
+
+@pytest.mark.asyncio
+async def test_fill_distinct_player_group_pairs_and_retry(tmp_path):
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    bot = joined_platform(p, "555")
+    bot.get_group_list.return_value.extend({"group_id": gid} for gid in ("666", "777", "789"))
+    p._save_push_groups = Mock(wraps=p._save_push_groups)
+    payload = {"owners": {SID: "123", OTHER: "456"}, "edits": {
+        gid: {"enabled": True, "platform": "bot", "add_only": ids}
+        for gid, ids in {"555": [SID, SID], "666": [OTHER], "777": [SID, OTHER], "789": [SID]}.items()
+    }}
+    api = WebAdminAPI(p)
+    result = json.loads((await api._api_groups_edit_routes(request(payload))).body)
+    assert result == {"ok": True, "added": 4, "removed": 0}
+    again = json.loads((await api._api_groups_edit_routes(request(payload))).body)
+    assert again["added"] == again["removed"] == 0
+    p._save_push_groups.assert_called_once()
+    restored = Plugin(tmp_path)
+    assert restored.monitor_admin.primary_group_of(SID) == "123"
+    assert restored.monitor_admin.primary_group_of(OTHER) == "456"
+    assert restored.push_groups[SID] == ["456", "789", "999", "555", "777"]
+    assert restored.push_groups[OTHER] == ["666", "777"]
+    assert restored.notify_sessions["555"] == "bot:GroupMessage:0_555"
+
+
+@pytest.mark.asyncio
+async def test_sparse_fill_rejects_invalid_pair_before_writes(tmp_path):
+    p = deletion_plugin(tmp_path)
+    joined_platform(p, "555")
+    api = WebAdminAPI(p)
+    edit = {"platform": "bot", "enabled": True, "add_only": [SID]}
+    payload = {"owners": {SID: "123"}, "edits": {"555": edit, "666": edit}}
+    assert (await api._api_groups_edit_routes(request(payload))).status_code == 409
+    for invalid in ({"add_only": []}, {"add_only": [OTHER]}, {"enabled": False}, {"previous": []}):
+        payload["edits"]["666"] = {**edit, **invalid}
+        assert (await api._api_groups_edit_routes(request(payload))).status_code == 400
+    assert p.push_groups[SID] == ["456", "789", "999"] and "555" not in p.notify_sessions

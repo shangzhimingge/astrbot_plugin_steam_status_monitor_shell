@@ -757,10 +757,16 @@ class WebAdminAPI:
         for gid, edit in edits.items():
             if not (isinstance(gid, str) and is_valid_group_id(gid) and isinstance(edit, dict)
                     and isinstance(edit.get("enabled"), bool)
-                    and isinstance(edit.get("previous"), list)
-                    and all(isinstance(sid, str) and sid in owners for sid in edit["previous"])
                     and (not edit["enabled"] or isinstance(edit.get("platform"), str))):
                 return error_response("分发群或玩家选择无效", status_code=400)
+            if "add_only" in edit:
+                ids = edit["add_only"]
+                if not edit["enabled"] or not ids or "previous" in edit:
+                    return error_response("补齐请求只能指定要新增的玩家", status_code=400)
+            else:
+                ids = edit.get("previous")
+            if not isinstance(ids, list) or not all(isinstance(sid, str) and sid in owners for sid in ids):
+                return error_response("分发玩家选择无效", status_code=400)
         sessions = {}
         if any(edit["enabled"] for edit in edits.values()):
             directory = await group_directory(self.plugin, refresh=True, include_names=False)

@@ -509,9 +509,11 @@ class MonitorAdminService:
                 raise ValueError(f"{sid} 主监控群已变化，请刷新后重选")
         additions, removals = [], []
         for gid, edit in edits.items():
-            eligible = {sid for sid, owner in owners.items() if owner != gid}
+            # Sparse fill: never expand the selected pairs to all players × all groups.
+            candidates = edit.get("add_only", owners)
+            eligible = {sid for sid in candidates if owners[sid] != gid}
             current = {sid for sid in eligible if gid in routes.get(sid, ())}
-            if current != set(edit["previous"]):
+            if "add_only" not in edit and current != set(edit["previous"]):
                 raise ValueError(f"群 {gid} 分发关系已变化，请刷新后重选")
             if edit["enabled"]:
                 if not eligible - current:
