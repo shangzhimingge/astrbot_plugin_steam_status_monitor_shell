@@ -683,10 +683,12 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const gapChoices=filters.gapChoices||new Map();
   const gapSubmit=document.getElementById("gap-submit");
   const gapReset=document.getElementById("gap-reset");
+  function availableSessions(){
+    return new Map(successorTargets("").map(g=>[g.session,g]));
+  }
   function updateGapBatch(){
     const partial=selected.size>1&&visiblePlayers.some(p=>coverageCounts.get(p.sid)<selected.size);
-    document.getElementById("gap-batch").hidden=!partial;
-    if(!partial)return;
+    document.getElementById("gap-batch").hidden=!partial&&!gapChoices.size;
     const count=Array.from(gapChoices.values()).reduce((sum,s)=>sum+s.size,0);
     gapSubmit.disabled=!count||!!routeEdits.size;
     gapReset.disabled=!count;
@@ -698,7 +700,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   gapSubmit.onclick=async()=>{
     if(!gapChoices.size||routeEdits.size)return;
     const owners=Object.create(null),edits=Object.create(null);
-    const bySession=new Map(Array.from(selected.values(),g=>[g.session,g]));
+    const bySession=availableSessions();
     let count=0;
     for(const [sid,sessions] of gapChoices){
       const player=players.get(sid);
@@ -706,6 +708,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       for(const session of sessions){
         const g=bySession.get(session);
         if(!g)return toast("群聊选择已变化，请刷新后重选","error");
+        if(edits[g.id]&&edits[g.id].platform!==g.platform)
+          return toast("同一群号选择了不同平台，请统一目标平台后提交","error");
         owners[sid]=player.primary;
         edits[g.id]??={enabled:true,platform:g.platform,add_only:[]};
         edits[g.id].add_only.push(sid);
@@ -841,6 +845,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   function updateSuccessors(){
     const candidates=new Map();
     const active=new Set([...relationIds(),...checked]);
+    const bySession=availableSessions();
     for(const [sid,g] of autoAdds){
       if(!active.has(sid)||preferred.get(sid)!==g.id||gapChoices.get(sid)?.has(g.session)||
          !directory.some(item=>!item.conflict&&item.session===g.session))autoAdds.delete(sid);
@@ -852,9 +857,9 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       for(const gid of p.routes){
         if(!removed.has(gid)&&gid!==p.primary)options.set(gid,groupLabel(gid)+" · 剩余分发");
       }
-      for(const group of selected.values()){
-        if(gapChoices.get(sid)?.has(group.session))
-          options.set(group.id,groupLabel(group.id)+" · 本次新增");
+      for(const session of gapChoices.get(sid)||[]){
+        const group=bySession.get(session);
+        if(group)options.set(group.id,groupLabel(group.id)+" · 本次新增");
       }
       const auto=autoAdds.get(sid);
       if(auto)options.set(auto.id,groupLabel(auto.id)+" · 自动补齐");
@@ -944,7 +949,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const submit=mixed||preferred.size||keepByPlayer.size?mixedSubmit:unlinkSubmit;
     const per_player={},snapshot={},groups=new Set(),lines=[],policies={};
     const additions=Object.create(null);
-    const bySession=new Map(Array.from(selected.values(),g=>[g.session,g]));
+    const bySession=availableSessions();
     for(const sid of pendingIds()){
       const p=players.get(sid);
       const set=unlinkChoices.get(sid)||new Set();
@@ -1027,38 +1032,66 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     };
     keepLabel.append(keep,"保留原主监控群作为分发群 · "+groupLabel(player.primary));
     card.append(playerLabel,removalChoices(player),label,keepLabel);
-    if(!partial)return card;
+    const sessions=gapChoices.get(player.sid)||new Set();
+    const picker=document.createElement("details");
+    picker.className="player-additions";
+    const summary=document.createElement("summary");
+    const filter=document.createElement("input");
+    filter.type="search";
+    filter.className="form-input";
+    filter.placeholder="搜索群名或群号";
+    filter.setAttribute("aria-label",player.sid+" 搜索新增分发群");
+    const list=document.createElement("div");
+    list.className="addition-options";
+    picker.append(summary,filter,list);
+    card.insertBefore(picker,label);
     const missing=document.createElement("div");
     missing.className="coverage-gaps";
     missing.append("未监控：");
-    const sessions=new Set();
     const button=document.createElement("button");
     button.className="btn btn-primary btn-sm fill-player";
+    button.dataset.sid=player.sid;
     button.type="button";
     const update=()=>{
+      summary.textContent="新增分发群"+(sessions.size?" · 已选 "+sessions.size+" 个":"");
       button.disabled=!sessions.size||!!routeEdits.size;
       button.textContent="补齐勾选群 ("+sessions.size+")";
-      if(sessions.size)gapChoices.set(player.sid,sessions);
-      else gapChoices.delete(player.sid);
+      for(const input of card.querySelectorAll(".coverage-gaps input,.addition-options input"))
+        input.checked=sessions.has(input.value);
     };
-    for(const group of selected.values()){
-      const name=(group.name||groupNames[group.id]||"未命名群")+" ("+group.id+")";
-      if(player.primary===group.id||player.routes.has(group.id))continue;
-      const label=document.createElement("label");
+    function option(group,name){
+      const row=document.createElement("label");
       const input=document.createElement("input");
-      input.type="checkbox";input.value=group.session;
-      input.checked=gapChoices.get(player.sid)?.has(group.session)||false;
-      if(input.checked)sessions.add(group.session);
+      input.type="checkbox";
+      input.value=group.session;
+      input.checked=sessions.has(group.session);
       input.onchange=()=>{
-        if(input.checked)sessions.add(group.session);else sessions.delete(group.session);
+        if(input.checked){
+          for(const g of directory)if(g.id===group.id)sessions.delete(g.session);
+          sessions.add(group.session);
+        }else sessions.delete(group.session);
+        if(sessions.size)gapChoices.set(player.sid,sessions);
+        else gapChoices.delete(player.sid);
         update();
         updateGapBatch();
         updateMixed();
       };
-      label.append(input,name);
-      missing.append(label);
+      row.append(input,name);
+      return row;
     }
+    const missingForPlayer=g=>player.primary!==g.id&&!player.routes.has(g.id);
+    function renderOptions(){
+      const rows=successorTargets(filter.value.trim().toLowerCase()).filter(missingForPlayer);
+      list.replaceChildren(...rows.map(g=>option(g,[g.name||"未命名群",g.id,g.platform].join(" · "))));
+      if(!rows.length)list.textContent="没有匹配的可新增群聊，已监控的群已跳过。";
+    }
+    picker.ontoggle=()=>{if(picker.open)renderOptions()};
+    filter.oninput=renderOptions;
     update();
+    if(!partial)return card;
+    for(const group of selected.values()){
+      if(missingForPlayer(group))missing.append(option(group,groupLabel(group.id)));
+    }
     button.onclick=()=>{
       if(!sessions.size||routeEdits.size)return;
       const restore={...currentFilters(),gapChoices,playerChecks:Array.from(checked)};
@@ -1082,7 +1115,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const ids=missingPlayers();
     const missing=ids.reduce((sum,sid)=>sum+selected.size-coverageCounts.get(sid),0);
     for(const button of playerList.querySelectorAll(".fill-player")){
-      button.disabled=!!routeEdits.size||!button.parentElement.querySelector("input:checked");
+      button.disabled=!!routeEdits.size||!gapChoices.has(button.dataset.sid);
     }
     fillButton.disabled=!missing||!!routeEdits.size;
     fillPreview.textContent=routeEdits.size?"请先保存或撤销分发群修改。":
@@ -1299,10 +1332,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       });
       for(const [sid,sessions] of gapChoices){
         const player=players.get(sid);
-        for(const g of selected.values()){
+        for(const g of directory){
           if(player?.primary===g.id||player?.routes.has(g.id))sessions.delete(g.session);
         }
-        if(!sessions.size||!coverageCounts.has(sid))gapChoices.delete(sid);
+        if(!sessions.size||!player||(selected.size&&!coverageCounts.has(sid)))gapChoices.delete(sid);
       }
       if(restorePlayers.length){
         const restoreSet=new Set(restorePlayers);
