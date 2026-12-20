@@ -910,6 +910,29 @@ async def test_preferred_batch_rejects_conflicts_before_any_write(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_common_successor_adds_only_missing_players(tmp_path):
+    p = deletion_plugin(tmp_path)
+    joined_platform(p, "555")
+    p.monitor_admin.add_player("456", OTHER)
+    p.monitor_admin.add_player("555", OTHER)
+    payload = {
+        "group_ids": [], "steamids": [SID, OTHER],
+        "per_player": {SID: [], OTHER: []},
+        "snapshot": {SID: {"primary": "123", "routes": ["456", "789", "999"]},
+                     OTHER: {"primary": "456", "routes": ["555"]}},
+        "additions": {"555": {"platform": "bot", "players": [SID]}},
+        "preferred": {SID: "555", OTHER: "555"},
+        "keep_old_by_player": {SID: True, OTHER: False},
+    }
+    data = json.loads((await WebAdminAPI(p)._api_groups_change_batch(request(payload))).body)
+    assert data["promoted"] == payload["preferred"]
+    assert data["added"] == data["removed"] == 1
+    restored = Plugin(tmp_path)
+    assert sorted(restored.group_steam_ids["555"]) == sorted([SID, OTHER])
+    assert restored.push_groups == {SID: ["456", "789", "999", "123"]}
+
+
+@pytest.mark.asyncio
 async def test_common_successor_without_removals(tmp_path):
     p = deletion_plugin(tmp_path)
     p.monitor_admin.add_player("456", OTHER)

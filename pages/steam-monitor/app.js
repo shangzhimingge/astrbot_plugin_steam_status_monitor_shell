@@ -506,6 +506,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         </div>
         <div id="bulk-successor-panel" class="mt-8" hidden>
           <label for="bulk-successor">统一设置新主监控群</label>
+          <input id="bulk-search" type="search" class="form-input" placeholder="搜索群名或群号" aria-label="搜索统一主监控群">
           <select id="bulk-successor" class="form-input"></select>
           <label><input type="checkbox" id="bulk-keep-old" checked> 保留原主监控群作为分发群</label>
           <button class="btn btn-sm" id="bulk-apply">应用到勾选玩家</button>
@@ -724,35 +725,76 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const bulkApply=document.getElementById("bulk-apply");
   const relationIds=()=>new Set([...gapChoices.keys(),...unlinkChoices.keys()]);
   const pendingIds=()=>new Set([...relationIds(),...preferred.keys()]);
+  const bulkSearch=document.getElementById("bulk-search");
+  // Only additions implied by a promotion; never erase manually checked gaps.
+  const autoAdds=new Map();
+  function joinedTargets(query){
+    return directory.filter(g=>!g.conflict&&(g.id.includes(query)||g.name.toLowerCase().includes(query)));
+  }
+  bulkSearch.oninput=()=>updateSuccessors();
   function renderBulkSuccessor(candidates){
     const scope=checked.size?[...checked]:[...relationIds()];
     document.getElementById("bulk-successor-panel").hidden=!scope.length;
+    if(!scope.length){
+      bulkSearch.value=bulkTarget.value="";
+      bulkKeep.checked=true;
+      return;
+    }
+    const query=bulkSearch.value.trim().toLowerCase();
+    const options=joinedTargets(query).filter(g=>!selected.has(g.id)||selected.get(g.id).session===g.session);
+    const key=g=>platformCounts.get(g.id)>1?g.session:g.id;
+    if(!directory.length){
+      for(const id of candidates.get(scope[0]).keys()){
+        if(scope.every(sid=>candidates.get(sid).has(id))&&groupLabel(id).toLowerCase().includes(query))
+          options.push({id,name:groupNames[id]});
+      }
+    }
     const previous=bulkTarget.value;
-    const common=scope.length?[...candidates.get(scope[0]).keys()].filter(
-      gid=>scope.every(sid=>candidates.get(sid).has(gid))
-    ):[];
-    bulkTarget.replaceChildren(new Option(common.length?"请选择共同可用群":"暂无共同可用群",""),
-      ...common.map(gid=>new Option(groupLabel(gid),gid)));
-    bulkTarget.value=common.includes(previous)?previous:"";
-    bulkTarget.disabled=!common.length;
-    bulkTarget.onchange=()=>{bulkApply.disabled=!bulkTarget.value||!!routeEdits.size};
-    bulkTarget.onchange();
+    bulkTarget.replaceChildren(new Option(options.length?"选择机器人已加入的群":"暂无匹配群聊",""),
+      ...options.map(g=>new Option([g.name||"未命名群",g.id,g.platform||"已有分发"].join(" · "),key(g))));
+    if(options.some(g=>key(g)===previous))bulkTarget.value=previous;
+    bulkTarget.disabled=!options.length;
     bulkApply.textContent="应用到 "+scope.length+(checked.size?" 位勾选玩家":" 位待增删玩家");
-    document.getElementById("bulk-help").textContent=common.length?
-      "包含搜索隐藏项。应用后可逐人调整，确认提交才生效。":
-      "请为这些玩家勾选相同的新增群，或逐人指定剩余分发群。";
+    bulkTarget.onchange=()=>{
+      const id=options.find(g=>key(g)===bulkTarget.value)?.id;
+      bulkApply.disabled=!id||!!routeEdits.size;
+      const count=fn=>scope.filter(sid=>fn(players.get(sid))).length;
+      const add=count(p=>p.primary!==id&&!p.routes.has(id)&&!candidates.get(p.sid).has(id));
+      const cancel=count(p=>unlinkChoices.get(p.sid)?.has(id));
+      document.getElementById("bulk-help").textContent=id?
+        "自动补齐 "+add+" 人 · 已是主群 "+count(p=>p.primary===id)+" 人"+
+        (cancel?" · 将取消该群的 "+cancel+" 条移除勾选":"")+"。应用后可逐人调整，确认提交才生效。":
+        "可直接选择机器人已加入的群，包含搜索隐藏的玩家。";
+    };
+    bulkTarget.onchange();
     bulkApply.onclick=()=>{
-      if(!bulkTarget.value||routeEdits.size)return;
+      const g=options.find(item=>key(item)===bulkTarget.value);
+      if(!g||routeEdits.size)return;
       for(const sid of scope){
-        preferred.set(sid,bulkTarget.value);
+        const p=players.get(sid);
+        const removed=unlinkChoices.get(sid);
+        if(removed?.delete(g.id)&&!removed.size)unlinkChoices.delete(sid);
+        autoAdds.delete(sid);
+        if(p.primary===g.id){
+          preferred.delete(sid);
+          keepByPlayer.delete(sid);
+          continue;
+        }
+        if(!p.routes.has(g.id)&&!gapChoices.get(sid)?.has(g.session))autoAdds.set(sid,g);
+        preferred.set(sid,g.id);
         keepByPlayer.set(sid,bulkKeep.checked);
       }
-      updateMixed();
+      renderPlayers();
     };
   }
   function updateSuccessors(){
     const candidates=new Map();
-    for(const sid of new Set([...relationIds(),...checked])){
+    const active=new Set([...relationIds(),...checked]);
+    for(const [sid,g] of autoAdds){
+      if(!active.has(sid)||preferred.get(sid)!==g.id||gapChoices.get(sid)?.has(g.session)||
+         !directory.some(item=>!item.conflict&&item.session===g.session))autoAdds.delete(sid);
+    }
+    for(const sid of active){
       const p=players.get(sid);
       const removed=unlinkChoices.get(sid)||new Set();
       const options=new Map();
@@ -763,6 +805,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         if(gapChoices.get(sid)?.has(group.session))
           options.set(group.id,groupLabel(group.id)+" · 本次新增");
       }
+      const auto=autoAdds.get(sid);
+      if(auto)options.set(auto.id,groupLabel(auto.id)+" · 自动补齐");
       candidates.set(sid,options);
     }
     renderBulkSuccessor(candidates);
@@ -804,7 +848,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         removed+=set.size-Number(primarySelected)+Number(!keep);
       }
       const size=map=>Array.from(map.values()).reduce((n,set)=>n+set.size,0);
-      document.getElementById("mixed-summary").textContent=ids.size+" 位玩家 · 新增 "+size(gapChoices)+" 条 · 移除 "+removed+" 条 · 指定新主群 "+preferred.size+" 人（含搜索隐藏项）";
+      document.getElementById("mixed-summary").textContent=ids.size+" 位玩家 · 新增 "+(size(gapChoices)+autoAdds.size)+" 条 · 移除 "+removed+" 条 · 指定新主群 "+preferred.size+" 人（含搜索隐藏项）";
     }
     for(const btn of playerList.querySelectorAll(".fill-player"))btn.hidden=mixed;
     document.getElementById("fill-coverage").hidden=selected.size<2||mixed;
@@ -847,7 +891,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   unlinkReset.onclick=()=>{unlinkChoices.clear();renderPlayers()};
   unlinkSubmit.onclick=mixedSubmit.onclick=async()=>{
     if((!unlinkChoices.size&&!preferred.size)||routeEdits.size)return;
-    const mixed=gapChoices.size>0;
+    const mixed=gapChoices.size>0||autoAdds.size>0;
     const submit=mixed||preferred.size||keepByPlayer.size?mixedSubmit:unlinkSubmit;
     const per_player={},snapshot={},groups=new Set(),lines=[],policies={};
     const additions=Object.create(null);
@@ -859,9 +903,12 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       snapshot[sid]={primary:p.primary,routes:Array.from(p.routes)};
       for(const gid of set)groups.add(gid);
       const add=[];
-      for(const session of gapChoices.get(sid)||[]){
-        const g=bySession.get(session);
+      const pending=Array.from(gapChoices.get(sid)||[],session=>bySession.get(session));
+      if(autoAdds.has(sid))pending.push(autoAdds.get(sid));
+      for(const g of pending){
         if(!g)return toast("目标群已变化，请刷新后重选","error");
+        if(additions[g.id]&&additions[g.id].platform!==g.platform)
+          return toast("同一群号选择了不同平台，请统一目标平台后提交","error");
         additions[g.id]??={platform:g.platform,players:[]};
         additions[g.id].players.push(sid);
         add.push(groupLabel(g.id));
@@ -1111,7 +1158,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     if(!checked.size)promoteSearch.value="";
     const query=promoteSearch.value.trim().toLowerCase();
     const rows=Array.from(checked,sid=>players.get(sid));
-    promotionOptions=directory.filter(g=>!g.conflict&&(g.id.includes(query)||g.name.toLowerCase().includes(query)));
+    promotionOptions=joinedTargets(query);
     // Retain legacy promotion for already-bound routes when a platform has no directory.
     if(!directory.length&&rows.length){
       for(const id of rows[0].routes){
