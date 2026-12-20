@@ -490,6 +490,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
           <button class="btn btn-sm" id="check-players">全选匹配玩家</button>
           <button class="btn btn-sm" id="clear-players">清空勾选</button>
         </div>
+        <div class="mt-8" id="fill-coverage" hidden>
+          <button class="btn btn-primary" id="fill-missing" disabled>一键补齐所选群</button>
+          <span class="form-help" id="fill-preview" role="status"></span>
+        </div>
         <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
         <section id="route-panel" hidden>
           <strong>批量编辑分发群</strong>
@@ -654,6 +658,30 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const routeSave=document.getElementById("route-save");
   const routeReset=document.getElementById("route-reset");
   const routeEdits=new Map();
+  const fillButton=document.getElementById("fill-missing");
+  const fillPreview=document.getElementById("fill-preview");
+  function missingPlayers(){
+    return Array.from(checked).filter(sid=>{
+      const count=coverageCounts.get(sid);
+      return count>0&&count<selected.size;
+    });
+  }
+  function updateFill(){
+    document.getElementById("fill-coverage").hidden=selected.size<2;
+    const ids=missingPlayers();
+    const missing=ids.reduce((sum,sid)=>sum+selected.size-coverageCounts.get(sid),0);
+    fillButton.disabled=!missing||!!routeEdits.size;
+    fillPreview.textContent=routeEdits.size?"请先保存或撤销分发群修改。":
+      !checked.size?"勾选部分群监控的玩家，可一次补齐缺失的分发关系。":
+      !missing?"勾选玩家已覆盖所有所选群。":
+      ids.length+" 位玩家 · 待补齐 "+missing+" 条分发关系，已有关系自动跳过。";
+  }
+  fillButton.onclick=async()=>{
+    const ids=missingPlayers();
+    if(!ids.length||routeEdits.size)return;
+    const sessions=targets();
+    await submitMonitors(fillButton,sessions,false,ids,sessions,null,currentFilters());
+  };
   let routeKey="";
   function renderRoutes(){
     routePanel.hidden=!checked.size;
@@ -663,6 +691,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       routeEdits.clear();
       routeSearch.value="";
     }
+    updateFill();
     if(!checked.size)return;
     const rows=Array.from(checked,sid=>players.get(sid));
     const options=directory.filter(g=>!g.conflict);
@@ -1024,7 +1053,9 @@ async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=
     const details=Object.entries(r.groups||{}).map(([gid,c])=>"群 "+gid+"：主监控 +"+c.primary+"，分发 +"+c.push+"，跳过 "+c.skipped);
     if(r.inactive?.length)details.push("主监控未启动，请确认 API Key 或在群内执行 /steam on："+r.inactive.join("、"));
     if(!button.isConnected)return;
-    if(r.imported)await renderGroups(restore,[],filters);
+    const filling=button.id==="fill-missing";
+    if(r.imported||filling)await renderGroups(restore,[],filters);
+    if(filling)toast("补齐 "+r.push+" 条分发关系，已有跳过 "+r.skipped+" 条");
     document.getElementById("quick-result").textContent=[summary,...details,...r.errors].join("\n");
   }catch(e){result.textContent=e.message}finally{enabled.forEach(el=>el.disabled=false)}
 };

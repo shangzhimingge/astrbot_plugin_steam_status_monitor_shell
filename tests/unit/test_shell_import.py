@@ -657,3 +657,25 @@ async def test_role_filter_invalid_or_stale_does_not_delete(tmp_path):
     payload["role"] = "unsupported"
     assert (await api._api_groups_delete_batch(request(payload))).status_code == 400
     assert p.group_steam_ids["123"] == [SID] and p.push_groups[SID] == ["456", "789", "999"]
+
+
+@pytest.mark.asyncio
+async def test_fill_selected_groups_only_adds_missing_distribution_edges(tmp_path):
+    p = Plugin(tmp_path)
+    p.resolve_steam_input = AsyncMock(side_effect=lambda raw: raw)
+    for sid, groups in ((SID, ["123", "456", "999"]), (OTHER, ["999", "789"])):
+        for gid in groups:
+            p.monitor_admin.add_player(gid, sid)
+    session = "bot:GroupMessage:0_"
+    payload = {"group_ids": [session + gid for gid in ("123", "456", "789")],
+               "text": chr(10).join([SID, OTHER]), "existing_only": True}
+    api = WebAdminAPI(p)
+    result = json.loads((await api._api_groups_import_batch(request(payload))).body)
+    assert (result["primary"], result["push"], result["skipped"]) == (0, 3, 3)
+    assert not result["errors"]
+    restored = Plugin(tmp_path)
+    assert restored.monitor_admin.primary_group_of(SID) == "123"
+    assert restored.monitor_admin.primary_group_of(OTHER) == "999"
+    assert restored.push_groups == {SID: ["456", "999", "789"], OTHER: ["789", "123", "456"]}
+    again = json.loads((await api._api_groups_import_batch(request(payload))).body)
+    assert again["imported"] == 0 and again["skipped"] == 6
