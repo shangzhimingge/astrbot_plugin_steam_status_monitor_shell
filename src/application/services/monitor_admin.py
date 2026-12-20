@@ -1,16 +1,25 @@
 import asyncio
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, Dict, List, Optional
 
 from ...domain.monitoring import MonitorStateStore
+from ...infrastructure.persistence.monitor_write import monitor_mutation
 from ...shared.logging import logger
 from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session, is_valid_group_id
+from .monitor_groups import MonitorGroups
 
 
 @dataclass(frozen=True)
 class GroupMutationResult:
     changed: bool
     message: str = ""
+
+
+@dataclass(frozen=True)
+class GroupRemovalResult(GroupMutationResult):
+    promoted: Dict[str, str] = field(default_factory=dict)
+    blocked: bool = False
 
 
 @dataclass(frozen=True)
@@ -26,6 +35,10 @@ class MonitorAdminService:
     def __init__(self, plugin):
         self._plugin = plugin
         self._state: MonitorStateStore = plugin.monitor_state
+
+    @property
+    def _batch(self):
+        return self._plugin._monitor_batch
 
     @property
     def groups(self) -> Dict[str, List[str]]:
@@ -46,8 +59,9 @@ class MonitorAdminService:
         if not hasattr(plugin, "notify_sessions") or plugin.notify_sessions is None:
             plugin.notify_sessions = {}
         plugin.notify_sessions[group_id] = notify_session
-        plugin._save_notify_session()
+        self._batch.save(plugin._save_notify_session)
 
+    @monitor_mutation
     def add_player(
         self,
         group_id: str,
@@ -76,7 +90,7 @@ class MonitorAdminService:
             targets = push_groups.setdefault(steam_id, [])
             if group_id not in targets:
                 targets.append(group_id)
-                self._plugin._save_push_groups()
+                self._batch.save(self._plugin._save_push_groups)
                 self._remember_notify_session(group_id, notify_session)
                 return GroupMutationResult(True, "added as push group")
             self._remember_notify_session(group_id, notify_session)
@@ -88,9 +102,10 @@ class MonitorAdminService:
                 f"group limit reached ({self.max_group_size})",
             )
         steam_ids.append(steam_id)
-        self._plugin._save_group_steam_ids()
+        self._batch.save(self._plugin._save_group_steam_ids)
         return GroupMutationResult(True, "added as primary monitor")
 
+    @monitor_mutation
     def add_players(
         self,
         group_id: str,
@@ -177,6 +192,7 @@ class MonitorAdminService:
             None,
         )
 
+    @monitor_mutation
     def bind_player(self, steam_id: str, qq: Optional[str] = None, nickname: Optional[str] = None) -> bool:
         if not qq and not nickname:
             return False
@@ -191,53 +207,91 @@ class MonitorAdminService:
                     matched = True
             if not matched:
                 bindings[f"__remark:{steam_id}"] = {"sid": str(steam_id), "nickname": nickname}
-        self._plugin._save_bind_data()
+        self._batch.save(self._plugin._save_bind_data)
         return True
 
-    def plan_successors(self, preferred, removals, additions, sessions):
-        """Check the final graph, including cross-group swaps, before writing."""
+    def _promotion_error(self, gid, session, final_size, membership):
+        """Only a successful directory read for the bound account proves absence."""
+        if not getattr(self._plugin, "group_monitor_enabled", {}).get(gid, True):
+            return f"群 {gid} 已关闭监控"
+        if final_size > self.max_group_size:
+            return f"群 {gid} 将超过监控上限 {self.max_group_size}"
+        if (not isinstance(session, str) or not session.partition(":")[0].strip()
+                or not is_sendable_group_session(session) or extract_group_session_id(session) != gid):
+            return f"群 {gid} 缺少有效推送会话，请先在该群执行 /steam on"
+        joined = (membership or {}).get(session.partition(":")[0].strip())
+        if joined is not None and gid not in joined:
+            return f"机器人已不在群 {gid}，请刷新群列表"
+        return None
+
+    def plan_successors(self, preferred, removals, additions, sessions, *, role="all", membership=None):
+        """Plan the final graph before even the first route is changed."""
         plugin = self._plugin
         plan = {}
         sizes = {gid: len(ids) for gid, ids in self.groups.items()}
+        candidates = {}
         for sid, removed in removals.items():
             old = self.primary_group_of(sid)
-            if sid not in preferred and old not in removed:
+            if sid not in preferred and (role == "push" or old not in removed):
                 continue
             if not old:
                 raise ValueError(f"{sid} 没有主监控群，请刷新")
             service = getattr(plugin, "_session_service", None)
             if service and service.is_busy(old, sid):
                 raise ValueError(f"{sid} 正在更新状态，请稍后重试")
-            remaining = [g for g in plugin.push_groups.get(sid, ()) if g not in removed and g != old]
+            remaining = [g for g in plugin.push_groups.get(sid, ())
+                         if g != old and (role == "primary" or g not in removed)]
             remaining.extend(g for g, edit in additions.items() if sid in edit["add_only"])
-            target = preferred.get(sid)
-            if target is not None:
-                if target not in remaining:
-                    raise ValueError(f"{sid} 的指定主群不在剩余分发群或新增群中")
-                if not plugin.group_monitor_enabled.get(target, True):
-                    raise ValueError(f"群 {target} 已关闭监控")
-                session = sessions.get(target)
-                if not is_sendable_group_session(session) or extract_group_session_id(session) != target:
-                    raise ValueError(f"群 {target} 缺少有效推送会话")
-            elif remaining:
-                target = self._select_promotion_candidate(remaining)
+            if sid in preferred and preferred[sid] not in remaining:
+                raise ValueError(f"{sid} 的指定主群不在剩余分发群或新增群中")
             sizes[old] -= 1
-            if target:
-                sizes[target] = sizes.get(target, 0) + 1
-                plan[sid] = target
-        for gid in set(preferred.values()):
-            if sizes[gid] > self.max_group_size:
-                raise ValueError(f"群 {gid} 将超过监控上限 {self.max_group_size}")
+            if remaining:
+                candidates[sid] = remaining
+
+        # Release outgoing slots before reserving explicit choices (including swaps).
+        for sid, target in preferred.items():
+            sizes[target] = sizes.get(target, 0) + 1
+            error = self._promotion_error(target, sessions.get(target), sizes[target], membership)
+            if error:
+                raise ValueError(error)
+            plan[sid] = target
+
+        running = getattr(plugin, "running_groups", set())
+        eligible = {}
+        for sid, targets in candidates.items():
+            if sid in plan:
+                continue
+            choices = [gid for gid in targets if not self._promotion_error(
+                gid, sessions.get(gid), sizes.get(gid, 0) + 1, membership
+            )]
+            eligible[sid] = sorted(choices, key=lambda gid: gid not in running)
+        # Give players with fewer choices first pick, preserving route order on ties.
+        for sid in sorted(eligible, key=lambda key: len(eligible[key])):
+            target = next((g for g in eligible[sid] if sizes.get(g, 0) < self.max_group_size), None)
+            if not target:
+                raise ValueError(f"{sid} 没有可晋升的主监控群，请检查监控开关、群容量、会话及入群状态")
+            sizes[target] = sizes.get(target, 0) + 1
+            plan[sid] = target
         return plan
 
-    def remove_players_from_groups(self, group_ids, steam_ids, *, role="all", per_player=None, successors=None, keep_old_by_player=None):
+    @monitor_mutation
+    def remove_players_from_groups(
+        self, group_ids, steam_ids, *, role="all", per_player=None, successors=None,
+        keep_old_by_player=None, membership=None,
+    ):
         """Remove selected routes first, so only surviving groups can be promoted."""
         counts = {gid: {"removed": 0, "skipped": 0} for gid in group_ids}
+        steam_ids = list(dict.fromkeys(steam_ids))
+        if successors is None:
+            removals = per_player if per_player is not None else {sid: counts for sid in steam_ids}
+            successors = self.plan_successors(
+                {}, removals, {}, self._plugin.notify_sessions, role=role, membership=membership
+            )
         promoted = {}
         primaries = {}
         # A group may own one player and relay another. Remove all selected
         # routes before evaluating whether an emptied owner still needs its session.
-        for sid in dict.fromkeys(steam_ids):
+        for sid in steam_ids:
             primary = self.primary_group_of(sid)
             for gid in (per_player[sid] if per_player is not None else counts):
                 if (role == "primary" and gid != primary) or (role == "push" and gid == primary):
@@ -246,9 +300,8 @@ class MonitorAdminService:
                 if gid == primary:
                     primaries[sid] = gid
                     continue
-                result = self.remove_player(gid, sid)
+                result = self._remove_player(gid, sid, None)
                 counts[gid]["removed" if result.changed else "skipped"] += 1
-        successors = successors or {}
         # An explicit removal wins by default for older clients. The per-player
         # switch can also retain an old group after automatic promotion.
         policies = keep_old_by_player or {}
@@ -264,28 +317,34 @@ class MonitorAdminService:
                     self._plugin.running_groups.discard(old)
                 promoted[sid] = new
         if promoted:
-            self._plugin._save_group_steam_ids()
-            self._plugin._save_push_groups()
-            self._plugin._save_persistent_data(force=True)
+            self._batch.save(self._plugin._save_group_steam_ids)
+            self._batch.save(self._plugin._save_push_groups)
+            self._batch.save(self._plugin._save_persistent_data, force=True)
         for sid, gid in primaries.items():
-            result = self.remove_player(gid, sid, successor=successors.get(sid))
+            result = self._remove_player(gid, sid, successors.get(sid))
             counts[gid]["removed" if result.changed else "skipped"] += 1
             successor = self.primary_group_of(sid)
             if result.changed and successor:
                 promoted[sid] = successor
         return counts, promoted
 
-    def remove_player(self, group_id: str, steam_id: str, *, successor=None) -> GroupMutationResult:
+    @monitor_mutation
+    def remove_player(self, group_id: str, steam_id: str, *, successor=None, membership=None) -> GroupMutationResult:
+        if self.primary_group_of(steam_id) == group_id and self._plugin.push_groups.get(steam_id):
+            try:
+                plan = self.plan_successors(
+                    {steam_id: successor} if successor else {}, {steam_id: [group_id]}, {},
+                    self._plugin.notify_sessions, membership=membership,
+                )
+            except ValueError as exc:
+                return GroupMutationResult(False, f"{exc}。未删除原监控。")
+            successor = plan.get(steam_id)
+        return self._remove_player(group_id, steam_id, successor)
+
+    def _remove_player(self, group_id, steam_id, successor):
         """删除当前群关系：分发群只移除自身路由，主群删除时若有分发路由则晋升其一为新主群。"""
         push_groups = getattr(self._plugin, "push_groups", {}) or {}
-        direct_owner = next(
-            (
-                owner
-                for owner, owner_ids in self.groups.items()
-                if steam_id in owner_ids
-            ),
-            None,
-        )
+        direct_owner = self.primary_group_of(steam_id)
 
         # 场景1: 删除分发路由群 - 仅移除自身路由，保留主群监控
         targets = push_groups.get(steam_id, [])
@@ -295,13 +354,15 @@ class MonitorAdminService:
             targets[:] = [target for target in targets if str(target) != str(group_id)]
             if not targets:
                 push_groups.pop(steam_id, None)
-            self._plugin._save_push_groups()
+            self._batch.save(self._plugin._save_push_groups)
             return GroupMutationResult(True, "removed push route")
 
         # 场景2: 删除主群监控 - 检查是否需要状态晋升
         if targets:
             # 存在分发路由群，执行状态晋升
-            new_primary = successor or self._select_promotion_candidate(targets)
+            if successor not in targets:
+                raise ValueError("主监控群变更计划已失效")
+            new_primary = successor
             logger.info(f"[状态晋升] SteamID {steam_id} 主群 {group_id} 删除，晋升 {new_primary} 为新主群")
             
             self._transfer_primary(group_id, new_primary, steam_id, keep_old=False)
@@ -314,13 +375,13 @@ class MonitorAdminService:
                 monitor_enabled.pop(group_id, None)
                 notify_sessions = getattr(self._plugin, 'notify_sessions', {})
                 notify_sessions.pop(group_id, None)
-                self._plugin._save_notify_session()
-                self._plugin._save_group_switches()
+                self._batch.save(self._plugin._save_notify_session)
+                self._batch.save(self._plugin._save_group_switches)
             
             # 持久化（状态迁移与清理已发生，强制落盘避免异常退出前丢失）
-            self._plugin._save_group_steam_ids()
-            self._plugin._save_push_groups()
-            self._plugin._save_persistent_data(force=True)
+            self._batch.save(self._plugin._save_group_steam_ids)
+            self._batch.save(self._plugin._save_push_groups)
+            self._batch.save(self._plugin._save_persistent_data, force=True)
             
             return GroupMutationResult(
                 True,
@@ -341,18 +402,19 @@ class MonitorAdminService:
                 monitor_enabled.pop(owner, None)
                 notify_sessions = getattr(self._plugin, 'notify_sessions', {})
                 notify_sessions.pop(owner, None)
-                self._plugin._save_notify_session()
-                self._plugin._save_group_switches()
+                self._batch.save(self._plugin._save_notify_session)
+                self._batch.save(self._plugin._save_group_switches)
         push_groups.pop(steam_id, None)
-        self._plugin._save_group_steam_ids()
-        self._plugin._save_push_groups()
+        self._batch.save(self._plugin._save_group_steam_ids)
+        self._batch.save(self._plugin._save_push_groups)
         self._plugin.session_service.discard_player(steam_id)
         self._clear_runtime_state(steam_id)
         self._remove_bindings(steam_id)
-        self._forget_owned_games(steam_id)
+        self._batch.after_commit.append(partial(self._forget_owned_games, steam_id))
         return GroupMutationResult(True, "removed primary monitor and all push routes")
     
-    def promote_players(self, target, expected, *, target_session=None, keep_old=True):
+    @monitor_mutation
+    def promote_players(self, target, expected, *, target_session=None, keep_old=True, membership=None):
         """Validate the whole selection before changing any ownership."""
         plugin = self._plugin
         changes = {}
@@ -370,30 +432,28 @@ class MonitorAdminService:
             changes[sid] = old
         if not changes:
             return changes
-        if len(self.groups.get(target, ())) + len(changes) > self.max_group_size:
-            raise ValueError(f"目标群监控人数将超过上限 {self.max_group_size}，请减少勾选人数")
-        enabled = getattr(plugin, "group_monitor_enabled", {})
-        if not enabled.get(target, True):
-            raise ValueError("目标群监控已关闭，请先在该群开启监控")
         sessions = getattr(plugin, "notify_sessions", {})
         if target_session and sessions.get(target) not in (None, "", target_session):
             raise ValueError("目标群已绑定其他会话")
-        required_sessions = {target, *changes.values()} if keep_old else {target}
-        for gid in required_sessions:
-            session = target_session if gid == target and target_session else sessions.get(gid)
-            if not is_sendable_group_session(session) or extract_group_session_id(session) != gid:
-                raise ValueError(f"群 {gid} 缺少有效推送会话，请先在群内执行 /steam on")
+        error = self._promotion_error(
+            target, target_session or sessions.get(target), len(self.groups.get(target, ())) + len(changes), membership
+        )
+        if error:
+            raise ValueError(error)
+        if keep_old:
+            for gid in set(changes.values()):
+                session = sessions.get(gid)
+                if not is_sendable_group_session(session) or extract_group_session_id(session) != gid:
+                    raise ValueError(f"群 {gid} 缺少有效推送会话，请先在群内执行 /steam on")
         if target_session and not sessions.get(target):
             self._remember_notify_session(target, target_session)
         for sid, old in changes.items():
             self._transfer_primary(old, target, sid, keep_old=keep_old)
             if not self.groups[old]:
                 plugin.running_groups.discard(old)
-        if getattr(plugin, "API_KEY", None):
-            plugin.running_groups.add(target)
-        plugin._save_group_steam_ids()
-        plugin._save_push_groups()
-        plugin._save_persistent_data(force=True)
+        self._batch.save(plugin._save_group_steam_ids)
+        self._batch.save(plugin._save_push_groups)
+        self._batch.save(plugin._save_persistent_data, force=True)
         return changes
 
     def _transfer_primary(self, old, new, sid, *, keep_old):
@@ -410,20 +470,14 @@ class MonitorAdminService:
         if not routes:
             plugin.push_groups.pop(sid, None)
         self._migrate_state_data(old, new, sid)
+        if getattr(plugin, "API_KEY", None):
+            plugin.running_groups.add(new)
 
     def _has_push_target(self, group_id):
         return any(str(target) == str(group_id)
                    for targets in (getattr(self._plugin, "push_groups", {}) or {}).values()
                    for target in targets)
 
-    def _select_promotion_candidate(self, targets: list) -> str:
-        """从分发路由群中选择晋升候选。优先选择已启用监控的群，否则返回第一个。"""
-        running_groups = getattr(self._plugin, 'running_groups', set())
-        for target in targets:
-            if target in running_groups:
-                return target
-        return targets[0]
-    
     def _migrate_state_data(self, old_group: str, new_group: str, steam_id: str) -> None:
         """迁移状态数据从原主群到新主群。"""
         state = self._state
@@ -480,11 +534,15 @@ class MonitorAdminService:
                 snapshots[new_task_key] = snapshots.pop(key)
             task = tasks.pop(key, None)
             if task and not task.done():
-                task.cancel()
-                info = meta.get(new_key, {})
-                tasks[new_task_key] = asyncio.create_task(plugin.achievement_periodic_check(
-                    *new_task_key, info.get("player_name") or steam_id, info.get("game_name") or "未知游戏"
-                ))
+                self._batch.after_commit.append(partial(self._restart_achievement, task, new_task_key))
+
+    def _restart_achievement(self, task, key):
+        plugin = self._plugin
+        task.cancel()
+        info = getattr(plugin, "_session_meta", {}).get(key[:2], {})
+        plugin.achievement_poll_tasks[key] = asyncio.create_task(plugin.achievement_periodic_check(
+            *key, info.get("player_name") or key[1], info.get("game_name") or "未知游戏"
+        ))
 
     def _clear_runtime_state(self, steam_id: str) -> None:
         state = self._state
@@ -518,8 +576,8 @@ class MonitorAdminService:
                 if len(key) >= 2 and str(key[1]) == steam_id:
                     value = cache.pop(key, None)
                     if attr == "achievement_poll_tasks" and value:
-                        value.cancel()
-        self._plugin._save_persistent_data(force=True)
+                        self._batch.after_commit.append(value.cancel)
+        self._batch.save(self._plugin._save_persistent_data, force=True)
 
     def _remove_bindings(self, steam_id: str) -> None:
         bindings = getattr(self._plugin, "_bind_data", {})
@@ -527,7 +585,7 @@ class MonitorAdminService:
         for qq in removed:
             del bindings[qq]
         if removed:
-            self._plugin._save_bind_data()
+            self._batch.save(self._plugin._save_bind_data)
 
     # ========== 游戏库快照联动清理（新入库播报） ==========
 
@@ -546,15 +604,17 @@ class MonitorAdminService:
         if service is not None:
             service.clear_and_flush()
 
+    @monitor_mutation
     def add_group(self, group_id: str) -> GroupMutationResult:
         if not is_valid_group_id(group_id):
             return GroupMutationResult(False, "invalid group_id")
         if group_id in self.groups:
             return GroupMutationResult(False, "already exists")
         self.groups[group_id] = []
-        self._plugin._save_group_steam_ids()
+        self._batch.save(self._plugin._save_group_steam_ids)
         return GroupMutationResult(True)
 
+    @monitor_mutation
     def edit_push_routes(self, owners, edits, sessions):
         """Validate a snapshot, then update only explicitly edited distribution edges."""
         plugin = self._plugin
@@ -591,11 +651,12 @@ class MonitorAdminService:
         bindings = {gid: sessions[gid] for gid, _ in additions if not plugin.notify_sessions.get(gid)}
         if bindings:
             plugin.notify_sessions.update(bindings)
-            plugin._save_notify_session()
+            self._batch.save(plugin._save_notify_session)
         if additions or removals:
-            plugin._save_push_groups()
+            self._batch.save(plugin._save_push_groups)
         return len(additions), len(removals)
 
+    @monitor_mutation
     def add_push_route(
         self,
         group_id: str,
@@ -618,12 +679,13 @@ class MonitorAdminService:
         if not already:
             targets.append(group_id)
             if persist:
-                self._plugin._save_push_groups()
+                self._batch.save(self._plugin._save_push_groups)
         self._remember_notify_session(group_id, notify_session)
         if already:
             return GroupMutationResult(False, "本群已在该SteamID的推送组中。")
         return GroupMutationResult(True, f"本群已加入SteamID {steam_id} 的联动推送组。")
 
+    @monitor_mutation
     def remove_push_route(
         self,
         group_id: str,
@@ -642,28 +704,35 @@ class MonitorAdminService:
         if not targets:
             push_groups.pop(steam_id, None)
         if persist:
-            self._plugin._save_push_groups()
+            self._batch.save(self._plugin._save_push_groups)
         if explicit_target:
             return GroupMutationResult(True, f"已从 SteamID {steam_id} 的联动推送组中移除群 {group_id}。")
         return GroupMutationResult(True, f"本群已从 SteamID {steam_id} 的联动推送组移除。")
 
-    def remove_group(self, group_id: str) -> GroupMutationResult:
+    @monitor_mutation
+    def remove_group(self, group_id: str, *, membership=None) -> GroupRemovalResult:
+        """Validate the whole group, transfer surviving subscriptions, then clean up once."""
         plugin = self._plugin
-        has_primary = group_id in self.groups
-        routed_sids = [
-            sid
-            for sid, targets in (getattr(plugin, "push_groups", {}) or {}).items()
-            if str(group_id) in {str(target) for target in targets}
-        ]
-        removed_sids = {str(sid) for sid in (self.groups.get(group_id, []) or [])} | {
-            str(sid) for sid in routed_sids
-        }
-        if not has_primary and not routed_sids:
-            return GroupMutationResult(False, f"群聊 {group_id} 未绑定任何SteamID，无需清理。")
-
         push_groups = getattr(plugin, "push_groups", {}) or {}
-        for sid in list(self.groups.get(group_id, [])):
-            push_groups.pop(sid, None)
+        routed_sids = [
+            sid for sid, targets in push_groups.items()
+            if any(str(target) == group_id for target in targets)
+        ]
+        if group_id not in self.groups and not routed_sids:
+            return GroupRemovalResult(False, f"群聊 {group_id} 未绑定任何SteamID，无需清理。")
+
+        removals = {sid: [group_id] for sid in self.groups.get(group_id, [])}
+        removed_sids = {str(sid) for sid in removals} | {str(sid) for sid in routed_sids}
+        try:
+            promoted = self.plan_successors(
+                {}, removals, {}, getattr(plugin, "notify_sessions", {}), membership=membership
+            )
+        except ValueError as exc:
+            return GroupRemovalResult(False, f"{exc}。未删除群聊 {group_id}。", blocked=True)
+
+        for sid, target in promoted.items():
+            self._transfer_primary(group_id, target, sid, keep_old=False)
+        # The group may also receive notifications from unrelated owners.
         for sid in routed_sids:
             targets = [target for target in push_groups.get(sid, []) if str(target) != str(group_id)]
             if targets:
@@ -675,6 +744,7 @@ class MonitorAdminService:
         self._state.group_last_states.pop(group_id, None)
         self._state.group_last_quit_times.pop(group_id, None)
         self._state.group_pending_logs.pop(group_id, None)
+        self._state.pending_end_notifications.pop(group_id, None)
         plugin.session_service.discard_group(group_id)
         self._state.group_recent_games.pop(group_id, None)
         self._state.next_poll_time.pop(group_id, None)
@@ -686,7 +756,7 @@ class MonitorAdminService:
         for key in [item for item in list(tasks.keys()) if item[0] == group_id]:
             task = tasks.pop(key, None)
             if task:
-                task.cancel()
+                self._batch.after_commit.append(task.cancel)
         snapshots = getattr(plugin, "achievement_snapshots", {})
         for key in [item for item in list(snapshots.keys()) if item[0] == group_id]:
             snapshots.pop(key, None)
@@ -697,21 +767,23 @@ class MonitorAdminService:
             getattr(plugin, "_presence_online_since", {}).pop(sid, None)
             getattr(plugin, "_presence_pending_offline", {}).pop(sid, None)
             getattr(plugin, "_presence_settled_offline_at", {}).pop(sid, None)
-        plugin._save_group_steam_ids()
-        plugin._save_push_groups()
-        plugin._save_notify_session()
-        plugin._save_group_switches()
-        plugin._save_persistent_data(force=True)
-        if hasattr(getattr(plugin, "config", None), "save_config"):
-            plugin.config.save_config()
-        self._prune_owned_games()
-        return GroupMutationResult(True, f"已删除群聊 {group_id} 的所有SteamID和分发路由，相关状态数据已清空。")
+        self._batch.save(plugin._save_group_steam_ids)
+        self._batch.save(plugin._save_push_groups)
+        self._batch.save(plugin._save_notify_session)
+        self._batch.save(plugin._save_group_switches)
+        self._batch.save(plugin._save_persistent_data, force=True)
+        self._batch.after_commit.append(self._prune_owned_games)
+        message = f"已清理群聊 {group_id} 的监控和分发关系。"
+        if promoted:
+            message += f"已转移 {len(promoted)} 名玩家的主监控，保留其他群的订阅和游戏状态。"
+        return GroupRemovalResult(True, message, promoted=promoted)
 
+    @monitor_mutation
     def clear_all_ids(self) -> GroupMutationResult:
         plugin = self._plugin
         for task in list(getattr(plugin, "achievement_poll_tasks", {}).values()):
             if task:
-                task.cancel()
+                self._batch.after_commit.append(task.cancel)
         getattr(plugin, "achievement_poll_tasks", {}).clear()
         getattr(plugin, "achievement_snapshots", {}).clear()
         getattr(plugin, "achievement_fail_count", {}).clear()
@@ -720,7 +792,7 @@ class MonitorAdminService:
         getattr(plugin, "running_groups", set()).clear()
         getattr(plugin, "group_monitor_enabled", {}).clear()
         getattr(plugin, "group_achievement_enabled", {}).clear()
-        plugin._save_group_switches()
+        self._batch.save(plugin._save_group_switches)
         plugin.next_poll_time.clear()
         plugin.group_last_states.clear()
         plugin.group_last_quit_times.clear()
@@ -733,59 +805,45 @@ class MonitorAdminService:
         getattr(plugin, "_presence_pending_offline", {}).clear()
         getattr(plugin, "_presence_settled_offline_at", {}).clear()
         getattr(plugin, "notify_sessions", {}).clear()
-        plugin._save_group_steam_ids()
-        plugin._save_push_groups()
-        plugin._save_notify_session()
-        plugin._save_persistent_data(force=True)
-        config = getattr(plugin, "config", None)
-        if isinstance(config, dict) or hasattr(config, "__setitem__"):
-            config["group_steam_ids"] = plugin.group_steam_ids
-        if hasattr(config, "save_config"):
-            config.save_config()
-        self._clear_owned_games()
+        self._batch.save(plugin._save_group_steam_ids)
+        self._batch.save(plugin._save_push_groups)
+        self._batch.save(plugin._save_notify_session)
+        self._batch.save(plugin._save_persistent_data, force=True)
+        self._batch.after_commit.append(self._clear_legacy_groups)
+        self._batch.after_commit.append(self._clear_owned_games)
         return GroupMutationResult(True, "已删除所有群聊的所有SteamID，相关状态数据已清空。")
 
+    def _clear_legacy_groups(self):
+        config = getattr(self._plugin, "config", None)
+        if hasattr(config, "__setitem__"):
+            config["group_steam_ids"] = {}
+        if hasattr(config, "save_config"):
+            config.save_config()
+
     def list_group_players(self, group_id: str) -> List[Dict[str, Any]]:
-        direct_ids = [str(sid) for sid in self.groups.get(group_id, [])]
-        push_ids = [
-            str(sid)
-            for sid, target_groups in (getattr(self._plugin, "push_groups", {}) or {}).items()
-            if str(group_id) in {str(target) for target in target_groups}
-        ]
-        steam_ids = list(dict.fromkeys([*direct_ids, *push_ids]))
-        group_states = self._state.group_last_states.get(group_id, {})
-        primary_states = self._state.group_last_states
+        view = MonitorGroups(self._plugin)
         return [
-            {
-                "sid": sid,
-                "state": group_states.get(sid)
-                or next(
-                    (
-                        states.get(sid, {})
-                        for owner_group, owner_ids in self.groups.items()
-                        if sid in {str(owner_sid) for owner_sid in owner_ids}
-                        for states in [primary_states.get(owner_group, {})]
-                    ),
-                    {},
-                ),
-            }
-            for sid in steam_ids
+            {"sid": sid, "state": view.states.get(sid, {})}
+            for sid in view.members.get(str(group_id), ())
         ]
 
+    @monitor_mutation
     def set_binding(self, qq: str, steam_id: str, nickname: str = "") -> None:
         self.bindings[qq] = {"sid": steam_id, "nickname": nickname}
-        self._plugin._save_bind_data()
+        self._batch.save(self._plugin._save_bind_data)
 
+    @monitor_mutation
     def remove_binding(self, qq: str) -> bool:
         if qq not in self.bindings:
             return False
         del self.bindings[qq]
-        self._plugin._save_bind_data()
+        self._batch.save(self._plugin._save_bind_data)
         return True
 
+    @monitor_mutation
     def update_binding_nickname(self, qq: str, nickname: str) -> bool:
         if qq not in self.bindings:
             return False
         self.bindings[qq]["nickname"] = nickname
-        self._plugin._save_bind_data()
+        self._batch.save(self._plugin._save_bind_data)
         return True

@@ -25,7 +25,27 @@ const API = {
 };
 document.querySelectorAll(".nav-item").forEach(it=>{it.addEventListener("click",()=>{const p=it.dataset.page;if(p)navigateTo(p)})});
 
-async function navigateTo(page,params){const t=document.getElementById("hplayer-tooltip");if(t)t.style.display="none"
+async function navigateTo(page,params){
+  if(groupCommit.busy||pageDialogResolve){
+    toast("请先完成当前操作。","error");
+    return;
+  }
+  const panel=document.getElementById("monitored-panel");
+  if(panel){
+    if(document.querySelector("#content .modal-overlay.show")){
+      toast("请先处理或关闭当前弹窗。","error");
+      return;
+    }
+    const input=quickInput();
+    if(hasDraft()||groupCommit.readRequired||input||mappingEdit){
+      const message="群聊管理还有未提交的内容或待核对的结果。继续切换页面？"+
+        "草稿仅在本页内存中保留，刷新或关闭会丢失。"+
+        (input?"输入内容会保留，返回后请重新核对目标群。":"");
+      if(!await pageConfirm(message)||!panel.isConnected||groupCommit.busy)return;
+      pendingInput=input;
+    }
+  }
+  const t=document.getElementById("hplayer-tooltip");if(t)t.style.display="none"
   document.querySelectorAll(".nav-item").forEach(i=>i.classList.toggle("active",i.dataset.page===page));
   const c=document.getElementById("content");
   c.innerHTML='<div class="page-loading"><span class="mdi mdi-loading mdi-spin"></span><p>加载中...</p></div>';
@@ -433,157 +453,240 @@ function monitorCoverage(player,selected){
   return {primary,push:pushCount>0,count:Number(primary)+pushCount};
 }
 
+// Relationship edits outlive renderGroups, filter changes and directory refreshes.
+let groupDraft=GroupDraft.create();
+// Text input may contain unresolved players; deleting a group also cleans up
+// group-level state. Neither operation can be mixed into a relationship request.
+let groupBatch=null;
+const hasDraft=()=>!!groupBatch||groupDraft.rows.size>0;
+// Shared across page rebuilds so a second view cannot submit the same snapshot.
+const groupCommit={busy:false,readRequired:"",message:"",result:"",mappingCheck:null};
+
+// Only retain typed input in this document. Never persist account/session data.
+let pendingInput=null;
+let mappingEdit=null;
+function quickInput(){
+  const ids=document.getElementById("quick-ids")?.value||"";
+  const manual=document.getElementById("quick-group")?.value||"";
+  const mode=document.getElementById("quick-mode")?.value||"ids";
+  return ids.trim()||manual.trim()?{ids,manual,mode}:null;
+}
+
+window.addEventListener("beforeunload",event=>{
+  const modal=document.querySelector("#content .modal-overlay.show");
+  const typed=modal&&Array.from(modal.querySelectorAll("input,textarea")).some(field=>field.value.trim());
+  if(!hasDraft()&&!groupCommit.busy&&groupCommit.readRequired!=="unknown"&&
+     !pendingInput&&!quickInput()&&!mappingEdit&&!typed)return;
+  event.preventDefault();
+  event.returnValue=true;
+});
+
+function allowIndependentAction(){
+  let reason="";
+  if(groupCommit.busy||pageDialogResolve)reason="请先完成当前操作。";
+  else if(groupCommit.readRequired)reason="请先在群聊管理中重新读取关系并核对结果。";
+  else if(hasDraft())reason="此操作需单独执行，请先在群聊管理中提交或撤销现有草稿。";
+  if(reason)toast(reason,"error");
+  return !reason;
+}
+
+async function postGroupChange(request,rejected){
+  let response,transportError;
+  try{
+    response=await API.post(request.path,request.payload);
+  }catch(error){
+    const body=error?.response?.data??error;
+    const status=error?.response?.status??error?.statusCode??error?.status;
+    if(body?.ok===false||body?.status==="error"||[400,403,404,409,422].includes(Number(status))){
+      rejected(body,status);
+      return;
+    }
+    // Losing the bridge response is not proof that the server rolled back.
+    transportError=error?.message;
+  }
+  if(response?.ok===false||response?.status==="error"||response?.error){
+    rejected(response);
+    return;
+  }
+  if(response?.ok!==true){
+    groupCommit.readRequired="unknown";
+    const retained=hasDraft()?"草稿已保留，":"";
+    groupCommit.message="提交结果未知："+(transportError||"未收到有效响应")+"。"+retained+"请重新读取关系并核对，勿重复提交。";
+    return;
+  }
+  return response;
+}
+
+async function readMapping(){
+  const settings=await API.get("/api/settings");
+  const rows=settings?.steam_group_mapping??[];
+  if(!settings||typeof settings!=="object"||Array.isArray(settings)||settings.error||
+     settings.ok===false||settings.status==="error"||!Array.isArray(rows)||rows.some(row=>typeof row!=="string"))
+    throw new Error(settings?.error||settings?.message||"监控映射格式异常，请检查插件配置");
+  return rows.slice();
+}
+
+const sameRows=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+
+async function readGroupSnapshot(){
+  const [data,bindings]=await Promise.all([API.get("/api/groups"),API.get("/api/bindings")]);
+  const groups=data?.groups;
+  if(!groups||typeof groups!=="object"||Array.isArray(groups)||
+     !Object.values(groups).every(Array.isArray)||!Array.isArray(bindings?.bindings)){
+    throw new Error(data?.error||bindings?.error||"群聊或绑定数据不完整");
+  }
+  const binds=Object.create(null);
+  for(const b of bindings.bindings){
+    if(b.steamid)binds[b.steamid]={qq:b.qq,nickname:b.nickname};
+  }
+  return {groups,binds,gids:Object.keys(groups),players:monitorPlayerIndex(groups)};
+}
+
 async function renderGroups(restored=[],restorePlayers=[],filters={}){
-  const [gData,bData]=await Promise.all([API.get("/api/groups"),API.get("/api/bindings")]);
-  const groups=gData.groups||{};const gids=Object.keys(groups);const binds={}; (bData.bindings||[]).forEach(b=>{if(b.steamid)binds[b.steamid]={qq:b.qq,nickname:b.nickname}});
+  let {groups,binds,gids,players}=await readGroupSnapshot();
   const c=document.getElementById("content");
-  c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">群聊管理</h2><div class="flex gap-8"><span style="color:var(--text-muted)">${gids.length}个监控群</span><button class="btn btn-sm" onclick="refreshGroupNames()">🔄 刷新群列表</button><button class="btn btn-primary btn-sm" onclick="addGroup()">手动添加空监控组</button></div></div>
-    <div class="card mb-20">
-      <div class="flex-between mb-12">
-        <div class="card-title">批量管理监控</div>
+  c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">群聊管理</h2><div class="flex gap-8"><span id="monitor-group-count" style="color:var(--text-muted)">${gids.length}个监控群</span><button class="btn btn-sm" onclick="refreshGroupNames()">🔄 刷新群列表</button><button class="btn btn-primary btn-sm" onclick="addGroup()">手动添加空监控组</button></div></div>
+    <section class="card mb-20" id="group-filters">
+      <div class="relation-tools">
+        <h3 class="card-title">筛选监控范围</h3>
         <button class="btn btn-sm" id="all-monitors">查看全部监控玩家</button>
       </div>
       <div class="settings-grid">
         <div>
-          <label class="form-label" for="group-search">选择群聊（不选时显示全部玩家）</label>
+          <label class="form-label" for="group-search">群聊 · 不选时显示全部玩家</label>
           <input type="search" class="form-input" id="group-search" placeholder="搜索群名或群号" autocomplete="off">
-          <div class="flex-between mt-8">
-            <button type="button" class="btn btn-sm" id="select-matches">全选搜索结果</button>
-            <button type="button" class="btn btn-sm" id="clear-groups">清空已选</button>
+          <div class="relation-tools mt-8">
+            <button class="btn btn-sm" id="select-matches">全选搜索结果</button>
+            <button class="btn btn-sm" id="clear-groups">清空已选</button>
           </div>
-          <div class="form-input mt-8" id="joined-groups" role="group" aria-label="匹配的群聊" style="max-height:190px;overflow:auto"></div>
-          <div id="selected-groups" class="flex gap-8 mt-8" style="flex-wrap:wrap"></div>
+          <div id="joined-groups" class="mt-8" role="group" aria-label="匹配的群聊"></div>
+          <div id="selected-groups" class="relation-tools mt-8"></div>
           <p class="form-help" role="status" id="joined-status">正在获取机器人群列表…</p>
-          <details id="manual-target"><summary>手动指定群号或完整会话</summary>
-            <input class="form-input" id="quick-group" list="monitor-targets" placeholder="群号 / 平台:GroupMessage:会话ID">
-            <datalist id="monitor-targets">${gids.map(g=>`<option value="${escapeAttr(g)}"></option>`).join("")}</datalist>
-          </details>
         </div>
-        <label>SteamID、好友码或主页链接<textarea class="form-input" id="quick-ids" rows="2" placeholder="多个用空格、逗号或换行分隔"></textarea></label>
+        <div>
+          <label class="form-label" for="monitor-search">玩家</label>
+          <input class="form-input" type="search" id="monitor-search" placeholder="搜索 Steam 昵称、SteamID 或备注">
+          <label class="form-label mt-8" for="monitor-coverage">监控范围</label>
+          <select class="form-input" id="monitor-coverage" disabled>
+            <option value="any">任一所选群监控</option>
+            <option value="common">所有所选群共同监控</option>
+            <option value="partial">仅部分所选群监控</option>
+          </select>
+          <label class="form-label mt-8" for="monitor-role">所选群的监控角色</label>
+          <select class="form-input" id="monitor-role" disabled>
+            <option value="all">全部关系（主监控或分发）</option>
+            <option value="primary">仅主监控群</option>
+            <option value="push">仅分发群</option>
+          </select>
+          <p class="form-help" id="role-help"></p>
+        </div>
       </div>
-      <button class="btn btn-primary mt-8" onclick="quickMonitor(this)">添加监控</button>
-      <button class="btn btn-danger mt-8" id="delete-monitors">按输入删除</button>
-      <section id="monitored-panel" hidden>
-        <div class="flex-between">
-          <strong id="monitor-scope">全部已监控玩家</strong>
-          <span id="player-count" role="status"></span>
+    </section>
+    <section class="card mb-20" id="monitored-panel">
+      <div class="relation-tools">
+        <h3 class="card-title">玩家关系</h3>
+      </div>
+      <div class="settings-grid">
+        <div>
+          <strong id="monitor-scope"></strong>
+          <p id="player-count" role="status"></p>
+          <div class="relation-tools mt-8">
+            <button class="btn btn-sm" id="check-players">全选匹配玩家</button>
+            <button class="btn btn-sm" id="clear-players">清空勾选</button>
+          </div>
+          <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
         </div>
-        <div class="settings-grid mt-8">
-          <label class="form-label">监控范围
-            <select class="form-input" id="monitor-coverage" disabled>
-              <option value="any">任一所选群监控</option>
-              <option value="common">所有所选群共同监控</option>
-              <option value="partial">仅部分所选群监控</option>
-            </select>
-          </label>
-          <label class="form-label" for="monitor-role">所选群的监控角色
-            <select class="form-input" id="monitor-role" disabled>
-              <option value="all">全部关系（主监控或分发）</option>
-              <option value="primary">仅主监控群</option>
-              <option value="push">仅分发群</option>
-            </select>
-          </label>
-        </div>
-        <p class="form-help" id="role-help"></p>
-        <input class="form-input mt-8" type="search" id="monitor-search" aria-label="搜索监控玩家" placeholder="搜索 Steam 昵称、SteamID 或备注">
-        <div class="flex gap-8 mt-8">
-          <button class="btn btn-sm" id="check-players">全选匹配玩家</button>
-          <button class="btn btn-sm" id="clear-players">清空勾选</button>
-        </div>
-        <div class="mt-8" id="fill-coverage" hidden>
-          <button class="btn btn-primary" id="fill-missing" disabled>一键补齐所选群</button>
-          <span class="form-help" id="fill-preview" role="status"></span>
-        </div>
-        <div class="mt-8" id="gap-batch" hidden>
-          <button class="btn btn-primary" id="gap-submit" disabled>一键补齐勾选关系</button>
-          <button class="btn btn-sm" id="gap-reset" disabled>清空缺失群勾选</button>
-          <span class="form-help" id="gap-summary" role="status"></span>
-        </div>
-        <div class="mt-8" id="unlink-bar">
-          <button class="btn btn-danger" id="unlink-submit" disabled>批量移除勾选关系</button>
-          <button class="btn btn-sm" id="unlink-reset" disabled>清空移除勾选</button>
-          <span class="form-help" id="unlink-summary" role="status"></span>
-        </div>
-        <div id="bulk-successor-panel" class="mt-8" hidden>
-          <label for="bulk-successor">统一设置新主监控群</label>
-          <input id="bulk-search" type="search" class="form-input" placeholder="搜索群名或群号" aria-label="搜索统一主监控群">
-          <select id="bulk-successor" class="form-input"></select>
-          <label><input type="checkbox" id="bulk-keep-old" checked> 保留原主监控群作为分发群</label>
-          <button class="btn btn-sm" id="bulk-apply">应用到勾选玩家</button>
-          <span id="bulk-help" class="form-help" role="status"></span>
-        </div>
-        <div id="mixed-bar" class="mt-8" hidden>
-          <button class="btn btn-primary" id="mixed-submit">一键提交全部增删</button>
-          <span id="mixed-summary" class="form-help" role="status"></span>
-        </div>
-        <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
-        <section id="route-panel" hidden>
-          <strong>批量编辑分发群</strong>
-          <p class="form-help">半选表示仅部分玩家已分发。点击补齐，再点全部移除；未改动的群保持原样。主监控关系不参与编辑。</p>
-          <input class="form-input" type="search" id="route-search" placeholder="搜索分发群名或群号" aria-label="搜索分发群">
-          <div class="mt-8" id="route-list" role="group" aria-label="分发群"></div>
-          <div class="flex-between mt-8">
-            <span id="route-summary" role="status"></span>
-            <div class="flex gap-8">
-              <button class="btn btn-sm" id="route-reset">撤销修改</button>
-              <button class="btn btn-primary" id="route-save" disabled>保存分发关系</button>
+        <div id="relation-editor">
+          <div class="relation-tools">
+            <strong id="edit-scope"></strong>
+            <button class="btn btn-sm" id="edit-selection">结束单人编辑</button>
+          </div>
+          <p id="edit-hint" class="form-help"></p>
+          <div id="route-panel" hidden>
+            <div class="relation-tools mt-8">
+              <button class="btn btn-sm" id="fill-missing">补齐所选群</button>
+              <button class="btn btn-sm btn-danger" id="remove-players"></button>
             </div>
+            <label class="relation-tools mt-8" id="keep-policy">
+              <input type="checkbox" id="keep-old" checked> 切主时保留原主群作为分发
+            </label>
+            <div class="relation-tools mt-8">
+              <input type="search" class="form-input" id="route-search" aria-label="搜索目标群" placeholder="搜索目标群名或群号">
+              <button class="btn btn-sm" id="fill-matches">补齐匹配群</button>
+            </div>
+            <div id="route-list" role="group" aria-label="分发与主监控群"></div>
+            <button class="btn btn-sm mt-8" id="automatic">取消指定主群</button>
           </div>
-        </section>
-        <section id="promote-panel" hidden>
-          <label class="form-label" for="promote-target">切换主监控群</label>
-          <input class="form-input mt-8" id="promote-search" type="search" aria-label="搜索新主监控群" placeholder="搜索机器人已加入的群名或群号">
-          <select class="form-input mt-8" id="promote-target"></select>
-          <label class="flex gap-8 mt-8" style="align-items:center;cursor:pointer">
-            <input id="promote-keep-old" type="checkbox" checked>保留原主监控群作为分发群
-          </label>
-          <p class="form-help" id="promote-policy" role="status"></p>
-          <p class="form-help" id="promote-help" role="status"></p>
-          <button class="btn btn-primary mt-8" id="promote-submit" disabled>提升为主监控群</button>
-        </section>
-        <section id="share-panel" hidden>
-          <strong>将勾选玩家添加到其他群</strong>
-          <p class="form-help">下方只选择接收分发的目标群。保留原主监控，不重复轮询。</p>
-          <input class="form-input" type="search" id="share-search" aria-label="搜索分发目标群" placeholder="搜索目标群名或群号">
-          <div class="flex gap-8 mt-8">
-            <button class="btn btn-sm" id="share-all">全选匹配目标</button>
-            <button class="btn btn-sm" id="share-clear">清空目标</button>
-          </div>
-          <div id="share-groups" class="mt-8" role="group" aria-label="分发目标群"></div>
-          <div class="flex gap-8 mt-8" id="share-picked" style="flex-wrap:wrap"></div>
-          <button class="btn btn-primary mt-8" id="share-submit" disabled>添加到其他群</button>
-        </section>
-        <p class="form-help" id="delete-scope"></p>
-        <button class="btn btn-danger mt-8" id="remove-players" disabled>删除勾选玩家</button>
-      </section>
-      <p id="quick-result" role="status" style="white-space:pre-line"></p>
+        </div>
+      </div>
+    </section>
+    <div class="card mb-20">
+      <details id="quick-input">
+        <summary>输入玩家 · 添加、批量导入或移除</summary>
+        <p class="form-help">使用筛选区勾选的群聊，或手动指定一个目标。输入操作单独成批，核对后才会提交。</p>
+        <details id="manual-target"><summary>手动指定群号或完整会话</summary>
+          <input class="form-input" id="quick-group" list="monitor-targets" placeholder="群号 / 平台:GroupMessage:会话ID">
+          <datalist id="monitor-targets">${gids.map(g=>`<option value="${escapeAttr(g)}"></option>`).join("")}</datalist>
+        </details>
+        <label class="relation-tools mt-8">输入格式
+          <select id="quick-mode" class="form-input">
+            <option value="ids">玩家列表 · 空格、逗号、分号或换行分隔</option>
+            <option value="lines">逐行导入 · 玩家 [QQ 或用户 OpenID] [备注]</option>
+          </select>
+        </label>
+        <label for="quick-ids" class="form-label">SteamID、好友码或主页链接</label>
+        <textarea class="form-input" id="quick-ids" rows="4" aria-describedby="quick-help"></textarea>
+        <p class="form-help" id="quick-help"></p>
+        <div class="relation-tools mt-8">
+          <button class="btn btn-primary" id="add-monitors">暂存添加</button>
+          <button class="btn btn-danger" id="delete-monitors">暂存移除</button>
+        </div>
+      </details>
     </div>
+    <details class="card mb-20" id="advanced-import">
+      <summary>高级导入 · 监控映射</summary>
+      <p class="form-help">这是配置中的增量导入清单，不是实时监控列表。删行只移出清单，不会停止监控。要重新导入已处理的行，请先删行并保存，再添加。</p>
+      <label class="form-label" for="cfg-mapping">每行 SteamID64|群号 或 SteamID64|平台:GroupMessage:会话ID</label>
+      <textarea id="cfg-mapping" class="form-input" rows="5" spellcheck="false" disabled></textarea>
+      <div class="relation-tools mt-8">
+        <button class="btn btn-primary" id="mapping-stage" disabled>暂存映射变更</button>
+        <button class="btn btn-sm" id="mapping-reload">重新读取映射</button>
+        <span role="status" id="mapping-status"></span>
+      </div>
+    </details>
+    <section class="card mb-20" id="draft-panel" aria-label="监控关系待提交">
+      <div class="relation-tools">
+        <strong id="draft-count" role="status"></strong>
+        <button class="btn btn-sm" id="draft-undo">撤销上次操作</button>
+        <button class="btn btn-sm" id="draft-clear">清空草稿</button>
+        <button class="btn btn-primary" id="draft-submit">核对并提交</button>
+      </div>
+      <details class="mt-8" id="draft-review">
+        <summary id="draft-summary">查看变更明细</summary>
+        <div id="draft-items"></div>
+      </details>
+      <div class="relation-tools">
+        <span id="draft-status" role="status"></span>
+        <button class="btn btn-sm" id="draft-read" hidden>重新读取关系</button>
+      </div>
+      <div id="quick-result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+    </section>
     <div class="groups-layout"><div class="card" id="group-list"></div><div class="card" id="group-detail"><div class="empty-state">选择一个群</div></div></div>
-    <div class="modal-overlay" id="batch-modal"><div class="modal" style="max-width:560px"><div class="modal-title">批量导入</div>
-      <p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">每行一条：SteamID/链接  QQ号或用户 OpenID  备注名（后两项可选，支持 # 注释）</p>
-      <textarea id="batch-text" class="form-input" style="height:200px;font-family:monospace;font-size:12px" placeholder="76561198123456789 123456789 小明&#10;https://steamcommunity.com/id/MaoerMaster/ 987654321&#10;123456789&#10;# 这是注释行"></textarea>
-      <div id="batch-result" style="margin-top:8px;font-size:12px"></div>
-      <div class="modal-actions"><button class="btn" onclick="document.getElementById('batch-modal').classList.remove('show')">取消</button><button class="btn btn-primary" onclick="runBatch(this)">导入</button></div></div></div>
-    <div class="modal-overlay" id="addsid-modal"><div class="modal" style="max-width:400px"><div class="modal-title" id="addsid-title"></div>
-      <div class="form-group"><label class="form-label">SteamID</label><input id="addsid-sid" class="form-input" placeholder="17位SteamID / 链接 / 好友码"></div>
-      <div class="form-group"><label class="form-label">QQ号 / 用户 OpenID（可选）</label><input id="addsid-qq" class="form-input"></div>
-      <div class="form-group"><label class="form-label">备注名（可选）</label><input id="addsid-nick" class="form-input"></div>
-      <div class="modal-actions"><button class="btn" onclick="document.getElementById('addsid-modal').classList.remove('show')">取消</button><button class="btn btn-primary" id="addsid-confirm">添加</button></div></div></div>
     <div class="modal-overlay" id="bind-modal"><div class="modal" style="max-width:360px"><div class="modal-title">绑定账号</div>
       <div class="form-group"><label class="form-label">QQ号 / 用户 OpenID</label><input id="bind-qq" class="form-input"></div>
       <div class="form-group"><label class="form-label">备注名（可选）</label><input id="bind-nick" class="form-input"></div>
       <div class="modal-actions"><button class="btn" onclick="document.getElementById('bind-modal').classList.remove('show')">取消</button><button class="btn btn-primary" id="bind-confirm">确认</button></div></div></div>`;
   let sel=gids[0]||null;
   let groupNames=Object.create(null);
-  function renderList(){const l=document.getElementById("group-list");l.innerHTML=gids.map(gid=>{const gname=groupNames[gid]||`群${gid}`;const displayName=gname===gid?gname:`<div style="font-weight:500">${escapeHtml(gname)}</div><div style="font-size:11px;color:var(--text-muted)">${escapeHtml(gid)}</div>`;return`<div class="group-list-item${gid===sel?" active":""}" style="display:flex;justify-content:space-between;align-items:center" onclick="selG(${jsArg(gid)})"><div style="flex:1">${displayName}<span style="color:var(--text-muted);margin-left:8px">(${groups[gid].length}人)</span></div><button class="btn btn-danger btn-sm" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();delGroup(${jsArg(gid)})">✕</button></div>`}).join("")}
+  function renderList(){const l=document.getElementById("group-list");l.innerHTML=gids.map(gid=>{const gname=groupNames[gid]||`群${gid}`;const displayName=gname===gid?gname:`<div style="font-weight:500">${escapeHtml(gname)}</div><div style="font-size:11px;color:var(--text-muted)">${escapeHtml(gid)}</div>`;return`<div class="group-list-item${gid===sel?" active":""}" style="display:flex;justify-content:space-between;align-items:center" onclick="selG(${jsArg(gid)})"><div style="flex:1">${displayName}<span style="color:var(--text-muted);margin-left:8px">(${groups[gid].length}人)</span></div><button class="btn btn-danger btn-sm" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();delGroup(${jsArg(gid)})" title="暂存整群删除">删除群</button></div>`}).join("")}
   window.selG=g=>{sel=g;renderList();renderDetail(g)};
   async function renderDetail(gid){
     const ps=groups[gid]||[];const d=document.getElementById("group-detail");
     const gname=groupNames[gid]||`群${gid}`;
-    let h=`<div class="flex-between mb-16"><div><span class="card-title" style="margin-bottom:0">${escapeHtml(gname)}</span>${gname!==`群${gid}`&&gname!==gid?`<div style="font-size:12px;color:var(--text-muted);margin-top:4px">ID: ${escapeHtml(gid)}</div>`:``}</div><div class="flex gap-8"><button class="btn btn-primary btn-sm" onclick="showAddSIDModal(${jsArg(gid)})">+添加</button><button class="btn btn-sm" onclick="showBatchModal(${jsArg(gid)})">📋批量导入</button></div></div>`;
+    let h=`<div class="flex-between mb-16"><div><span class="card-title" style="margin-bottom:0">${escapeHtml(gname)}</span>${gname!==`群${gid}`&&gname!==gid?`<div style="font-size:12px;color:var(--text-muted);margin-top:4px">ID: ${escapeHtml(gid)}</div>`:``}</div><div class="flex gap-8"><button class="btn btn-primary btn-sm" onclick="prepareGroupInput(${jsArg(gid)})">添加或导入</button></div></div>`;
     if(!ps.length){h+='<div class="empty-state"><span class="mdi mdi-account-off"></span><p>暂无玩家</p></div>';d.innerHTML=h;return}
     h+='<table class="table"><thead><tr><th></th><th>玩家</th><th style="width:140px">绑定账号</th><th>备注</th><th>状态</th><th>操作</th></tr></thead><tbody>';
-    ps.forEach(p=>{const bg=p.gameid?'<span class="badge badge-playing">游戏中</span>':p.personastate>0?'<span class="badge badge-online">在线</span>':'<span class="badge badge-offline">离线</span>';const b=binds[p.sid];const qqCell=b?`<span class="monospace" onclick="editBindNick(${jsArg(p.sid)},${jsArg(b.qq)},${jsArg(b.nickname)})" style="cursor:pointer" title="点击修改备注">${escapeHtml(b.qq)}</span><button class="btn btn-danger btn-sm" style="padding:0 5px;margin-left:6px;font-size:10px" onclick="event.stopPropagation();unbindQQ(${jsArg(p.sid)},${jsArg(b.qq)})" title="解绑">✕</button>`:`<button class="btn btn-sm" onclick="showBindModal(${jsArg(p.sid)})" title="绑定QQ">绑定</button>`;const nickCell=b?`<span onclick="editBindNick(${jsArg(p.sid)},${jsArg(b.qq)},${jsArg(b.nickname)})" style="cursor:pointer;color:var(--accent)" title="点击修改备注">${escapeHtml(b.nickname&&b.nickname!=="*"?b.nickname:"-")}</span>`:"-";h+=`<tr><td><div data-avatar-sid="${escapeAttr(p.sid)}" style="width:28px;height:28px;border-radius:6px;background:var(--bg-tertiary);display:flex;align-items:center;justify-content:center"><span class="mdi mdi-loading mdi-spin" style="font-size:14px;color:var(--text-muted)"></span></div></td><td>${escapeHtml(p.name)}</td><td>${qqCell}</td><td>${nickCell}</td><td>${bg}</td><td><button class="btn btn-danger btn-sm" onclick="removeSteamID(${jsArg(gid)},${jsArg(p.sid)},${jsArg(p.name)})">删除</button></td></tr>`});
+    ps.forEach(p=>{const bg=p.gameid?'<span class="badge badge-playing">游戏中</span>':p.personastate>0?'<span class="badge badge-online">在线</span>':'<span class="badge badge-offline">离线</span>';const b=binds[p.sid];const qqCell=b?`<span class="monospace" onclick="editBindNick(${jsArg(p.sid)},${jsArg(b.qq)},${jsArg(b.nickname)})" style="cursor:pointer" title="点击修改备注">${escapeHtml(b.qq)}</span><button class="btn btn-danger btn-sm" style="padding:0 5px;margin-left:6px;font-size:10px" onclick="event.stopPropagation();unbindQQ(${jsArg(p.sid)},${jsArg(b.qq)})" title="解绑">✕</button>`:`<button class="btn btn-sm" onclick="showBindModal(${jsArg(p.sid)})" title="绑定QQ">绑定</button>`;const nickCell=b?`<span onclick="editBindNick(${jsArg(p.sid)},${jsArg(b.qq)},${jsArg(b.nickname)})" style="cursor:pointer;color:var(--accent)" title="点击修改备注">${escapeHtml(b.nickname&&b.nickname!=="*"?b.nickname:"-")}</span>`:"-";h+=`<tr><td><div data-avatar-sid="${escapeAttr(p.sid)}" style="width:28px;height:28px;border-radius:6px;background:var(--bg-tertiary);display:flex;align-items:center;justify-content:center"><span class="mdi mdi-loading mdi-spin" style="font-size:14px;color:var(--text-muted)"></span></div></td><td>${escapeHtml(p.name)}</td><td>${qqCell}</td><td>${nickCell}</td><td>${bg}</td><td><button class="btn btn-danger btn-sm" onclick="stageGroupRemoval(${jsArg(gid)},${jsArg(p.sid)})">暂存移除</button></td></tr>`});
     h+='</tbody></table>';d.innerHTML=h;
     Promise.all(ps.map(p=>loadAvatar(p.sid).then(av=>{const el=document.querySelector(`[data-avatar-sid="${CSS.escape(String(p.sid))}"]`);if(el&&av)el.innerHTML=`<img src="${safeImageUrl(av)}" style="width:28px;height:28px;border-radius:6px;background:var(--bg-tertiary)">`})));
   }
@@ -591,802 +694,555 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const search=document.getElementById("group-search");
   const picker=document.getElementById("joined-groups");
   const manual=document.getElementById("quick-group");
+  const inputMode=document.getElementById("quick-mode");
+  const inputIds=document.getElementById("quick-ids");
+  const restoredInput=groupBatch?.input||pendingInput;
+  inputMode.value=restoredInput?.mode||"ids";
+  if(restoredInput){
+    inputIds.value=restoredInput.ids;
+    manual.value=restoredInput.manual;
+    document.getElementById("quick-input").open=true;
+    document.getElementById("manual-target").open=!!manual.value;
+    pendingInput=null;
+  }
   const status=document.getElementById("joined-status");
   let directory=[],notice="";
   const selected=new Map();
   const platformCounts=new Map();
-  const players=monitorPlayerIndex(groups);
   const checked=new Set();
   const panel=document.getElementById("monitored-panel");
   const playerList=document.getElementById("monitor-players");
   const playerSearch=document.getElementById("monitor-search");
   const roleFilter=document.getElementById("monitor-role");
   const coverageFilter=document.getElementById("monitor-coverage");
-  const coverageCounts=new Map();
+  const byId=id=>document.getElementById(id);
+  const routeSearch=byId("route-search"), routeList=byId("route-list");
+  const keepOld=byId("keep-old");
   roleFilter.value=filters.role||"all";
   coverageFilter.value=filters.coverage||"any";
   playerSearch.value=filters.query||"";
-  const currentFilters=()=>({role:roleFilter.value,coverage:coverageFilter.value,query:playerSearch.value});
-  roleFilter.onchange=coverageFilter.onchange=renderPlayers;
-  const removePlayers=document.getElementById("remove-players");
-  let selectionKey="",visiblePlayers=[],matching=[];
-  function groupLabel(gid){
-    const name=groupNames[gid]||selected.get(gid)?.name;
-    return (name?name+" ("+gid+")":gid)+(selected.has(gid)?" [已选]":"");
+  let scopeKey="", focusSid="", matching=[], pending=new Map();
+  let editKey="", policyOverride;
+
+  function groupLabel(id){
+    const name=groupNames[id]||selected.get(id)?.name;
+    return name && name!==id ? name+" ("+id+")" : id;
   }
-  const destinations=new Map();
-  const sharePanel=document.getElementById("share-panel");
-  const shareSearch=document.getElementById("share-search");
-  const shareList=document.getElementById("share-groups");
-  const shareSubmit=document.getElementById("share-submit");
-  function renderDestinations(){
-    sharePanel.hidden=!checked.size;
-    if(!checked.size){
-      destinations.clear();
-      shareSearch.value="";
-      return;
+
+  function playerLabel(p){
+    const nick=binds[p.sid]?.nickname;
+    const alias=nick && nick!=="*" ? nick : p.name;
+    const note=alias && alias!==p.sid && alias!==p.steam ? " · 备注 "+alias : "";
+    return (p.steam||"昵称待同步")+" · "+p.sid+note;
+  }
+
+  function element(tag,text,className){
+    const el=document.createElement(tag);
+    if(text)el.textContent=text;
+    if(className)el.className=className;
+    return el;
+  }
+
+  function stage(actions){
+    if(groupCommit.busy||!panel.isConnected||groupCommit.readRequired==="saved")return;
+    if(groupBatch){toast("请先提交或撤销当前独立批次。","error");return}
+    try{
+      groupDraft=GroupDraft.apply(groupDraft,players,actions);
+      if(!groupCommit.readRequired)groupCommit.message="";
+      policyOverride=undefined;
+    }catch(error){
+      toast(error.message,"error");
     }
-    const query=shareSearch.value.trim().toLowerCase();
-    const candidates=directory.filter(g=>!selected.has(g.id)&&!g.conflict);
-    const valid=new Set(candidates.map(g=>g.session));
-    for(const [gid,g] of destinations)if(!valid.has(g.session))destinations.delete(gid);
-    const matches=candidates.filter(g=>g.id.includes(query)||g.name.toLowerCase().includes(query));
-    const scroll=shareList.scrollTop;
-    shareList.replaceChildren(...matches.map(g=>{
-      const row=document.createElement("label");
-      row.className="monitor-player";
-      const box=document.createElement("input");
-      box.type="checkbox";box.value=g.session;
-      box.checked=destinations.get(g.id)?.session===g.session;
-      box.disabled=destinations.has(g.id)&&!box.checked;
-      box.onchange=()=>{
-        if(box.checked)destinations.set(g.id,g);else destinations.delete(g.id);
-        renderDestinations();
-      };
-      const existing=(groups[g.id]||[]).filter(p=>checked.has(String(p.sid))).length;
-      row.append(box,[g.name||"未命名群",g.id,g.platform].join(" · ")+" · 已有 "+existing+"/"+checked.size+" 人，将自动跳过");
-      return row;
-    }));
-    if(!matches.length)shareList.textContent=query?"没有匹配的目标群":"暂无其他可选群，请检查来源群选择或刷新群列表。";
-    shareList.scrollTop=scroll;
-    document.getElementById("share-picked").replaceChildren(...Array.from(destinations.values(),g=>{
-      const chip=document.createElement("button");
-      chip.className="btn btn-sm";
-      chip.textContent=(g.name||"群")+" · "+g.id+" ×";
-      chip.onclick=()=>{destinations.delete(g.id);renderDestinations()};
-      return chip;
-    }));
-    document.getElementById("share-all").onclick=()=>{
-      for(const g of matches)if(platformCounts.get(g.id)===1)destinations.set(g.id,g);
-      renderDestinations();
-    };
-    shareSubmit.disabled=!destinations.size;
-    shareSubmit.textContent="将 "+checked.size+" 位玩家添加到 "+destinations.size+" 个群";
+    renderPlayers();
   }
-  shareSearch.oninput=renderDestinations;
-  document.getElementById("share-clear").onclick=()=>{destinations.clear();renderDestinations()};
-  shareSubmit.onclick=async()=>{
-    const recipients=Array.from(destinations.values());
-    const ids=Array.from(checked);
-    if(!recipients.length||!ids.length)return;
-    const labels=recipients.map(g=>[g.name,g.id,g.platform].join(" · "));
-    const names=ids.map(sid=>players.get(sid).steam||players.get(sid).name||sid);
-    if(!await pageConfirm("确认将 "+names.join("、")+" 添加到 "+labels.join("、")+"？已有关系自动跳过，原主监控不变。")||!shareSubmit.isConnected)return;
-    await submitMonitors(shareSubmit,recipients.map(g=>g.session),false,ids,targets(),null,currentFilters());
-  };
-  const routePanel=document.getElementById("route-panel");
-  const routeList=document.getElementById("route-list");
-  const routeSearch=document.getElementById("route-search");
-  const routeSave=document.getElementById("route-save");
-  const routeReset=document.getElementById("route-reset");
-  const routeEdits=new Map();
-  const gapChoices=filters.gapChoices||new Map();
-  const gapSubmit=document.getElementById("gap-submit");
-  const gapReset=document.getElementById("gap-reset");
-  function availableSessions(){
-    return new Map(successorTargets("").map(g=>[g.session,g]));
-  }
-  function updateGapBatch(){
-    const partial=selected.size>1&&visiblePlayers.some(p=>coverageCounts.get(p.sid)<selected.size);
-    document.getElementById("gap-batch").hidden=!partial&&!gapChoices.size;
-    const count=Array.from(gapChoices.values()).reduce((sum,s)=>sum+s.size,0);
-    gapSubmit.disabled=!count||!!routeEdits.size;
-    gapReset.disabled=!count;
-    document.getElementById("gap-summary").textContent=count?
-      "已勾选 "+gapChoices.size+" 位玩家、"+count+" 条关系（含搜索隐藏项）":
-      "在各玩家下方分别勾选缺失群，无需勾选玩家。";
-  }
-  gapReset.onclick=()=>{gapChoices.clear();renderPlayers()};
-  gapSubmit.onclick=async()=>{
-    if(!gapChoices.size||routeEdits.size)return;
-    const owners=Object.create(null),edits=Object.create(null);
-    const bySession=availableSessions();
-    let count=0;
-    for(const [sid,sessions] of gapChoices){
-      const player=players.get(sid);
-      if(!player?.primary)return toast("玩家主监控已变更，请刷新后重选","error");
-      for(const session of sessions){
-        const g=bySession.get(session);
-        if(!g)return toast("群聊选择已变化，请刷新后重选","error");
-        if(edits[g.id]&&edits[g.id].platform!==g.platform)
-          return toast("同一群号选择了不同平台，请统一目标平台后提交","error");
-        owners[sid]=player.primary;
-        edits[g.id]??={enabled:true,platform:g.platform,add_only:[]};
-        edits[g.id].add_only.push(sid);
-        count++;
-      }
+
+  function summary(item){
+    const changes=[];
+    const extra=item.added.filter(g=>g.id!==item.preferred);
+    const removed=item.removed.filter(id=>id!==item.primary);
+    if(extra.length)changes.push("新增分发 "+extra.map(g=>groupLabel(g.id)+" · "+g.platform).join("、"));
+    if(removed.length)changes.push("移除分发 "+removed.map(groupLabel).join("、"));
+    if(item.effect==="stop")changes.push("停止监控并清理绑定");
+    if(item.keepOld!==null){
+      const platform=item.preferredSession?.split(":")[0];
+      changes.push(item.preferred?"切主至 "+groupLabel(item.preferred)+(platform?" · "+platform:"")+
+        (item.autoAdded?"（自动补齐）":""):"自动晋升剩余分发群");
+      changes.push(item.keepOld?"原主群转分发":"移除原主群");
     }
-    await saveRouteEdits(gapSubmit,owners,edits,Array.from(checked),count);
-  };
-  const unlinkChoices=new Map();
-  const unlinkSubmit=document.getElementById("unlink-submit");
-  const unlinkReset=document.getElementById("unlink-reset");
-  const mixedSubmit=document.getElementById("mixed-submit");
-  const preferred=new Map();
-  const keepByPlayer=new Map();
-  const bulkTarget=document.getElementById("bulk-successor");
-  const bulkKeep=document.getElementById("bulk-keep-old");
-  const bulkApply=document.getElementById("bulk-apply");
-  const relationIds=()=>new Set([...gapChoices.keys(),...unlinkChoices.keys()]);
-  const pendingIds=()=>new Set([...relationIds(),...preferred.keys()]);
-  const bulkSearch=document.getElementById("bulk-search");
-  // Only additions implied by a promotion; never erase manually checked gaps.
-  const autoAdds=new Map();
-  function joinedTargets(query){
-    return directory.filter(g=>!g.conflict&&(g.id.includes(query)||g.name.toLowerCase().includes(query)));
+    return changes.join(" · ");
   }
-  const targetKey=g=>platformCounts.get(g.id)>1?g.session:g.id;
-  function successorTargets(query){
-    return joinedTargets(query).filter(g=>!selected.has(g.id)||selected.get(g.id).session===g.session);
-  }
-  function stageSuccessor(sid,g){
-    const p=players.get(sid);
-    const removed=unlinkChoices.get(sid);
-    if(removed?.delete(g.id)&&!removed.size)unlinkChoices.delete(sid);
-    autoAdds.delete(sid);
-    if(p.primary===g.id){
-      preferred.delete(sid);
-      keepByPlayer.delete(sid);
-      return;
-    }
-    if(!p.routes.has(g.id)&&!gapChoices.get(sid)?.has(g.session))autoAdds.set(sid,g);
-    preferred.set(sid,g.id);
-  }
-  bulkSearch.oninput=()=>updateSuccessors();
-  function renderBulkSuccessor(candidates){
-    const scope=checked.size?[...checked]:[...relationIds()];
-    document.getElementById("bulk-successor-panel").hidden=!scope.length;
-    if(!scope.length){
-      bulkSearch.value=bulkTarget.value="";
-      bulkKeep.checked=true;
-      return;
-    }
-    const query=bulkSearch.value.trim().toLowerCase();
-    const options=successorTargets(query);
-    if(!directory.length){
-      for(const id of candidates.get(scope[0]).keys()){
-        if(scope.every(sid=>candidates.get(sid).has(id))&&groupLabel(id).toLowerCase().includes(query))
-          options.push({id,name:groupNames[id]});
-      }
-    }
-    const previous=bulkTarget.value;
-    bulkTarget.replaceChildren(new Option(options.length?"选择机器人已加入的群":"暂无匹配群聊",""),
-      ...options.map(g=>new Option([g.name||"未命名群",g.id,g.platform||"已有分发"].join(" · "),targetKey(g))));
-    if(options.some(g=>targetKey(g)===previous))bulkTarget.value=previous;
-    bulkTarget.disabled=!options.length;
-    bulkApply.textContent="应用到 "+scope.length+(checked.size?" 位勾选玩家":" 位待增删玩家");
-    bulkTarget.onchange=()=>{
-      const id=options.find(g=>targetKey(g)===bulkTarget.value)?.id;
-      bulkApply.disabled=!id||!!routeEdits.size;
-      const count=fn=>scope.filter(sid=>fn(players.get(sid))).length;
-      const add=count(p=>p.primary!==id&&!p.routes.has(id)&&!candidates.get(p.sid).has(id));
-      const cancel=count(p=>unlinkChoices.get(p.sid)?.has(id));
-      document.getElementById("bulk-help").textContent=id?
-        "自动补齐 "+add+" 人 · 已是主群 "+count(p=>p.primary===id)+" 人"+
-        (cancel?" · 将取消该群的 "+cancel+" 条移除勾选":"")+"。应用后可逐人调整，确认提交才生效。":
-        "可直接选择机器人已加入的群，包含搜索隐藏的玩家。";
-    };
-    bulkTarget.onchange();
-    bulkApply.onclick=()=>{
-      const g=options.find(item=>targetKey(item)===bulkTarget.value);
-      if(!g||routeEdits.size)return;
-      for(const sid of scope){
-        stageSuccessor(sid,g);
-        if(preferred.has(sid))keepByPlayer.set(sid,bulkKeep.checked);
-      }
+
+  function playerRow(p){
+    const row=element("div","","monitor-player");
+    row.dataset.sid=p.sid;
+    const label=element("label");
+    const box=element("input");
+    box.type="checkbox";
+    box.value=p.sid;
+    box.checked=checked.has(p.sid);
+    box.onchange=()=>{
+      if(box.checked)checked.add(p.sid);else checked.delete(p.sid);
+      focusSid="";
       renderPlayers();
     };
-  }
-  function renderPlayerTargets(select,options,fallback){
-    const sid=select.dataset.sid;
-    const search=select.previousElementSibling;
-    const query=search.value.trim().toLowerCase();
-    const current=preferred.get(sid)||"";
-    const choices=[new Option(fallback,"")];
-    const joined=successorTargets(query);
-    const matches=new Set(joined.map(g=>g.id));
-    for(const [gid,label] of options){
-      if(gid===current||matches.has(gid)||label.toLowerCase().includes(query))
-        choices.push(new Option(label,gid));
+    const body=element("span");
+    body.append(element("strong",playerLabel(p)),
+      element("span","主群："+(p.primary?groupLabel(p.primary):"未知")),
+      element("span","分发："+(Array.from(p.routes,groupLabel).join("、")||"无")));
+    if(selected.size>1){
+      const missing=[...selected.keys()].filter(id=>id!==p.primary&&!p.routes.has(id));
+      body.append(element("span","已覆盖 "+(selected.size-missing.length)+"/"+selected.size+
+        (missing.length?" · 缺少 "+missing.map(groupLabel).join("、"):"")));
     }
-    const targets=new Map();
-    const auto=autoAdds.get(sid);
-    for(const g of joined){
-      const otherPlatform=auto?.id===g.id&&auto.session!==g.session;
-      if(options.has(g.id)&&!otherPlatform)continue;
-      const removing=unlinkChoices.get(sid)?.has(g.id);
-      if(!removing&&players.get(sid).primary===g.id)continue;
-      const action=removing?"取消移除":"自动补齐";
-      targets.set(targetKey(g),g);
-      choices.push(new Option([g.name||"未命名群",g.id,g.platform,action].join(" · "),targetKey(g)));
-    }
-    if(query&&choices.length===1){
-      const empty=new Option("没有匹配的群聊","none");
-      empty.disabled=true;
-      choices.push(empty);
-    }
-    select.replaceChildren(...choices);
-    select.value=current;
-    select.disabled=choices.length===1;
-    search.oninput=()=>renderPlayerTargets(select,options,fallback);
-    select.onchange=()=>{
-      const group=targets.get(select.value);
-      search.value="";
-      if(group){
-        const cancel=unlinkChoices.get(sid)?.has(group.id);
-        stageSuccessor(sid,group);
-        if(cancel)renderPlayers();else updateMixed();
-        return;
-      }
-      if(select.value)preferred.set(sid,select.value);else preferred.delete(sid);
-      updateMixed();
+    if(pending.has(p.sid))body.append(element("span","待提交："+summary(pending.get(p.sid)),"pending-change"));
+    label.append(box,body);
+    const edit=element("button",focusSid===p.sid?"编辑中":"单独编辑","btn btn-sm");
+    edit.setAttribute("aria-pressed",String(focusSid===p.sid));
+    edit.onclick=()=>{
+      focusSid=focusSid===p.sid?"":p.sid;
+      renderPlayers();
+      if(focusSid)byId("relation-editor").scrollIntoView({block:"nearest"});
     };
+    row.append(label,edit);
+    return row;
   }
-  function updateSuccessors(){
-    const candidates=new Map();
-    const active=new Set([...relationIds(),...checked]);
-    const bySession=availableSessions();
-    for(const [sid,g] of autoAdds){
-      if(!active.has(sid)||preferred.get(sid)!==g.id||gapChoices.get(sid)?.has(g.session)||
-         !directory.some(item=>!item.conflict&&item.session===g.session))autoAdds.delete(sid);
+
+  function renderPlayers(){
+    roleFilter.disabled=!selected.size;
+    coverageFilter.disabled=selected.size<2;
+    if(roleFilter.disabled)roleFilter.value="all";
+    if(coverageFilter.disabled)coverageFilter.value="any";
+    const role=roleFilter.value, coverage=coverageFilter.value;
+    const key=JSON.stringify([role,coverage,...targets().sort()]);
+    if(scopeKey!==key){
+      checked.clear();
+      focusSid="";
+      scopeKey=key;
     }
-    for(const sid of active){
-      const p=players.get(sid);
-      const removed=unlinkChoices.get(sid)||new Set();
-      const options=new Map();
-      for(const gid of p.routes){
-        if(!removed.has(gid)&&gid!==p.primary)options.set(gid,groupLabel(gid)+" · 剩余分发");
-      }
-      for(const session of gapChoices.get(sid)||[]){
-        const group=bySession.get(session);
-        if(group)options.set(group.id,groupLabel(group.id)+" · 本次新增");
-      }
-      const auto=autoAdds.get(sid);
-      if(auto)options.set(auto.id,groupLabel(auto.id)+" · 自动补齐");
-      candidates.set(sid,options);
-    }
-    renderBulkSuccessor(candidates);
-    for(const [sid,gid] of preferred)if(!candidates.get(sid)?.has(gid))preferred.delete(sid);
-    for(const sid of keepByPlayer.keys()){
-      if(!candidates.get(sid)?.size||(!preferred.has(sid)&&!unlinkChoices.get(sid)?.has(players.get(sid).primary)))
-        keepByPlayer.delete(sid);
-    }
-    for(const select of playerList.querySelectorAll(".successor-choice")){
-      const sid=select.dataset.sid;
-      const options=candidates.get(sid);
-      const keep=select.parentElement.nextElementSibling;
-      const losing=unlinkChoices.get(sid)?.has(players.get(sid).primary);
-      keep.hidden=!options?.size||(!losing&&!preferred.has(sid));
-      keep.querySelector("input").checked=keepByPlayer.get(sid)??!losing;
-      select.parentElement.hidden=!options;
-      if(!options)continue;
-      const fallback=losing?(options.size?"自动晋升剩余分发群":"无剩余群，将停止监控"):"保留当前主监控群";
-      renderPlayerTargets(select,options,fallback);
-    }
-  }
-  function updateMixed(){
-    updateSuccessors();
-    const mixed=!!preferred.size||!!keepByPlayer.size||(gapChoices.size>0&&unlinkChoices.size>0);
-    mixedSubmit.textContent=preferred.size||keepByPlayer.size?"提交增删与主群切换":"一键提交全部增删";
-    document.getElementById("mixed-bar").hidden=!mixed;
-    gapSubmit.hidden=unlinkSubmit.hidden=mixed;
-    mixedSubmit.disabled=!!routeEdits.size;
-    document.getElementById("unlink-summary").hidden=mixed&&!routeEdits.size;
-    if(mixed){
-      const ids=pendingIds();
-      let removed=0;
-      for(const sid of ids){
-        const set=unlinkChoices.get(sid)||new Set();
-        const primarySelected=set.has(players.get(sid).primary);
-        const keep=keepByPlayer.get(sid)??!primarySelected;
-        removed+=set.size-Number(primarySelected)+Number(!keep);
-      }
-      const size=map=>Array.from(map.values()).reduce((n,set)=>n+set.size,0);
-      document.getElementById("mixed-summary").textContent=ids.size+" 位玩家 · 新增 "+(size(gapChoices)+autoAdds.size)+" 条 · 移除 "+removed+" 条 · 指定新主群 "+preferred.size+" 人（含搜索隐藏项）";
-    }
-    for(const btn of playerList.querySelectorAll(".fill-player"))btn.hidden=mixed;
-    document.getElementById("fill-coverage").hidden=selected.size<2||mixed;
-  }
-  function updateUnlink(){
-    const count=Array.from(unlinkChoices.values()).reduce((n,set)=>n+set.size,0);
-    unlinkSubmit.disabled=!count||!!routeEdits.size;
-    unlinkReset.disabled=!count;
-    updateMixed();
-    removePlayers.disabled=!checked.size||!!count;
-    document.getElementById("unlink-summary").textContent=routeEdits.size?
-      "请先保存或撤销分发群修改。":count?
-      "待移除 "+unlinkChoices.size+" 位玩家、"+count+" 条关系（含搜索隐藏项）":
-      "在每位玩家下方勾选要移除的群，无需勾选玩家。";
-  }
-  function removalChoices(p){
-    const area=document.createElement("div");
-    area.className="coverage-known unlink-options";
-    area.append("已监控（勾选移除）：");
-    for(const gid of new Set([p.primary,...p.routes])){
-      if(!gid||(selected.size&&!selected.has(gid)))continue;
-      const primary=p.primary===gid;
-      const label=document.createElement("label");
-      const box=document.createElement("input");
-      box.type="checkbox";box.value=gid;
-      box.disabled=roleFilter.value===(primary?"push":"primary");
-      box.checked=unlinkChoices.get(p.sid)?.has(gid)||false;
-      box.onchange=()=>{
-        const set=unlinkChoices.get(p.sid)||new Set();
-        if(box.checked)set.add(gid);else set.delete(gid);
-        if(set.size)unlinkChoices.set(p.sid,set);else unlinkChoices.delete(p.sid);
-        if(primary)keepByPlayer.delete(p.sid);
-        updateUnlink();
-      };
-      label.append(box,groupLabel(gid)+(primary?" · 主监控":" · 分发"));
-      area.append(label);
-    }
-    return area;
-  }
-  unlinkReset.onclick=()=>{unlinkChoices.clear();renderPlayers()};
-  unlinkSubmit.onclick=mixedSubmit.onclick=async()=>{
-    if((!unlinkChoices.size&&!preferred.size)||routeEdits.size)return;
-    const mixed=gapChoices.size>0||autoAdds.size>0;
-    const submit=mixed||preferred.size||keepByPlayer.size?mixedSubmit:unlinkSubmit;
-    const per_player={},snapshot={},groups=new Set(),lines=[],policies={};
-    const additions=Object.create(null);
-    const bySession=availableSessions();
-    for(const sid of pendingIds()){
-      const p=players.get(sid);
-      const set=unlinkChoices.get(sid)||new Set();
-      per_player[sid]=Array.from(set);
-      snapshot[sid]={primary:p.primary,routes:Array.from(p.routes)};
-      for(const gid of set)groups.add(gid);
-      const add=[];
-      const pending=Array.from(gapChoices.get(sid)||[],session=>bySession.get(session));
-      if(autoAdds.has(sid))pending.push(autoAdds.get(sid));
-      for(const g of pending){
-        if(!g)return toast("目标群已变化，请刷新后重选","error");
-        if(additions[g.id]&&additions[g.id].platform!==g.platform)
-          return toast("同一群号选择了不同平台，请统一目标平台后提交","error");
-        additions[g.id]??={platform:g.platform,players:[]};
-        additions[g.id].players.push(sid);
-        add.push(groupLabel(g.id));
-      }
-      const survives=add.length||Array.from(p.routes).some(gid=>!set.has(gid));
-      const switching=preferred.has(sid)||(set.has(p.primary)&&survives);
-      const keep=keepByPlayer.get(sid)??!set.has(p.primary);
-      if(switching)policies[sid]=keep;
-      const effect=switching?
-        (preferred.has(sid)?"新主群 "+groupLabel(preferred.get(sid)):"自动晋升剩余分发群")+
-          (keep?"，原主群转为分发：":"，移除原主群：")+groupLabel(p.primary):
-        set.has(p.primary)?"停止监控并清理绑定":"主监控不变";
-      const actions=[];
-      if(add.length)actions.push("新增 "+add.join("、"));
-      const removed=Array.from(set).filter(gid=>!switching||gid!==p.primary);
-      if(removed.length)actions.push("移除 "+removed.map(groupLabel).join("、"));
-      lines.push((p.steam||p.name)+" ("+sid+")："+actions.join("，")+" → "+effect);
-    }
-    const group_ids=Array.from(groups,gid=>selected.get(gid)?.session||gid);
-    const payload={group_ids,steamids:Object.keys(per_player),per_player,snapshot,role:roleFilter.value};
-    if(mixed)payload.additions=additions;
-    if(preferred.size)payload.preferred=Object.fromEntries(preferred);
-    if(Object.keys(policies).length)payload.keep_old_by_player=policies;
-    const title=Object.keys(policies).length?"确认以下监控关系与主群变更？":mixed?"确认一次提交以下新增和移除关系？":"确认仅移除以下监控关系？";
-    if(!await pageConfirm(title+lines.join("；"))||!submit.isConnected)return;
-    const enabled=submit.closest(".card").querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled");
-    enabled.forEach(el=>el.disabled=true);
-    try{
-      const r=await API.post(mixed?"/api/groups/change-batch":"/api/groups/delete-batch",payload);
-      if(!r.ok)throw new Error(r.error||"提交失败");
-      if(!submit.isConnected)return;
-      const summary=(mixed?"新增 "+r.added+" 条，":"")+"已移除 "+r.removed+" 条监控关系";
-      const changes=Object.entries(r.promoted).map(([sid,gid])=>sid+" → 新主监控群 "+groupLabel(gid));
-      await renderGroups(targets(),[],currentFilters());
-      document.getElementById("quick-result").textContent=[summary,...changes].join("\n");
-      toast(summary);
-    }catch(e){toast(e.message,"error")}
-    finally{enabled.forEach(el=>el.disabled=false)}
-  };
-  function playerRelationsRow(player,playerLabel,partial){
-    // Keep group inputs outside the player label: each action has a separate scope.
-    const card=document.createElement("div");
-    card.className="coverage-row";
-    const label=document.createElement("div");
-    label.className="successor-label";
-    label.hidden=true;
-    const select=document.createElement("select");
-    select.className="form-input successor-choice";
-    select.dataset.sid=player.sid;
-    const search=document.createElement("input");
-    search.type="search";
-    search.className="form-input successor-search";
-    search.placeholder="搜索群名或群号";
-    search.setAttribute("aria-label",player.sid+" 搜索主监控群");
-    select.setAttribute("aria-label",player.sid+" 新主监控群");
-    label.append("新主监控群（可选）",search,select);
-    const keepLabel=document.createElement("label");
-    keepLabel.className="successor-label";
-    keepLabel.hidden=true;
-    const keep=document.createElement("input");
-    keep.type="checkbox";
-    keep.className="successor-keep-old";
-    keep.checked=true;
-    keep.onchange=()=>{
-      keepByPlayer.set(player.sid,keep.checked);
-      updateMixed();
-    };
-    keepLabel.append(keep,"保留原主监控群作为分发群 · "+groupLabel(player.primary));
-    card.append(playerLabel,removalChoices(player),label,keepLabel);
-    const sessions=gapChoices.get(player.sid)||new Set();
-    const picker=document.createElement("details");
-    picker.className="player-additions";
-    const summary=document.createElement("summary");
-    const filter=document.createElement("input");
-    filter.type="search";
-    filter.className="form-input";
-    filter.placeholder="搜索群名或群号";
-    filter.setAttribute("aria-label",player.sid+" 搜索新增分发群");
-    const list=document.createElement("div");
-    list.className="addition-options";
-    picker.append(summary,filter,list);
-    card.insertBefore(picker,label);
-    const missing=document.createElement("div");
-    missing.className="coverage-gaps";
-    missing.append("未监控：");
-    const button=document.createElement("button");
-    button.className="btn btn-primary btn-sm fill-player";
-    button.dataset.sid=player.sid;
-    button.type="button";
-    const update=()=>{
-      summary.textContent="新增分发群"+(sessions.size?" · 已选 "+sessions.size+" 个":"");
-      button.disabled=!sessions.size||!!routeEdits.size;
-      button.textContent="补齐勾选群 ("+sessions.size+")";
-      for(const input of card.querySelectorAll(".coverage-gaps input,.addition-options input"))
-        input.checked=sessions.has(input.value);
-    };
-    function option(group,name){
-      const row=document.createElement("label");
-      const input=document.createElement("input");
-      input.type="checkbox";
-      input.value=group.session;
-      input.checked=sessions.has(group.session);
-      input.onchange=()=>{
-        if(input.checked){
-          for(const g of directory)if(g.id===group.id)sessions.delete(g.session);
-          sessions.add(group.session);
-        }else sessions.delete(group.session);
-        if(sessions.size)gapChoices.set(player.sid,sessions);
-        else gapChoices.delete(player.sid);
-        update();
-        updateGapBatch();
-        updateMixed();
-      };
-      row.append(input,name);
-      return row;
-    }
-    const missingForPlayer=g=>player.primary!==g.id&&!player.routes.has(g.id);
-    function renderOptions(){
-      const rows=successorTargets(filter.value.trim().toLowerCase()).filter(missingForPlayer);
-      list.replaceChildren(...rows.map(g=>option(g,[g.name||"未命名群",g.id,g.platform].join(" · "))));
-      if(!rows.length)list.textContent="没有匹配的可新增群聊，已监控的群已跳过。";
-    }
-    picker.ontoggle=()=>{if(picker.open)renderOptions()};
-    filter.oninput=renderOptions;
-    update();
-    if(!partial)return card;
-    for(const group of selected.values()){
-      if(missingForPlayer(group))missing.append(option(group,groupLabel(group.id)));
-    }
-    button.onclick=()=>{
-      if(!sessions.size||routeEdits.size)return;
-      const restore={...currentFilters(),gapChoices,playerChecks:Array.from(checked)};
-      return submitMonitors(button,Array.from(sessions),false,[player.sid],targets(),null,restore);
-    };
-    missing.append(button);
-    card.insertBefore(missing,label);
-    return card;
-  }
-  const fillButton=document.getElementById("fill-missing");
-  const fillPreview=document.getElementById("fill-preview");
-  function missingPlayers(){
-    return Array.from(checked).filter(sid=>{
-      const count=coverageCounts.get(sid);
-      return count>0&&count<selected.size;
+    byId("role-help").textContent=(selected.size>1?
+      "主群和分发均计入覆盖范围，任一所选群符合角色即可。":
+      "选择两个以上群聊可筛选共同或部分监控。")+"切换范围只重置勾选，保留待提交变更。";
+    byId("monitor-scope").textContent=selected.size?"所选 "+selected.size+" 个群的玩家":"全部监控玩家";
+    const visible=[...players.values()].filter(p=>{
+      if(!selected.size)return true;
+      const {primary,push,count}=monitorCoverage(p,selected);
+      if(!count || (coverage==="common"&&count!==selected.size) ||
+          (coverage==="partial"&&count===selected.size))return false;
+      return role==="all"||(role==="primary"?primary:push);
     });
-  }
-  function updateFill(){
-    updateGapBatch();
-    updateUnlink();
-    const ids=missingPlayers();
-    const missing=ids.reduce((sum,sid)=>sum+selected.size-coverageCounts.get(sid),0);
-    for(const button of playerList.querySelectorAll(".fill-player")){
-      button.disabled=!!routeEdits.size||!gapChoices.has(button.dataset.sid);
+    if(restorePlayers.length){
+      const previous=new Set(restorePlayers);
+      for(const p of visible)if(previous.has(p.sid))checked.add(p.sid);
+      restorePlayers=[];
     }
-    fillButton.disabled=!missing||!!routeEdits.size;
-    fillPreview.textContent=routeEdits.size?"请先保存或撤销分发群修改。":
-      !checked.size?"勾选部分群监控的玩家，可一次补齐缺失的分发关系。":
-      !missing?"勾选玩家已覆盖所有所选群。":
-      ids.length+" 位玩家 · 待补齐 "+missing+" 条分发关系，已有关系自动跳过。";
+    const query=playerSearch.value.trim().toLowerCase();
+    matching=visible.filter(p=>[p.sid,p.name,p.steam,binds[p.sid]?.nickname]
+      .some(value=>String(value||"").toLowerCase().includes(query)));
+    pending=new Map(GroupDraft.details(groupDraft).map(item=>[item.sid,item]));
+    const hidden=checked.size-matching.filter(p=>checked.has(p.sid)).length;
+    byId("player-count").textContent="匹配 "+matching.length+" / "+visible.length+" · 已选 "+checked.size+
+      (hidden?"（搜索隐藏 "+hidden+"）":"");
+    renderDraft();
+    const scroll=playerList.scrollTop;
+    playerList.replaceChildren(...matching.map(playerRow));
+    if(!matching.length)playerList.textContent=visible.length?"没有匹配的玩家":"当前范围暂无玩家";
+    playerList.scrollTop=scroll;
+    renderEditor();
   }
-  fillButton.onclick=async()=>{
-    const ids=missingPlayers();
-    if(!ids.length||routeEdits.size)return;
-    const sessions=targets();
-    await submitMonitors(fillButton,sessions,false,ids,sessions,null,currentFilters());
-  };
-  let routeKey="";
-  function renderRoutes(){
-    routePanel.hidden=!checked.size;
-    const key=JSON.stringify(Array.from(checked).sort());
-    if(routeKey!==key){
-      routeKey=key;
-      routeEdits.clear();
+
+  function routeRow(group,ids,fallback){
+    const {id}=group;
+    const row=element("div","","relation-row");
+    const label=element("label");
+    const box=element("input");
+    box.type="checkbox";
+    box.value=group.session||id;
+    const eligible=ids.filter(sid=>players.get(sid).primary!==id&&pending.get(sid)?.preferred!==id);
+    const hasRoute=sid=>players.get(sid).routes.has(id)?
+      !pending.get(sid)?.removed.includes(id):pending.get(sid)?.added.some(g=>g.id===id&&g.session===group.session);
+    const active=group.blocked?[]:eligible.filter(hasRoute);
+    const edited=eligible.filter(sid=>Boolean(hasRoute(sid))!==players.get(sid).routes.has(id));
+    const locked=ids.length-eligible.length;
+    box.checked=active.length>0&&active.length===eligible.length;
+    box.indeterminate=active.length>0&&active.length<eligible.length;
+    box.disabled=fallback||!eligible.length||group.blocked||(group.offline&&!active.length);
+    box.onchange=()=>{
+      const add=box.checked&&!group.offline;
+      const affected=add?eligible.filter(sid=>!hasRoute(sid)):active;
+      stage(affected.map(sid=>({sid,type:add?"add":"unshare",group})));
+    };
+    const body=element("span");
+    body.append(element("strong",[group.name||"未命名群",id,group.platform].filter(Boolean).join(" · ")),
+      element("span","分发 "+active.length+"/"+eligible.length+(locked?" · 主群保护 "+locked+" 人":"")+
+        (group.blocked?" · 同号会话冲突":group.offline?" · 目录外，仅可操作已有关系":"")));
+    label.append(box,body);
+    row.append(label);
+    if(!fallback&&!group.blocked&&edited.length){
+      const restore=element("button","恢复","btn btn-sm");
+      restore.onclick=()=>stage(edited.map(sid=>({sid,type:"restore",group:id})));
+      row.append(restore);
+    }
+    const canPromote=!group.offline||ids.every(sid=>{
+      const p=players.get(sid);
+      return p.primary===id||p.routes.has(id);
+    });
+    const original=ids.length===1&&players.get(ids[0]).primary===id;
+    const removing=original&&pending.get(ids[0])?.removed.includes(id);
+    if(original&&!pending.get(ids[0])?.preferred){
+      if(fallback||group.blocked)return row;
+      const remove=element("button",removing?"恢复主群":"移除主群","btn btn-sm");
+      remove.onclick=()=>stage([{sid:ids[0],type:removing?"restore":"remove",group:id}]);
+      row.append(remove);
+    }else if(canPromote){
+      const promote=element("button",original?"恢复主群":"设为主群","btn btn-sm");
+      promote.disabled=group.blocked;
+      promote.onclick=()=>stage(ids.map(sid=>({
+        sid,type:"promote",group:group.offline?id:group,keepOld:policyOverride,
+      })));
+      row.append(promote);
+    }
+    return row;
+  }
+
+  function renderEditor(){
+    // Freeze each action's exact scope. Searching never narrows checked players.
+    const fallback=!focusSid&&!checked.size;
+    const ids=focusSid?[focusSid]:checked.size?[...checked]:
+      [...pending.values()].filter(item=>players.has(item.sid)&&(item.added.length||item.removed.length))
+        .map(item=>item.sid);
+    const key=JSON.stringify([focusSid,fallback,...ids]);
+    if(key!==editKey){
+      editKey=key;
+      policyOverride=undefined;
       routeSearch.value="";
+      routeList.scrollTop=0;
     }
-    updateFill();
-    if(!checked.size)return;
-    const rows=Array.from(checked,sid=>players.get(sid));
-    const options=directory.filter(g=>!g.conflict);
-    const listed=new Set(options.map(g=>g.id));
-    for(const p of rows)for(const id of p.routes){
-      if(!listed.has(id)){
-        options.push({id,name:groupNames[id],platform:"",offline:true});
+    byId("edit-selection").hidden=!focusSid;
+    byId("edit-scope").textContent=focusSid?"单独编辑 · "+playerLabel(players.get(focusSid)):
+      !ids.length?"编辑关系":(fallback?"待增删玩家":"已勾选玩家")+" · "+ids.length+" 人";
+    byId("route-panel").hidden=!ids.length;
+    byId("edit-hint").textContent=!ids.length?"勾选玩家进行批量编辑，或在玩家旁选择单独编辑。":
+      fallback?"未勾选玩家，可统一为待增删玩家切主。":"勾选分发群，半选时点击补齐，再点移除。切主自动补齐缺失关系。";
+    if(!ids.length)return;
+    const policies=ids.map(sid=>pending.get(sid)?.keepOld??!pending.get(sid)?.removed.includes(players.get(sid).primary));
+    keepOld.checked=policyOverride??policies.every(Boolean);
+    keepOld.indeterminate=policyOverride===undefined&&policies.some(Boolean)&&!policies.every(Boolean);
+    keepOld.onchange=()=>{
+      const value=keepOld.checked;
+      const actions=ids.filter(sid=>pending.get(sid)?.keepOld!=null)
+        .map(sid=>({sid,type:"keep",keepOld:value}));
+      if(actions.length)stage(actions);
+      policyOverride=value;
+      renderEditor();
+    };
+    const automatic=byId("automatic");
+    const specified=ids.filter(sid=>pending.get(sid)?.preferred);
+    automatic.hidden=!specified.length;
+    automatic.onclick=()=>stage(specified.map(sid=>({sid,type:"automatic"})));
+
+    const remove=byId("remove-players");
+    const role=roleFilter.value;
+    remove.hidden=fallback;
+    remove.textContent=!selected.size?"停止编辑对象在所有群的监控":
+      {primary:"移除所选主群",push:"移除所选分发",all:"从所选群移除"}[role];
+    remove.onclick=()=>{
+      if(!selected.size)return stage(ids.map(sid=>({sid,type:"stop"})));
+      const actions=[];
+      for(const sid of ids){
+        const p=players.get(sid);
+        for(const id of selected.keys()){
+          if((role!=="push"&&p.primary===id)||(role!=="primary"&&p.routes.has(id)))
+            actions.push({sid,type:"remove",group:id});
+        }
+      }
+      stage(actions);
+    };
+
+    const available=directory.filter(g=>!g.conflict);
+    const listed=new Set(available.map(g=>g.id));
+    const pinned=new Map();
+    for(const item of pending.values()){
+      for(const g of item.added)pinned.set(g.id,g.session);
+      if(item.preferredSession)pinned.set(item.preferred,item.preferredSession);
+    }
+    const groups=available.map(g=>({...g,blocked:
+      (selected.has(g.id)&&selected.get(g.id).session!==g.session)||
+      (pinned.has(g.id)&&pinned.get(g.id)!==g.session)}));
+    for(const sid of ids){
+      const p=players.get(sid);
+      for(const id of [p.primary,...p.routes]){
+        if(!id||listed.has(id))continue;
         listed.add(id);
+        groups.push({id,name:groupNames[id],offline:true});
       }
     }
     const query=routeSearch.value.trim().toLowerCase();
-    const scroll=routeList.scrollTop;
-    const items=[];
-    for(const g of options){
-      if(!g.id.includes(query)&&!(g.name||"").toLowerCase().includes(query))continue;
-      const eligible=rows.filter(p=>p.primary!==g.id);
-      const previous=eligible.filter(p=>p.routes.has(g.id)).map(p=>p.sid);
-      const edit=routeEdits.get(g.id);
-      const mixed=previous.length>0&&previous.length<eligible.length;
-      const row=document.createElement("label");
-      row.className="monitor-player";
-      const box=document.createElement("input");
-      box.type="checkbox";
-      box.value=g.id;
-      box.disabled=!eligible.length||!!(edit&&edit.platform!==g.platform);
-      box.indeterminate=!edit&&mixed;
-      box.checked=edit?edit.enabled:previous.length>0&&!mixed;
-      const body=document.createElement("span");
-      const label=[g.name||"未命名群",g.id,g.platform||"未连接，仅可移除"].join(" · ");
-      body.append(label);
-      const detail=document.createElement("span");
-      const locked=rows.length-eligible.length;
-      detail.textContent="已分发 "+previous.length+"/"+eligible.length+(locked?" · 主监控 "+locked+" 人已保护":"")+
-        (edit&&!box.disabled?(edit.enabled?" · 将补齐":" · 将移除"):"");
-      body.append(detail);
-      box.onchange=()=>{
-        const enabled=g.offline?false:box.checked;
-        if((edit&&g.offline)||(!mixed&&enabled===(previous.length>0)))routeEdits.delete(g.id);
-        else routeEdits.set(g.id,{enabled,previous,platform:g.platform,label,
-          count:enabled?eligible.length-previous.length:previous.length});
-        renderRoutes();
-      };
-      row.append(box,body);
-      if(mixed&&edit){
-        const undo=document.createElement("button");
-        undo.className="btn btn-sm";undo.textContent="恢复半选";
-        undo.onclick=e=>{e.preventDefault();routeEdits.delete(g.id);renderRoutes()};
-        row.append(undo);
-      }
-      items.push(row);
-    }
-    routeList.replaceChildren(...items);
-    if(!items.length)routeList.textContent="没有匹配的分发群";
-    routeList.scrollTop=scroll;
-    let added=0,removed=0;
-    for(const change of routeEdits.values()){
-      if(change.enabled)added+=change.count;else removed+=change.count;
-    }
-    document.getElementById("route-summary").textContent="待新增 "+added+" 条 · 待移除 "+removed+" 条";
-    routeSave.disabled=routeReset.disabled=!routeEdits.size;
-  }
-  routeSearch.oninput=renderRoutes;
-  routeReset.onclick=()=>{routeEdits.clear();renderRoutes()};
-  routeSave.onclick=async()=>{
-    const ids=Array.from(checked);
-    const owners=Object.fromEntries(ids.map(sid=>[sid,players.get(sid).primary]));
-    const edits=Object.fromEntries(Array.from(routeEdits,([gid,{enabled,previous,platform}])=>[gid,{enabled,previous,platform}]));
-    const lines=Array.from(routeEdits.values(),e=>e.label+(e.enabled?" 新增 ":" 移除 ")+e.count+" 条");
-    if(!lines.length||!await pageConfirm("确认修改 "+ids.length+" 位玩家的分发关系？"+lines.join("；")+"。主监控群不变。")||!routeSave.isConnected)return;
-    await saveRouteEdits(routeSave,owners,edits,ids);
-  };
-  async function saveRouteEdits(button,owners,edits,ids,fillCount=0){
-    const enabled=button.closest(".card").querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled");
-    enabled.forEach(el=>el.disabled=true);
-    try{
-      const r=await API.post("/api/groups/edit-routes",{owners,edits});
-      if(!r.ok)throw new Error(r.error||"保存失败");
-      if(!button.isConnected)return;
-      await renderGroups(targets(),ids,currentFilters());
-      const summary=fillCount?"已补齐 "+r.added+" 条分发关系，已有跳过 "+(fillCount-r.added)+" 条":
-        "分发关系已保存：新增 "+r.added+" 条，移除 "+r.removed+" 条";
-      document.getElementById("quick-result").textContent=summary;
-      toast(summary);
-    }catch(e){toast(e.message,"error")}
-    finally{enabled.forEach(el=>el.disabled=false)}
-  }
-  const promotePanel=document.getElementById("promote-panel");
-  const promoteTarget=document.getElementById("promote-target");
-  const promoteHelp=document.getElementById("promote-help");
-  const promoteButton=document.getElementById("promote-submit");
-  const promoteSearch=document.getElementById("promote-search");
-  const keepOld=document.getElementById("promote-keep-old");
-  const policy=document.getElementById("promote-policy");
-  keepOld.onchange=()=>{
-    policy.textContent=keepOld.checked?"原主群继续接收所选玩家的通知。":"原主群将不再接收本次切换玩家的通知，其他分发群不变。";
-  };
-  keepOld.onchange();
-  let promotionOptions=[];
-  function renderPromotion(){
-    promotePanel.hidden=!checked.size;
-    if(!checked.size)promoteSearch.value="";
-    const query=promoteSearch.value.trim().toLowerCase();
-    const rows=Array.from(checked,sid=>players.get(sid));
-    promotionOptions=joinedTargets(query);
-    // Retain legacy promotion for already-bound routes when a platform has no directory.
-    if(!directory.length&&rows.length){
-      for(const id of rows[0].routes){
-        if(rows.every(p=>p.primary===id||p.routes.has(id))&&groupLabel(id).toLowerCase().includes(query))
-          promotionOptions.push({id,name:groupNames[id],platform:null});
-      }
-    }
-    promoteTarget.replaceChildren(new Option("选择新主监控群",""),...promotionOptions.map((g,i)=>
-      new Option([g.name||"未命名群",g.id,g.platform||"已有分发"].join(" · "),String(i))));
-    promoteTarget.disabled=!promotionOptions.length;
-    promoteButton.disabled=true;
-    promoteHelp.textContent=promotionOptions.length?"可直接选择尚未监控这些玩家的群。":"没有匹配的可用群，请调整搜索或刷新群列表。";
-  }
-  promoteSearch.oninput=renderPromotion;
-  promoteTarget.onchange=()=>{
-    const g=promotionOptions[promoteTarget.value];
-    const rows=Array.from(checked,sid=>players.get(sid));
-    const count=g?rows.filter(p=>p.primary!==g.id).length:0;
-    const add=g?rows.filter(p=>p.primary!==g.id&&!p.routes.has(g.id)).length:0;
-    promoteButton.disabled=!count;
-    promoteHelp.textContent=g?"自动添加并提升 "+add+" 人 · 已有分发提升 "+(count-add)+" 人 · 已是主群跳过 "+(rows.length-count)+" 人":"请选择目标群。";
-  };
-  promoteButton.onclick=async()=>{
-    const g=promotionOptions[promoteTarget.value];
-    if(!g||!checked.size)return;
-    const target=g.id;
-    const label=[g.name||"未命名群",target,g.platform||"已有分发"].join(" · ");
-    const rows=Array.from(checked,sid=>players.get(sid));
-    const owners=Object.fromEntries(rows.map(p=>[p.sid,p.primary]));
-    const changes=rows.filter(p=>p.primary!==target).map(p=>(p.steam||p.name)+" ("+p.sid+")："+groupLabel(p.primary));
-    const keep_old=keepOld.checked;
-    const action=keep_old?"以下玩家的原主群将转为分发群：":"将移除以下玩家在原主群的监控关系，其他分发群不变：";
-    if(!await pageConfirm("确认将 "+label+" 设为主监控群？"+promoteHelp.textContent+" "+action+changes.join("；"))||!promoteButton.isConnected)return;
-    promoteButton.disabled=true;
-    const result=document.getElementById("quick-result");
-    try{
-      const r=await API.post("/api/groups/promote",{target,owners,keep_old,...(g.platform?{platform:g.platform}:{})});
-      if(!r.ok)throw new Error(r.error||"切换失败");
-      const summary="新主监控群："+label+" · 已切换 "+Object.keys(r.changed).length+" 人（含新增 "+r.added+" 人） · 跳过 "+r.skipped+" 人 · "+(keep_old?"原主群已转为分发群":"已移除原主群监控关系");
-      if(!promoteButton.isConnected)return;
-      await renderGroups(targets(),[],currentFilters());
-      document.getElementById("quick-result").textContent=summary;
-      toast(summary);
-    }catch(e){result.textContent=e.message;toast(e.message,"error")}
-    finally{promoteButton.disabled=!promoteTarget.value}
-  };
-  function updatePlayerCount(){
-    renderRoutes();
-    renderPromotion();
-    renderDestinations();
-    document.getElementById("player-count").textContent="匹配 "+matching.length+" / "+visiblePlayers.length+" · 已选 "+checked.size;
-    const action={all:"从所选群移除",primary:"移除所选群的主监控",push:"移除所选群的分发"};
-    removePlayers.textContent=(selected.size?action[roleFilter.value]:"停止所有群监控")+" ("+checked.size+" 人)";
-  }
-  function renderPlayers(){
-    panel.hidden=false;
-    document.getElementById("monitor-scope").textContent=selected.size?"所选 "+selected.size+" 个群的监控玩家":"全部已监控玩家";
-    roleFilter.disabled=!selected.size;
-    if(!selected.size)roleFilter.value="all";
-    const role=roleFilter.value;
-    coverageFilter.disabled=selected.size<2;
-    if(coverageFilter.disabled)coverageFilter.value="any";
-    const coverage=coverageFilter.value;
-    document.getElementById("role-help").textContent=selected.size>1?
-      "主监控和分发都计入监控范围；任一所选群符合角色即可。切换范围或角色会清空勾选。":
-      "选择两个或更多群聊后，可筛选共同监控或仅部分群监控的玩家。";
-    document.getElementById("delete-scope").textContent=role==="push"?
-      "仅移除所选群的分发关系，不影响主监控。":role==="primary"?
-      "仅移除所选群的主监控，保留分发群并自动晋升；没有分发群时将停止监控。":selected.size?
-      "只移除所选群的关系。删除主监控时由剩余分发群接管。":
-      "全部玩家视图：将停止勾选玩家在所有群的监控，并清理其绑定。仅移除部分群，请先在上方勾选群聊。";
-    const key=JSON.stringify([coverage,role,...targets().sort()]);
-    if(selectionKey!==key){
-      if(selectionKey)gapChoices.clear();
-      unlinkChoices.clear();
-      preferred.clear();
-      keepByPlayer.clear();
-      selectionKey=key;
-      checked.clear();
-      coverageCounts.clear();
-      visiblePlayers=Array.from(players.values()).filter(p=>{
-        if(!selected.size)return true;
-        const {primary,push,count}=monitorCoverage(p,selected);
-        if(!count||coverage==="common"&&count!==selected.size||coverage==="partial"&&count===selected.size)return false;
-        coverageCounts.set(p.sid,count);
-        return role==="all"||(role==="primary"?primary:push);
-      });
-      for(const [sid,sessions] of gapChoices){
-        const player=players.get(sid);
-        for(const g of directory){
-          if(player?.primary===g.id||player?.routes.has(g.id))sessions.delete(g.session);
+    const matches=groups.filter(g=>[g.id,g.name].some(v=>String(v||"").toLowerCase().includes(query)));
+    const fill=(button,targets)=>{
+      const actions=[];
+      for(const group of targets){
+        if(pinned.has(group.id)&&pinned.get(group.id)!==group.session)continue;
+        for(const sid of ids){
+          const p=players.get(sid), change=pending.get(sid);
+          if(p.primary!==group.id&&!p.routes.has(group.id)&&!change?.added.some(g=>g.id===group.id))
+            actions.push({sid,type:"fill",group});
         }
-        if(!sessions.size||!player||(selected.size&&!coverageCounts.has(sid)))gapChoices.delete(sid);
       }
-      if(restorePlayers.length){
-        const restoreSet=new Set(restorePlayers);
-        for(const p of visiblePlayers)if(restoreSet.has(p.sid))checked.add(p.sid);
-        restorePlayers=[];
+      button.hidden=fallback;
+      button.disabled=!actions.length;
+      button.onclick=()=>stage(actions);
+      return actions.length;
+    };
+    const fillSelected=byId("fill-missing");
+    const count=fill(fillSelected,selected.values());
+    fillSelected.hidden=fallback||!selected.size;
+    fillSelected.textContent="补齐所选群 ("+count+")";
+    fill(byId("fill-matches"),matches.filter(g=>!g.offline&&!g.blocked&&
+      (platformCounts.get(g.id)===1||selected.has(g.id))));
+    const scroll=routeList.scrollTop;
+    routeList.replaceChildren(...matches.map(group=>routeRow(group,ids,fallback)));
+    if(!matches.length)routeList.textContent="没有匹配的群聊";
+    routeList.scrollTop=scroll;
+  }
+
+  function reviewLine(item){
+    const player=players.get(item.sid);
+    const name=player?playerLabel(player):item.sid+"（已不在当前监控中）";
+    const base="原主群 "+groupLabel(item.primary);
+    const stale=player&&(player.primary!==item.primary||player.routes.size!==item.routes.length||
+      item.routes.some(id=>!player.routes.has(id)));
+    const current=stale?"（关系已变化：当前主群 "+groupLabel(player.primary)+"，分发 "+
+      ([...player.routes].map(groupLabel).join("、")||"无")+"）":"";
+    return name+"｜"+base+current+" → "+summary(item);
+  }
+
+  function reviewRow(item,visible){
+    const {sid}=item;
+    const row=element("div","","draft-item");
+    row.dataset.sid=sid;
+    row.append(element("div",(visible?"":"[筛选外] ")+reviewLine(item),
+      item.effect==="stop"?"draft-warning":""));
+    const tools=element("div","","relation-tools");
+    function undoChoice(label,type,group){
+      const button=element("button",label,"btn btn-sm");
+      button.disabled=groupCommit.busy;
+      button.onclick=()=>stage([{sid,type,group}]);
+      tools.append(button);
+    }
+    for(const g of item.added){
+      if(g.id!==item.autoAdded)undoChoice("撤销新增 "+groupLabel(g.id),"restore",g.id);
+    }
+    for(const id of item.removed)undoChoice("撤销移除 "+groupLabel(id),"restore",id);
+    if(item.preferred)undoChoice("取消指定主群","automatic");
+    undoChoice("撤销该玩家全部变更","reset");
+    row.append(tools);
+    return row;
+  }
+
+  function renderDraft(){
+    const {busy,readRequired,message}=groupCommit;
+    const visible=new Set(matching.map(p=>p.sid));
+    const entries=[...pending.values()];
+    const hidden=entries.filter(item=>!visible.has(item.sid)).length;
+    const stops=entries.filter(item=>item.effect==="stop").length;
+    const switches=entries.filter(item=>item.keepOld!==null).length;
+    if(groupBatch){
+      byId("draft-count").textContent=groupBatch.label+" · 1 批待提交";
+      byId("draft-summary").textContent="查看独立批次明细 · 目标已固定，修改前请撤销";
+      const item=element("div",groupBatch.lines.join("\n"),"draft-item");
+      item.style.whiteSpace="pre-wrap";
+      byId("draft-items").replaceChildren(item);
+    }else{
+      byId("draft-count").textContent=entries.length+" 位玩家待提交"+(hidden?"（含筛选外 "+hidden+" 位）":"");
+      byId("draft-summary").textContent="查看变更明细 · 切主 "+switches+" 人 · 停止监控 "+stops+" 人";
+      byId("draft-items").replaceChildren(...entries.map(item=>reviewRow(item,visible.has(item.sid))));
+    }
+    byId("draft-review").hidden=!hasDraft();
+    byId("draft-undo").disabled=busy||(!groupBatch&&!groupDraft.history.length);
+    byId("draft-clear").disabled=busy||!hasDraft();
+    byId("draft-submit").disabled=busy||!!readRequired||!hasDraft();
+    byId("draft-read").hidden=!readRequired;
+    byId("draft-read").disabled=busy;
+    byId("draft-status").textContent=message;
+    byId("quick-result").textContent=groupCommit.result;
+    panel.inert=busy||!!groupBatch||readRequired==="saved";
+    byId("quick-input").inert=busy||!!groupBatch?.input;
+    byId("advanced-import").inert=busy||groupBatch?.kind==="mapping"||groupCommit.mappingCheck!==null;
+    byId("draft-read").textContent=groupCommit.mappingCheck!==null?"重新读取映射和关系":"重新读取关系";
+    byId("bind-modal").inert=busy;
+  }
+
+  // Keep the old view intact until both reads succeed. Never turn a failed
+  // refresh into a second write or revive a batch the server already accepted.
+  async function readBack(){
+    const reason=groupCommit.readRequired;
+    try{
+      const [snapshot,mapping]=await Promise.all([
+        readGroupSnapshot(),groupCommit.mappingCheck!==null?readMapping():null,
+      ]);
+      if(!panel.isConnected)return;
+      ({groups,binds,gids,players}=snapshot);
+      byId("monitor-group-count").textContent=gids.length+"个监控群";
+      restorePlayers=[...checked];
+      scopeKey="";
+      if(!gids.includes(sel))sel=gids[0]||null;
+      renderList();
+      if(sel)await renderDetail(sel);
+      else byId("group-detail").textContent="暂无监控群";
+      byId("monitor-targets").replaceChildren(...gids.map(id=>{
+        const option=element("option");
+        option.value=id;
+        option.label=groupNames[id]||id;
+        return option;
+      }));
+      groupCommit.readRequired="";
+      groupCommit.message=reason==="saved"?"已保存，监控关系已刷新。":"已重新读取关系，请核对当前状态与草稿。";
+      if(mapping!==null){
+        const matched=sameRows(mapping,groupCommit.mappingCheck);
+        groupCommit.mappingCheck=null;
+        if(reason==="saved"||matched){
+          if(groupBatch?.kind==="mapping")groupBatch=null;
+          showMapping(mapping);
+          groupCommit.message=matched?"映射清单与提交内容一致，已刷新监控关系。":"已保存，但当前映射与提交内容不同，请核对回读清单。";
+        }else{
+          groupCommit.message="当前映射与提交内容不同，已保留输入，请核对后再操作。";
+        }
+      }
+    }catch(error){
+      const prefix=reason==="saved"?"已保存，待刷新":"回读失败，草稿仍保留";
+      groupCommit.message=prefix+"："+error.message;
+    }
+  }
+
+  function rejected(error,status=error?.statusCode??error?.status){
+    const message=error?.error||error?.message||"提交失败";
+    if(Number(status)===409||/已变化|冲突|刷新后/.test(message))groupCommit.readRequired="conflict";
+    groupCommit.message=message+"。已保留草稿，请核对后再提交。";
+  }
+
+  function checkBatch(batch){
+    for(const target of batch.targets||[]){
+      if(!directory.some(g=>!g.conflict&&g.id===target.id&&g.session===target.session))
+        throw new Error("目标群会话已变化，请撤销后重新选择");
+    }
+    if(batch.kind==="group"){
+      const {group_id,snapshot}=batch.request.payload;
+      if(!gids.includes(group_id)||JSON.stringify(snapshot)!==JSON.stringify(groupSnapshot(group_id)))
+        throw new Error("待删除群的监控关系已变化，请撤销后重新核对");
+    }
+    return batch.request;
+  }
+
+  async function submitDraft(snapshot,batch){
+    const confirmedDirectory=directory;
+    const build=()=>batch?checkBatch(batch):GroupDraft.request(snapshot,players,directory);
+    const request=build();
+    if(!request)return;
+    const lines=batch?batch.lines:GroupDraft.details(snapshot).map(reviewLine);
+    const title=batch?"确认提交此独立批次："+batch.label+"？":"确认提交以下 "+lines.length+" 位玩家的全部变更？含筛选外的草稿。";
+    if(!await pageConfirm([title,...lines].join("\n\n")))return;
+    if(!panel.isConnected||snapshot!==groupDraft||batch!==groupBatch)return;
+    // A directory refresh may have completed while the confirmation was open.
+    if(confirmedDirectory!==directory)build();
+    if(batch?.kind==="mapping"){
+      // The settings endpoint replaces this list. Do not send a stale editor
+      // snapshot over changes made in another view while the dialog was open.
+      const current=await readMapping();
+      if(!panel.isConnected||batch!==groupBatch)return;
+      if(!sameRows(current,batch.base)){
+        groupCommit.message="服务器上的映射清单已变化，本批未提交。请先复制要保留的内容，撤销后重新读取映射。";
+        return;
       }
     }
-    const query=playerSearch.value.trim().toLowerCase();
-    matching=visiblePlayers.filter(p=>[p.steam,p.name,p.sid].some(v=>String(v).toLowerCase().includes(query)));
-    playerList.replaceChildren(...matching.map(p=>{
-      const row=document.createElement("label");
-      row.className="monitor-player";
-      const box=document.createElement("input");
-      box.type="checkbox";box.value=p.sid;box.checked=checked.has(p.sid);
-      box.onchange=()=>{if(box.checked)checked.add(p.sid);else checked.delete(p.sid);updatePlayerCount()};
-      const body=document.createElement("span");
-      const title=document.createElement("strong");
-      const note=p.name!==p.sid&&p.name!==p.steam?" · 备注 "+p.name:"";
-      const scope=selected.size>1?" · 已覆盖 "+coverageCounts.get(p.sid)+"/"+selected.size+" 群":"";
-      title.textContent=(p.steam||"昵称待同步")+" · "+p.sid+note+scope;
-      body.append(title);
-      for(const text of ["主监控群："+(p.primary?groupLabel(p.primary):"未知"),
-                         "分发群："+(Array.from(p.routes,groupLabel).join("、")||"无")]){
-        const line=document.createElement("span");
-        line.textContent=text;body.append(line);
+    groupCommit.message="正在提交监控关系…";
+    renderDraft();
+    const response=await postGroupChange(request,rejected);
+    if(batch?.kind==="mapping"&&(response||groupCommit.readRequired==="unknown")){
+      groupCommit.mappingCheck=request.payload.steam_group_mapping;
+      if(response)mappingEdit=null;
+    }
+    if(!response)return;
+    if(batch?.kind==="import"&&!response.imported&&response.errors?.length){
+      groupCommit.result=batchResult(batch,response);
+      groupCommit.message="本批未新增监控，已保留草稿。请撤销后修正输入。";
+      return;
+    }
+    groupDraft=GroupDraft.create();
+    groupBatch=null;
+    groupCommit.readRequired="saved";
+    groupCommit.message="已保存，待刷新。";
+    groupCommit.result=batch?batchResult(batch,response):"";
+    if(batch?.input){
+      // This also clears a replacement view created while the write was in flight.
+      const current=byId("quick-ids");
+      if(current&&current.value===batch.input.ids){
+        current.value="";
+        byId("quick-group").value="";
       }
-      row.append(box,body);
-      return playerRelationsRow(p,row,selected.size>1&&coverageCounts.get(p.sid)<selected.size);
-    }));
-    if(!matching.length)playerList.textContent=visiblePlayers.length?"没有匹配的玩家":selected.size?"当前范围和角色下没有玩家":"暂无已监控玩家";
-    updatePlayerCount();
+    }
+    if(panel.isConnected)await readBack();
   }
-  playerSearch.oninput=renderPlayers;
-  document.getElementById("check-players").onclick=()=>{matching.forEach(p=>checked.add(p.sid));renderPlayers()};
-  document.getElementById("clear-players").onclick=()=>{checked.clear();renderPlayers()};
-  removePlayers.onclick=()=>{
-    const ids=Array.from(checked);
-    if(selected.size&&roleFilter.value==="all")return submitMonitors(removePlayers,targets(),true,ids,[],null,currentFilters());
-    const snapshot=Object.fromEntries(ids.map(sid=>{
-      const p=players.get(sid);
-      return [sid,{primary:p.primary,routes:Array.from(p.routes)}];
-    }));
-    if(selected.size)return submitMonitors(removePlayers,targets(),true,ids,[],snapshot,currentFilters());
-    const groups=Array.from(new Set(Object.values(snapshot).flatMap(p=>[p.primary,...p.routes]).filter(Boolean)));
-    return submitMonitors(removePlayers,groups,true,ids,[],snapshot);
+
+  async function draftAction(action){
+    if(groupCommit.busy||pageDialogResolve||!panel.isConnected)return;
+    const snapshot=groupDraft,batch=groupBatch;
+    if(action==="submit"&&(!hasDraft()||groupCommit.readRequired))return;
+    groupCommit.busy=true;
+    try{
+      renderDraft();
+      if(action==="read"){
+        await readBack();
+      }else if(action==="clear"){
+        const question=batch?"撤销待提交的"+batch.label+"？保留输入内容。":"清空全部待提交变更？包含筛选外的玩家，清空后不可撤销。";
+        if(hasDraft()&&await pageConfirm(question)
+            &&panel.isConnected&&snapshot===groupDraft&&batch===groupBatch){
+          groupDraft=GroupDraft.create();
+          groupBatch=null;
+          policyOverride=undefined;
+          if(!groupCommit.readRequired)groupCommit.message="草稿已清空。";
+        }
+      }else{
+        await submitDraft(snapshot,batch);
+      }
+    }catch(error){
+      rejected(error);
+    }finally{
+      groupCommit.busy=false;
+      byId("monitored-panel")?.repaintDraft?.();
+    }
+  }
+
+  panel.repaintDraft=renderPlayers;
+  panel.readBack=readBack;
+  byId("draft-submit").onclick=()=>draftAction("submit");
+  byId("draft-clear").onclick=()=>draftAction("clear");
+  byId("draft-read").onclick=()=>draftAction("read");
+
+  byId("draft-undo").onclick=()=>{
+    if(groupCommit.busy||!panel.isConnected)return;
+    if(!groupCommit.readRequired)groupCommit.message="";
+    if(groupBatch)groupBatch=null;
+    else groupDraft=GroupDraft.undo(groupDraft);
+    policyOverride=undefined;
+    renderPlayers();
   };
+  byId("edit-selection").onclick=()=>{focusSid="";renderPlayers()};
+  byId("check-players").onclick=()=>{
+    focusSid="";
+    for(const p of matching)checked.add(p.sid);
+    renderPlayers();
+  };
+  byId("clear-players").onclick=()=>{focusSid="";checked.clear();renderPlayers()};
+  routeSearch.oninput=()=>{routeList.scrollTop=0;renderEditor()};
+  playerSearch.oninput=()=>{playerList.scrollTop=0;renderPlayers()};
+  roleFilter.onchange=coverageFilter.onchange=renderPlayers;
   const chips=document.getElementById("selected-groups");
   function choose(g,checked){
     if(!checked){selected.delete(g.id);return}
-    manual.value="";
-    document.getElementById("manual-target").open=false;
+    if(!groupBatch?.input){
+      manual.value="";
+      document.getElementById("manual-target").open=false;
+    }
     selected.set(g.id,g);
   }
   function filterGroups(){
@@ -1433,8 +1289,165 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   search.oninput=filterGroups;
   manual.oninput=()=>{selected.clear();filterGroups()};
   const targets=()=>Array.from(selected.values(),g=>g.session);
-  window.quickMonitor=button=>submitMonitors(button,targets());
-  document.getElementById("delete-monitors").onclick=event=>submitMonitors(event.currentTarget,targets(),true);
+  function revealDraft(){
+    byId("draft-review").open=true;
+    byId("draft-panel").scrollIntoView({block:"nearest"});
+  }
+
+  function queueBatch(batch){
+    groupBatch=batch;
+    groupCommit.result="";
+    groupCommit.message="请核对明细后提交，或撤销此批次继续编辑。";
+    renderPlayers();
+    revealDraft();
+  }
+
+  // Loading settings is optional: a failed settings read must not disable
+  // ordinary relationship edits or create a writable empty mapping list.
+  const advanced=byId("advanced-import"),mappingField=byId("cfg-mapping");
+  const mappingStatus=byId("mapping-status"),reloadMapping=byId("mapping-reload");
+  const stageMapping=byId("mapping-stage");
+  let mappingBase=null,loadingMapping=false;
+
+  function showMapping(base,text=base.join("\n")){
+    mappingBase=base;
+    mappingField.value=text;
+    mappingField.disabled=false;
+    stageMapping.disabled=false;
+    mappingField.oninput();
+  }
+  mappingField.oninput=()=>{
+    if(mappingBase===null)return;
+    const text=mappingField.value;
+    mappingEdit=text===mappingBase.join("\n")?null:{base:mappingBase,text};
+    mappingStatus.textContent=mappingEdit?"有未保存的映射输入。":"已读取 "+mappingBase.length+" 行配置。";
+  };
+
+  async function loadMapping(){
+    if(!panel.isConnected||loadingMapping||groupCommit.busy||pageDialogResolve||
+       groupBatch?.kind==="mapping"||groupCommit.mappingCheck!==null)return;
+    if(mappingEdit&&!await pageConfirm("重新读取将替换尚未暂存的映射输入，继续吗？"))return;
+    if(!panel.isConnected)return;
+    loadingMapping=true;
+    mappingField.disabled=stageMapping.disabled=reloadMapping.disabled=true;
+    mappingStatus.textContent="正在读取监控映射…";
+    try{
+      const rows=await readMapping();
+      if(panel.isConnected)showMapping(rows);
+    }catch(error){
+      mappingStatus.textContent="读取失败："+error.message+"。请重试，已有内容已保留。";
+    }finally{
+      loadingMapping=false;
+      reloadMapping.disabled=false;
+      mappingField.disabled=stageMapping.disabled=mappingBase===null;
+    }
+  }
+  reloadMapping.onclick=loadMapping;
+  advanced.ontoggle=()=>{
+    if(advanced.open&&mappingBase===null)return loadMapping();
+  };
+  if(mappingEdit){
+    showMapping(mappingEdit.base,mappingEdit.text);
+    advanced.open=true;
+  }
+
+  stageMapping.onclick=()=>{
+    if(!panel.isConnected||loadingMapping||mappingBase===null||!allowIndependentAction())return;
+    // Import progress is keyed by the exact saved string. Preserve existing
+    // rows verbatim so editing a different row cannot re-import old players.
+    const previous=new Set(mappingBase);
+    const rows=[...new Set(mappingField.value.split(/\r?\n/).map(line=>
+      previous.has(line)?line:line.trim()).filter(line=>line.trim()))];
+    if(sameRows(rows,mappingBase)){
+      mappingStatus.textContent="映射清单没有变更。";
+      return;
+    }
+    mappingField.oninput();
+    const next=new Set(rows);
+    const added=rows.filter(row=>!previous.has(row));
+    const removed=mappingBase.filter(row=>!next.has(row));
+    const lines=["清单 "+mappingBase.length+" → "+rows.length+" 行。仅增量导入，移出清单不会停止监控。"];
+    if(added.length)lines.push("新增 "+added.length+" 行：\n"+added.join("\n"));
+    if(removed.length)lines.push("移出清单 "+removed.length+" 行：\n"+removed.join("\n"));
+    if(!added.length&&!removed.length)lines.push("调整顺序或去重后的清单：\n"+rows.join("\n"));
+    queueBatch({kind:"mapping",label:"高级导入 · 监控映射",base:mappingBase,lines,
+      request:{path:"/api/settings/update",payload:{steam_group_mapping:rows}}});
+  };
+
+  function updateInputHelp(){
+    byId("quick-help").textContent=inputMode.value==="lines"?
+      "每行一位玩家，空格分隔；账号和备注选填，# 开头的行忽略。新增关系时写入绑定，重复玩家以第一条为准。":
+      "仅填写玩家，多个用空格、逗号、分号或换行分隔。需要绑定账号和备注时请选择逐行导入。";
+    byId("delete-monitors").hidden=inputMode.value==="lines";
+  }
+  inputMode.onchange=updateInputHelp;
+  updateInputHelp();
+
+  function stageInput(remove){
+    if(!panel.isConnected||!allowIndependentAction())return;
+    const input=quickInput();
+    const rows=inputMode.value==="lines";
+    if(rows&&remove)return;
+    const selectedTargets=Array.from(selected.values(),g=>({id:g.id,session:g.session}));
+    const group_ids=selectedTargets.map(g=>g.session);
+    if(manual.value.trim()){
+      if(group_ids.length){toast("手动目标和已选群同时存在，请重新确定目标。","error");return}
+      group_ids.push(manual.value.trim());
+    }
+    // Keep original row positions for the API's line-numbered error messages.
+    const ids=rows?inputIds.value.split(/\r?\n/).filter(s=>s.trim()&&!s.trimStart().startsWith("#")):
+      [...new Set(inputIds.value.split(/[\s,，;；]+/).filter(Boolean))];
+    if(!group_ids.length||!ids.length){toast("请选择目标群并填写玩家。","error");return}
+    const text=rows?inputIds.value:ids.join("\n");
+    const label=remove?"按输入移除":rows?"逐行导入":"添加监控";
+    const lines=["目标群（按顺序）："+group_ids.join("、"),
+      remove?"删除主监控后由剩余分发群接管；无剩余群时停止监控并清理对应绑定。":
+        "按容量和现有监控分配主群与分发，已有关系跳过。"+(rows?"请核对每行的绑定账号与备注。":""),
+      (rows?"有效输入行":"玩家")+" "+ids.length+"：\n"+text];
+    const request=remove?{path:"/api/groups/delete-batch",payload:{group_ids,steamids:ids}}:
+      {path:"/api/groups/import-batch",payload:{group_ids,text}};
+    queueBatch({kind:remove?"remove":"import",label,input,targets:selectedTargets,lines,request});
+  }
+  byId("add-monitors").onclick=()=>stageInput(false);
+  byId("delete-monitors").onclick=()=>stageInput(true);
+
+  window.prepareGroupInput=async gid=>{
+    if(!panel.isConnected||!allowIndependentAction())return;
+    if(quickInput()&&manual.value.trim()!==gid){
+      if(!await pageConfirm("将输入目标切换为群 "+gid+"？已填写的玩家会保留。")||
+         !panel.isConnected||!allowIndependentAction())return;
+    }
+    manual.value=gid;
+    manual.oninput();
+    byId("quick-input").open=byId("manual-target").open=true;
+    byId("quick-input").scrollIntoView({block:"nearest"});
+    inputIds.focus();
+  };
+
+  window.stageGroupRemoval=(gid,sid)=>{
+    if(!panel.isConnected||!groups[gid]?.some(p=>String(p.sid)===sid))return;
+    stage([{sid,type:"remove",group:gid}]);
+    if(!groupBatch&&groupDraft.rows.has(sid))revealDraft();
+  };
+
+  function groupSnapshot(gid){
+    return Object.fromEntries(groups[gid].map(row=>String(row.sid)).sort().map(sid=>{
+      const p=players.get(sid);
+      return [sid,{primary:p.primary,routes:[...p.routes].sort()}];
+    }));
+  }
+  window.delGroup=gid=>{
+    if(!panel.isConnected||!allowIndependentAction()||!gids.includes(gid))return;
+    const snapshot=groupSnapshot(gid);
+    const lines=["整群删除 "+groupLabel(gid)+"，清理该群的会话、监控及分发设置，保留其他群订阅。",
+      "影响 "+Object.keys(snapshot).length+" 位玩家；有分发但无可用接替群时整批取消。"];
+    for(const [sid,{primary,routes}] of Object.entries(snapshot)){
+      const effect=primary!==gid?"移除此群分发":routes.length?"自动晋升，候选："+routes.join("、"):"停止监控";
+      lines.push(playerLabel(players.get(sid))+" → "+effect);
+    }
+    queueBatch({kind:"group",label:"整群删除",lines,
+      request:{path:"/api/groups/delete-group",payload:{group_id:gid,snapshot}}});
+  };
   let version=0;
   async function loadNames(refresh){
     const current=++version;
@@ -1474,72 +1487,129 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   renderList();if(sel)await renderDetail(sel);
   void loadNames(false);
 }
-async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=[],snapshot=null,filters={}){
-  const role=filters.role||"all";
-  const manual=document.getElementById("quick-group").value.trim();
-  if(!chosen&&!group_ids.length&&manual)group_ids.push(manual);
-  const input=document.getElementById("quick-ids");
-  const ids=chosen||[...new Set(input.value.split(/[\s,，;；]+/).filter(Boolean))];
-  const result=document.getElementById("quick-result");
-  if(!group_ids.length||!ids.length){result.textContent="请选择目标群并填写玩家";return}
-  const globalRemoval=snapshot&&role==="all";
-  if(remove){
-    const title=role!=="all"?
-      (role==="push"?"仅移除分发关系，主监控不变。":"仅移除主监控，剩余分发群将接管；无分发时停止监控并清理绑定。")+"确认操作？所选群："+group_ids.join("、")+"。玩家："+ids.join("、"):
-      globalRemoval?
-      "确认停止以下 "+ids.length+" 位玩家在所有群的监控？将移除主监控、全部分发关系和对应绑定。"+ids.map(sid=>sid+"（主群 "+(snapshot[sid].primary||"无")+"，分发群 "+(snapshot[sid].routes.join("、")||"无")+"）").join("；"):
-      "确认从 "+group_ids.length+" 个群移除 "+ids.length+" 个玩家的监控？目标："+group_ids.join("、")+"。玩家："+ids.join("、")+"。删除主监控后由剩余分发群接管；无剩余群时停止监控并清理对应绑定。";
-    if(!await pageConfirm(title)||!button.isConnected)return;
+
+function batchResult(batch,r){
+  if(batch.kind==="mapping")return r.warning||"已保存增量导入清单，移出清单的行不会删除现有监控。";
+  const lines=[];
+  if(batch.kind==="import"){
+    lines.push("目标群 "+batch.request.payload.group_ids.length+" 个 · 新增主监控 "+r.primary+
+      " 条 · 新增分发 "+r.push+" 条 · 已有跳过 "+r.skipped+" 条");
+    for(const [gid,c] of Object.entries(r.groups||{}))
+      lines.push("群 "+gid+"：主监控 +"+c.primary+"，分发 +"+c.push+"，跳过 "+c.skipped);
+    if(r.inactive?.length)lines.push("主监控未启动，请确认 API Key 或在群内执行 /steam on："+r.inactive.join("、"));
+    if(r.errors?.length){
+      if(r.imported)lines.push("部分成功。请只修正并重新输入失败项，不要重放整批。");
+      lines.push(...r.errors);
+    }
+  }else if(batch.kind==="remove"){
+    lines.push("删除 "+r.removed+" 条 · 跳过 "+r.skipped+" 条");
+    for(const [gid,c] of Object.entries(r.groups||{}))
+      lines.push("群 "+gid+"：删除 "+c.removed+"，跳过 "+c.skipped);
+  }else{
+    lines.push("已清理群 "+batch.request.payload.group_id);
   }
-  const controls=button.closest(".card").querySelectorAll("button,input,textarea,select");
-  const enabled=Array.from(controls).filter(el=>!el.disabled);
-  enabled.forEach(el=>el.disabled=true);
+  for(const [sid,gid] of Object.entries(r.promoted||{}))lines.push(sid+" → 新主监控群 "+gid);
+  return lines.join("\n");
+}
+
+// Reserve the same lock as the draft from the first prompt through read-back.
+// A dialog opened before a draft was staged is checked again on its submit path.
+async function independentGroupAction(prepare,onSaved){
+  const panel=document.getElementById("monitored-panel");
+  if(!panel||!allowIndependentAction())return;
+  groupCommit.busy=true;
   try{
-    if(remove){
-      const r=await API.post("/api/groups/delete-batch",{group_ids,steamids:ids,...(snapshot?{snapshot,role}:{})});
-      if(!r.ok)throw new Error(r.error||"删除失败");
-      const lines=[globalRemoval?"已停止 "+ids.length+" 位玩家的全部监控，移除 "+r.removed+" 条关系":"删除 "+r.removed+" 条 · 跳过 "+r.skipped+" 条"];
-      for(const [gid,c] of Object.entries(r.groups))lines.push("群 "+gid+"：删除 "+c.removed+(globalRemoval?"":"，跳过 "+c.skipped));
-      for(const [sid,gid] of Object.entries(r.promoted))lines.push(sid+" → 新主监控群 "+gid);
-      if(!button.isConnected)return;
-      if(r.removed)await renderGroups(chosen&&!globalRemoval?group_ids:[],[],filters);
-      document.getElementById("quick-result").textContent=lines.join("\n");
+    panel.repaintDraft();
+    const request=await prepare();
+    if(!request||!panel.isConnected)return;
+    const response=await postGroupChange(request,(error,status)=>{
+      if(Number(status??error?.status)===409)groupCommit.readRequired="conflict";
+      groupCommit.message=error?.error||error?.message||"操作失败";
+      toast(groupCommit.message,"error");
+    });
+    if(!response){
+      if(groupCommit.readRequired==="unknown")toast(groupCommit.message,"error");
       return;
     }
-    const payload={group_ids,text:ids.join("\n")};
-    if(chosen)payload.existing_only=true;
-    const r=await API.post("/api/groups/import-batch",payload);
-    if(!r.ok)throw new Error(r.error||"添加失败");
-    const summary="目标群 "+group_ids.length+" 个 · 新增主监控 "+r.primary+" 条 · 新增分发 "+r.push+" 条 · 已有跳过 "+r.skipped+" 条";
-    const details=Object.entries(r.groups||{}).map(([gid,c])=>"群 "+gid+"：主监控 +"+c.primary+"，分发 +"+c.push+"，跳过 "+c.skipped);
-    if(r.inactive?.length)details.push("主监控未启动，请确认 API Key 或在群内执行 /steam on："+r.inactive.join("、"));
-    if(!button.isConnected)return;
-    const filling=button.id==="fill-missing"||button.classList.contains("fill-player");
-    if(r.imported||filling)await renderGroups(restore,filters.playerChecks||[],filters);
-    if(filling)toast("补齐 "+r.push+" 条分发关系，已有跳过 "+r.skipped+" 条");
-    document.getElementById("quick-result").textContent=[summary,...details,...r.errors].join("\n");
-  }catch(e){result.textContent=e.message}finally{enabled.forEach(el=>el.disabled=false)}
+    groupCommit.readRequired="saved";
+    groupCommit.message="已保存，待刷新。";
+    if(!panel.isConnected)return;
+    onSaved(response);
+    await panel.readBack();
+  }catch(error){
+    toast(error.message,"error");
+  }finally{
+    groupCommit.busy=false;
+    document.getElementById("monitored-panel")?.repaintDraft?.();
+  }
+}
+
+window.addGroup=()=>independentGroupAction(async()=>{
+  const group_id=await pagePrompt("添加群聊","群号或官方群 OpenID");
+  if(group_id)return {path:"/api/groups/add-group",payload:{group_id}};
+},()=>toast("已添加"));
+
+window.showBindModal=sid=>{
+  if(!allowIndependentAction())return;
+  const modal=document.getElementById("bind-modal");
+  const qq=document.getElementById("bind-qq"),nick=document.getElementById("bind-nick");
+  qq.value=nick.value="";
+  document.getElementById("bind-confirm").onclick=()=>independentGroupAction(()=>{
+    if(!modal.isConnected)return;
+    if(!qq.value){toast("请输入QQ号或用户 OpenID","error");return}
+    return {path:"/api/bindings/add",payload:{qq:qq.value,steamid:sid,nickname:nick.value}};
+  },()=>{toast("绑定成功");modal.classList.remove("show")});
+  modal.classList.add("show");
 };
-window.addGroup=async()=>{const g=await pagePrompt("添加群聊","群号或官方群 OpenID");if(!g)return;const r=await API.post("/api/groups/add-group",{group_id:g});if(r.ok){toast("已添加");navigateTo("groups")}else toast(r.error||"失败","error")};
-window.delGroup=async gid=>{if(!await pageConfirm(`删除群 ${gid} 的所有监控？仍有分发群的玩家将自动转移主监控。`))return;const r=await API.post("/api/groups/delete-group",{group_id:gid});if(r.ok){toast("已删除");navigateTo("groups")}else toast(r.error||"失败","error")};
-window.showAddSIDModal=gid=>{document.getElementById("addsid-title").textContent=`向群 ${gid} 添加玩家`;document.getElementById("addsid-sid").value="";document.getElementById("addsid-qq").value="";document.getElementById("addsid-nick").value="";const btn=document.getElementById("addsid-confirm");const newBtn=btn.cloneNode(true);btn.parentNode.replaceChild(newBtn,btn);newBtn.onclick=async()=>{const s=document.getElementById("addsid-sid").value,q=document.getElementById("addsid-qq").value,n=document.getElementById("addsid-nick").value;if(!s){toast("请输入SteamID","error");return}const r=await API.post("/api/groups/add",{group_id:gid,steamid:s,qq:q,nickname:n});if(r.ok){toast("添加成功");document.getElementById("addsid-modal").classList.remove("show");navigateTo("groups")}else toast(r.error||"失败","error")};document.getElementById("addsid-modal").classList.add("show")};
-window.removeSteamID=async(gid,sid,name)=>{if(!await pageConfirm(`从群 ${gid} 删除 ${name}？`))return;const r=await API.post("/api/groups/delete",{group_id:gid,steamid:sid});if(r.ok){toast("已删除");navigateTo("groups")}else toast(r.error||"失败","error")};
-window.showBatchModal=gid=>{document.getElementById("batch-text").value="";document.getElementById("batch-result").innerHTML="";const textarea=document.getElementById("batch-text");textarea.dataset.gid=gid;document.getElementById("batch-modal").classList.add("show")};
-window.runBatch=async btn=>{const text=document.getElementById("batch-text").value;if(!text.trim())return;const gid=document.getElementById("batch-text").dataset.gid;btn.disabled=true;btn.textContent="导入中...";try{const r=await API.post("/api/groups/import-batch",{group_id:gid,text:text});const res=document.getElementById("batch-result");if(r.ok)res.innerHTML=`<span style="color:var(--accent-green)">✅ 已导入 ${r.imported} 条</span>${r.errors.length?`<br><span style="color:var(--accent-red)">${r.errors.map(escapeHtml).join('<br>')}</span>`:""}`;if(r.imported>0)navigateTo("groups")}catch(e){toast(e.message,"error")}finally{btn.disabled=false;btn.textContent="导入"}};
-window.showBindModal=sid=>{document.getElementById("bind-qq").value="";document.getElementById("bind-nick").value="";const btn=document.getElementById("bind-confirm");const newBtn=btn.cloneNode(true);btn.parentNode.replaceChild(newBtn,btn);newBtn.onclick=async()=>{const q=document.getElementById("bind-qq").value,n=document.getElementById("bind-nick").value;if(!q){toast("请输入QQ号或用户 OpenID","error");return}const r=await API.post("/api/bindings/add",{qq:q,steamid:sid,nickname:n});if(r.ok){toast("绑定成功");document.getElementById("bind-modal").classList.remove("show");navigateTo("groups")}else toast(r.error||"失败","error")};document.getElementById("bind-modal").classList.add("show")};
-window.unbindQQ=async(sid,qq)=>{if(!await pageConfirm(`解除 ${qq} 的绑定？`))return;const r=await API.post("/api/bindings/delete",{qq});if(r.ok){toast("已解绑");navigateTo("groups")}else toast(r.error||"失败","error")};
-window.editBindNick=async(sid,qq,oldNick)=>{const nick=await pagePrompt("修改备注",oldNick||"");if(nick===null)return;const r=await API.post("/api/bindings/update",{qq,nickname:nick});if(r.ok){toast("已更新");navigateTo("groups")}else toast(r.error||"失败","error")};
+window.unbindQQ=(sid,qq)=>independentGroupAction(async()=>{
+  if(await pageConfirm(`解除 ${qq} 的绑定？`))
+    return {path:"/api/bindings/delete",payload:{qq}};
+},()=>toast("已解绑"));
+window.editBindNick=(sid,qq,oldNick)=>independentGroupAction(async()=>{
+  const nickname=await pagePrompt("修改备注",oldNick||"");
+  if(nickname!==null)return {path:"/api/bindings/update",payload:{qq,nickname}};
+},()=>toast("已更新"));
 
 // ====== Push & Settings ======
 async function renderPush(){
   const d=await API.get("/api/push/settings");const c=document.getElementById("content");
   c.innerHTML=`<h2 class="page-title">每日推送设置</h2>
-    <div class="card mb-20"><div class="card-title">推送时间</div><div class="flex gap-8" style="align-items:center"><input id="push-hour" class="form-input" type="number" min="0" max="23" value="${d.rank_push_hour}" style="width:80px"><span>时</span><input id="push-min" class="form-input" type="number" min="0" max="59" value="${d.rank_push_minute}" style="width:80px"><span>分</span><button class="btn btn-primary" onclick="updPush()">保存</button></div></div>
+    <div class="card mb-20">
+      <div class="card-title">排行榜推送时间</div>
+      <div class="flex gap-8" style="align-items:center">
+        <input id="push-hour" aria-label="排行榜推送小时" class="form-input" type="number" min="0" max="23" step="1" value="${escapeAttr(d.rank_push_hour)}" style="width:80px"><span>时</span>
+        <input id="push-min" aria-label="排行榜推送分钟" class="form-input" type="number" min="0" max="59" step="1" value="${escapeAttr(d.rank_push_minute)}" style="width:80px"><span>分</span>
+        <button class="btn btn-primary" onclick="updPush()">保存</button>
+      </div>
+    </div>
     <div class="card mb-20"><div class="card-title">榜单内容范围</div><select id="push-rank-scope" class="form-input" onchange="setRankScope(this.value)" style="max-width:360px"><option value="group" ${d.rank_push_all?"":"selected"}>每个群独立统计本群玩家</option><option value="global" ${d.rank_push_all?"selected":""}>所有目标群共享全局榜单</option></select><p class="permission-help" style="margin-top:8px">默认使用分群榜单；只有显式选择全局模式时，目标群才会收到同一张总榜。</p></div>
     <div class="card"><div class="card-title">接收每日榜单的群聊</div><div id="push-group-list"></div></div>`;
   const allG=d.all_groups||[],pushG=d.rank_push_groups||[];
   document.getElementById("push-group-list").innerHTML=allG.map(gid=>`<div class="form-group" style="margin-bottom:8px"><label class="flex gap-8" style="align-items:center;cursor:pointer"><label class="toggle"><input type="checkbox" ${pushG.includes(gid)?"checked":""} onchange="togGroup(${jsArg(gid)},this.checked)"><span class="slider"></span></label><span>群${escapeHtml(gid)}</span></label></div>`).join("");
-  window.updPush=async()=>{const h=parseInt(document.getElementById("push-hour").value),m=parseInt(document.getElementById("push-min").value);await API.post("/api/push/update",{rank_push_hour:h,rank_push_minute:m});toast("已更新")};
+  const hour=document.getElementById("push-hour"),minute=document.getElementById("push-min");
+  let savingTime=false;
+  window.updPush=async()=>{
+    if(savingTime)return;
+    const h=hour.valueAsNumber,m=minute.valueAsNumber;
+    if(!Number.isInteger(h)||!Number.isInteger(m)||!hour.checkValidity()||!minute.checkValidity()){
+      toast("小时应为 0–23 的整数，分钟应为 0–59 的整数","error");return;
+    }
+    const patch={};
+    if(h!==d.rank_push_hour)patch.rank_push_hour=h;
+    if(m!==d.rank_push_minute)patch.rank_push_minute=m;
+    if(!Object.keys(patch).length){toast("没有改动");return}
+    savingTime=true;
+    try{
+      const result=await API.post("/api/push/update",patch);
+      if(!result.ok)throw new Error(result.error||"推送时间保存失败");
+      d.rank_push_hour=result.rank_push_hour??h;
+      d.rank_push_minute=result.rank_push_minute??m;
+      if(hour.valueAsNumber===h)hour.value=d.rank_push_hour;
+      if(minute.valueAsNumber===m)minute.value=d.rank_push_minute;
+      toast("已更新");
+    }catch(error){toast(error.message,"error")}
+    finally{savingTime=false}
+  };
   window.togGroup=async(gid,on)=>{await API.post(on?"/api/push/groups/add":"/api/push/groups/remove",{group_id:gid})};
   window.setRankScope=async scope=>{await API.post("/api/push/rank-scope",{scope});toast(scope==="group"?"已切换为每群独立榜单":"已切换为共享全局榜单")};
 }
@@ -1591,8 +1661,8 @@ const SL={
   owned_games_include_free:"游戏库包含免费游戏",
   owned_games_daily_budget:"游戏库每日API预算",
   owned_games_grace_days:"游戏库抖动抑制窗口（天）",
-enable_failure_blacklist:"成就连续失败自动拉黑",steam_api_key:"Steam Web API 密钥（多个逗号分隔，留空保留）",sgdb_api_key:"SteamGridDB API密钥",steam_api_base:"Steam Web API代理地址",steam_store_base:"Steam商店代理地址",sgdb_api_base:"SteamGridDB代理地址",fixed_poll_interval:"固定轮询间隔(秒)",smart_poll_intervals:"智能轮询间隔(分)",retry_times:"API重试次数",max_group_size:"单群最大监控人数",detailed_poll_log:"详细轮询日志",enable_achievement_poll:"成就轮询推送",enable_steam_style:"列表新版渲染风格",enable_game_start_notify:"游戏开始通知",enable_game_end_notify:"游戏结束通知",enable_network_fluctuation_notify:"网络波动通知",enable_user_online_notify:"用户上线通知",enable_user_offline_notify:"用户下线通知",notify_send_image:"通知发送图片",notify_send_text:"通知发送文本",notify_quiet_hours:"静默时段(起始,结束)",game_filter_mode:"游戏过滤模式",game_filter_ids:"游戏过滤游戏ID",rank_push_hour:"排行榜推送小时",rank_push_minute:"排行榜推送分钟",enable_proxy:"启用网络代理",proxy_url:"代理链接",cache_avatar_hours:"头像缓存时间(小时)",cache_avatar_frame_hours:"头像框缓存时间(小时)",enable_owned_games_notify:"游戏库新入库播报",owned_games_notify_style:"新入库播报样式",owned_games_auto_compact_threshold:"自动切换合并图的款数阈值",owned_games_compact_page_size:"简洁图片每页游戏数",owned_games_compact_max_pages:"简洁模式单轮最多页数",owned_games_compact_cover_concurrency:"简洁图片封面并发数",owned_games_max_per_notify:"单轮最多渲染卡片数(详细模式)",owned_games_ignore_appids:"游戏库忽略的AppID"};
-const SO=["itad_api_key","itad_api_base","price_currency","price_region","price_compare_regions","font_download_enabled","font_pack_url","font_download_timeout_sec","ssl_ca_file","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_include_free","owned_games_daily_budget","owned_games_grace_days","enable_failure_blacklist","steam_api_key","sgdb_api_key","steam_api_base","steam_store_base","sgdb_api_base","fixed_poll_interval","smart_poll_intervals","retry_times","max_group_size","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","enable_achievement_poll","enable_steam_style","notify_send_text","notify_send_image","notify_quiet_hours","detailed_poll_log","game_filter_mode","game_filter_ids","rank_push_hour","rank_push_minute","enable_proxy","proxy_url","cache_avatar_hours","cache_avatar_frame_hours","enable_owned_games_notify","owned_games_notify_style","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify","owned_games_ignore_appids"];
+enable_failure_blacklist:"成就连续失败自动拉黑",steam_api_key:"Steam Web API 密钥（多个逗号分隔，留空保留）",sgdb_api_key:"SteamGridDB API密钥",steam_api_base:"Steam Web API代理地址",steam_store_base:"Steam商店代理地址",sgdb_api_base:"SteamGridDB代理地址",fixed_poll_interval:"固定轮询间隔(秒)",smart_poll_intervals:"智能轮询间隔(分)",retry_times:"API重试次数",max_group_size:"单群最大监控人数",detailed_poll_log:"详细轮询日志",enable_achievement_poll:"成就轮询推送",enable_steam_style:"列表新版渲染风格",enable_game_start_notify:"游戏开始通知",enable_game_end_notify:"游戏结束通知",enable_network_fluctuation_notify:"网络波动通知",enable_user_online_notify:"用户上线通知",enable_user_offline_notify:"用户下线通知",notify_send_image:"通知发送图片",notify_send_text:"通知发送文本",notify_quiet_hours:"静默时段(起始,结束)",game_filter_mode:"游戏过滤模式",game_filter_ids:"游戏过滤游戏ID",enable_proxy:"启用网络代理",proxy_url:"代理链接",cache_avatar_hours:"头像缓存时间(小时)",cache_avatar_frame_hours:"头像框缓存时间(小时)",enable_owned_games_notify:"游戏库新入库播报",owned_games_notify_style:"新入库播报样式",owned_games_auto_compact_threshold:"自动切换合并图的款数阈值",owned_games_compact_page_size:"简洁图片每页游戏数",owned_games_compact_max_pages:"简洁模式单轮最多页数",owned_games_compact_cover_concurrency:"简洁图片封面并发数",owned_games_max_per_notify:"单轮最多渲染卡片数(详细模式)",owned_games_ignore_appids:"游戏库忽略的AppID"};
+const SO=["itad_api_key","itad_api_base","price_currency","price_region","price_compare_regions","font_download_enabled","font_pack_url","font_download_timeout_sec","ssl_ca_file","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_include_free","owned_games_daily_budget","owned_games_grace_days","enable_failure_blacklist","steam_api_key","sgdb_api_key","steam_api_base","steam_store_base","sgdb_api_base","fixed_poll_interval","smart_poll_intervals","retry_times","max_group_size","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","enable_achievement_poll","enable_steam_style","notify_send_text","notify_send_image","notify_quiet_hours","detailed_poll_log","game_filter_mode","game_filter_ids","enable_proxy","proxy_url","cache_avatar_hours","cache_avatar_frame_hours","enable_owned_games_notify","owned_games_notify_style","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify","owned_games_ignore_appids"];
 const BK=["enable_proxy","font_download_enabled","owned_games_include_free","enable_failure_blacklist","detailed_poll_log","enable_achievement_poll","enable_steam_style","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","notify_send_image","notify_send_text","enable_owned_games_notify"];
 const SELV={
   price_currency:["CNY", "JPY", "USD", "EUR", "GBP", "KRW", "RUB", "UAH", "TRY", "PLN", "BRL", "INR", "HKD", "TWD"].map(v=>({v,t:v})),
@@ -1647,12 +1717,13 @@ window.saveQQOfficial=async()=>{
   try{const result=await API.post("/api/qq-official/settings",payload);if(result.ok){toast("QQ 官方机器人配置已保存");await renderQQOfficial()}else toast(result.error||"保存失败","error")}catch(error){toast(error.message||"保存失败","error")}
 };
 window.resetQQOfficial=async()=>{if(!await pageConfirm("确认恢复 QQ 官方机器人默认配置？AppID、密钥和面板 ID 将被清空。"))return;try{const result=await API.post("/api/qq-official/settings/reset",{});if(result.ok){toast("已恢复默认配置");await renderQQOfficial()}else toast(result.error||"重置失败","error")}catch(error){toast(error.message||"重置失败","error")}};
-const IK=["font_download_timeout_sec","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_daily_budget","owned_games_grace_days","fixed_poll_interval","retry_times","max_group_size","cache_avatar_hours","cache_avatar_frame_hours","rank_push_hour","rank_push_minute","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify"];
+const IK=["font_download_timeout_sec","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_daily_budget","owned_games_grace_days","fixed_poll_interval","retry_times","max_group_size","cache_avatar_hours","cache_avatar_frame_hours","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify"];
 const SEK=["itad_api_key","steam_api_key","sgdb_api_key"];
 async function renderSettings(){
   const data=await API.get("/api/settings");const c=document.getElementById("content");
   let h='<h2 class="page-title">插件设置</h2><div class="card">';
-  h+='<button class="btn mb-12" onclick="renderSettings()">重新读取插件配置</button><div class="form-group"><label for="cfg-mapping">监控映射（每行 SteamID64|群号或完整会话，增量添加；删除请到群聊管理）</label><textarea class="form-input" id="cfg-mapping" rows="3">'+escapeHtml((data.steam_group_mapping||[]).join("\n"))+'</textarea></div>';
+  h+='<button class="btn mb-12" onclick="renderSettings()">重新读取插件配置</button>';
+  h+='<p class="form-help">排行榜推送时间请在「每日推送」中设置。</p>';
   for(const k of SO){const l=SL[k]||k;
     if(SEK.includes(k))h+=`<div class="form-group"><label class="form-label">${l}</label><input id="cfg-${k}" class="form-input" type="password"></div>`;
     else if(SELV[k]){h+=`<div class="form-group"><label class="form-label">${l}</label><select id="cfg-${k}" class="form-input">${SELV[k].map(o=>`<option value="${escapeAttr(o.v)}" ${String(data[k])===String(o.v)?"selected":""}>${escapeHtml(o.t)}</option>`).join("")}</select></div>`}
@@ -1682,8 +1753,6 @@ async function renderSettings(){
       const value=document.getElementById("cfg-"+key).value;
       if(value!==data[key])patch[key]=value;
     });
-    const rows=document.getElementById("cfg-mapping").value.split("\n").map(x=>x.trim()).filter(Boolean);
-    if(JSON.stringify(rows)!==JSON.stringify(data.steam_group_mapping||[]))patch.steam_group_mapping=rows;
     if(!Object.keys(patch).length){toast("没有改动");return}
     try{
       const result=await API.post("/api/settings/update",patch);

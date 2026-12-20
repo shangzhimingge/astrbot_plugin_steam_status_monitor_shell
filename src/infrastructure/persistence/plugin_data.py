@@ -4,6 +4,7 @@ import os
 import time
 
 from ...shared.logging import logger
+from .monitor_write import MonitorWriteError, recover_monitor_files, save_monitor_json
 from ...shared.utils.notify_session import (
     build_group_notify_session,
     is_sendable_group_session,
@@ -94,11 +95,7 @@ class PersistenceMixin:
                 start_all=legacy_start_play_times,
                 last_all=self.group_last_states,
             )
-            try:
-                with open(session_path, "w", encoding="utf-8") as f:
-                    json.dump(self.session_service.dump(), f, ensure_ascii=False)
-            except Exception as e:
-                logger.warning(f"保存首次迁移的 playing_sessions 失败: {e}")
+            save_monitor_json(self, "playing_sessions.json", self.session_service.dump())
         # 在线起始时间（presence）：离线推送"本次在线"时长的数据源，跨重启保持计时
         online_since = self._load_plain_json("presence_online_since.json")
         self._presence_online_since = (
@@ -128,10 +125,13 @@ class PersistenceMixin:
     def _save_plain_json(self, filename, data):
         """保存 data 目录下的全局 JSON 文件。"""
         try:
-            with open(os.path.join(self.data_dir, filename), "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-        except Exception as e:
-            logger.warning(f"保存 {filename} 失败: {e}")
+            save_monitor_json(self, filename, data)
+        except MonitorWriteError as exc:
+            if getattr(self, "_monitor_batch", None) is not None:
+                raise
+            # Periodic saves remain best-effort and retry on the next flush.
+            self._data_dirty = True
+            logger.warning(f"保存 {filename} 失败: {exc}")
 
     def _save_presence_state(self):
         """立即写入 presence 两个小文件；不经过 300 秒节流。"""
@@ -152,41 +152,34 @@ class PersistenceMixin:
         if not force and (time.time() - self._last_save_time) < getattr(self, '_save_interval', 300):
             self._data_dirty = True
             return
-        self._data_dirty = False
-        self._last_save_time = time.time()
-        for group_id in self.group_steam_ids:
-            try:
-                path = self._get_group_data_path(group_id, "states")
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(self.group_last_states.get(group_id, {}), f, ensure_ascii=False)
-            except Exception as e:
-                logger.warning(f"保存 group_last_states 失败: {e} (group_id={group_id})")
-            try:
-                path = self._get_group_data_path(group_id, "last_quit_times")
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(self.group_last_quit_times.get(group_id, {}), f, ensure_ascii=False)
-            except Exception as e:
-                logger.warning(f"保存 group_last_quit_times 失败: {e} (group_id={group_id})")
-            try:
-                path = self._get_group_data_path(group_id, "pending_logs")
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(self.group_pending_logs.get(group_id, {}), f, ensure_ascii=False)
-            except Exception as e:
-                logger.warning(f"保存 group_pending_logs 失败: {e} (group_id={group_id})")
-            try:
-                path = self._get_group_data_path(group_id, "recent_games")
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(self.group_recent_games.get(group_id, []), f, ensure_ascii=False)
-            except Exception as e:
-                logger.warning(f"保存 group_recent_games 失败: {e} (group_id={group_id})")
+        batch = getattr(self, "_monitor_batch", None)
+        if batch is None:
+            self._data_dirty = False
+            self._last_save_time = time.time()
+        # A deleted group can be added back later. Clear its previous state
+        # in the same commit so it cannot revive an already migrated session.
+        retired = batch.initial_groups - self.group_steam_ids.keys() if batch else set()
+        for gid in (*self.group_steam_ids, *sorted(retired)):
+            for key, values, default in (
+                ("states", self.group_last_states, {}),
+                ("last_quit_times", self.group_last_quit_times, {}),
+                ("pending_logs", self.group_pending_logs, {}),
+                ("recent_games", self.group_recent_games, []),
+            ):
+                if gid in retired and not os.path.exists(self._get_group_data_path(gid, key)):
+                    continue
+                self._save_plain_json(f"group_{gid}_{key}.json", default if gid in retired else values.get(gid, default))
         try:
-            path = os.path.join(self.data_dir, "playing_sessions.json")
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self.session_service.dump(), f, ensure_ascii=False)
-        except Exception as e:
-            logger.warning(f"保存 playing_sessions 失败: {e}")
-        # 保存在线起始时间与下线防抖待定（全局，按 sid；presence 推送的数据源）
+            self._save_plain_json("playing_sessions.json", self.session_service.dump())
+        except Exception as exc:
+            if batch is not None:
+                raise
+            self._data_dirty = True
+            logger.warning(f"保存 playing_sessions 失败: {type(exc).__name__}")
         self._save_presence_state()
+        if batch is not None:
+            # History is unrelated to monitor edits; leave its periodic flush scheduled.
+            return
         # 保存游玩时长记录（全局，不分群）
         try:
             self._save_play_records()
@@ -213,14 +206,8 @@ class PersistenceMixin:
         self._sanitize_notify_sessions()
 
     def _save_notify_session(self):
-        if hasattr(self, 'notify_sessions'):
-            path = os.path.join(self.data_dir, "notify_sessions.json")
-            try:
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(self.notify_sessions, f, ensure_ascii=False)
-                logger.info(f"[SteamStatusMonitor] 已保存 notify_sessions: {self.notify_sessions}")
-            except Exception as e:
-                logger.warning(f"保存 notify_sessions 失败: {e}")
+        if hasattr(self, "notify_sessions"):
+            save_monitor_json(self, "notify_sessions.json", self.notify_sessions)
 
     def _record_platform_id(self, event):
         """从消息事件中提取并缓存平台ID，用于WebUI自动构造通知目标"""
@@ -281,6 +268,7 @@ class PersistenceMixin:
 
     def _load_group_steam_ids(self):
         """从 steam_groups.json 加载所有群的 SteamID 列表"""
+        recover_monitor_files(self.data_dir)
         path = os.path.join(self.data_dir, "steam_groups.json")
         groups = {}
         if os.path.exists(path):
@@ -294,15 +282,7 @@ class PersistenceMixin:
         self._sanitize_group_steam_ids()
 
     def _save_group_steam_ids(self):
-        """保存所有群的 SteamID 列表到 steam_groups.json"""
-        path = os.path.join(self.data_dir, "steam_groups.json")
-        groups = self.monitor_state.group_steam_ids
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(groups, f, ensure_ascii=False, indent=2)
-            logger.info(f"[SteamStatusMonitor] 已保存 steam_groups.json: {groups}")
-        except Exception as e:
-            logger.warning(f"保存 steam_groups.json 失败: {e}")
+        save_monitor_json(self, "steam_groups.json", self.monitor_state.group_steam_ids)
 
     def _get_push_groups_path(self):
         """获取 push_groups.json 文件路径"""
@@ -321,13 +301,7 @@ class PersistenceMixin:
             self.push_groups = {}
 
     def _save_push_groups(self):
-        """保存 SteamID -> 群号列表 的推送映射"""
-        path = self._get_push_groups_path()
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self.push_groups, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            logger.warning(f"保存 push_groups.json 失败: {e}")
+        save_monitor_json(self, "push_groups.json", self.push_groups)
 
     def _get_group_switches_path(self):
         return os.path.join(self.data_dir, "group_switches.json")
@@ -357,7 +331,6 @@ class PersistenceMixin:
         self.group_achievement_enabled = achievement
 
     def _save_group_switches(self):
-        path = self._get_group_switches_path()
         payload = {
             "monitor": {
                 str(gid): bool(enabled)
@@ -370,11 +343,7 @@ class PersistenceMixin:
                 if is_valid_group_id(gid)
             },
         }
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            logger.warning(f"保存 group_switches.json 失败: {e}")
+        save_monitor_json(self, "group_switches.json", payload)
 
     # ========== 排行榜功能：游玩时长记录持久化 ==========
 
@@ -492,13 +461,7 @@ class PersistenceMixin:
             self._bind_data = {}
 
     def _save_bind_data(self):
-        """保存QQ-SteamID绑定数据"""
-        path = os.path.join(self.data_dir, "bind_data.json")
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self._bind_data, f, ensure_ascii=False)
-        except Exception as e:
-            logger.warning(f"保存 bind_data.json 失败: {e}")
+        save_monitor_json(self, "bind_data.json", self._bind_data)
 
     def _resolve_bind_name(self, sid, steam_name=None):
         """根据绑定表返回显示名：自定义备注 > QQ昵称 > Steam原始名"""

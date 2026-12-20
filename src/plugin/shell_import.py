@@ -3,6 +3,7 @@ import json
 import re
 from pathlib import Path
 
+from ..infrastructure.persistence.monitor_write import monitor_batch, save_monitor_json
 from ..shared.logging import logger
 from ..shared.utils.notify_session import (
     extract_group_session_id, is_sendable_group_session, is_valid_group_id,
@@ -121,45 +122,60 @@ def prepare(config, directory):
     return rows
 
 
-def import_rows(plugin, legacy=()):
-    dest = Path(plugin.data_dir)
-    snapshot = dest / ".shell_mapping.json"
-    previous = set(read(snapshot).get("rows", []))
-    configured = plugin.config.get("steam_group_mapping") or []
-    done = []
-    checked = []
-    complete = True
-    for row in [*legacy, *configured]:
-        if row in previous and row not in legacy:
-            done.append(row)
-            continue
-        try:
-            sid, gid, session = mapping(row)
-        except ValueError as exc:
-            logger.warning(f"[Shell] 跳过无效映射：{exc}")
-            continue
-        result = plugin.monitor_admin.add_player(gid, sid)
-        if not result.changed and result.message not in ("already exists", "already push group"):
-            logger.warning(f"[Shell] 群 {gid} 导入失败: {result.message}，调整群容量后重载")
-            complete = False
-            continue
-        if session and gid not in plugin.notify_sessions:
-            plugin.notify_sessions[gid] = session
-            plugin._save_notify_session()
-        checked.append((sid, gid, session))
-        if row in configured:
-            done.append(row)
+def _stage_progress(plugin, batch, checked, progress):
+    # Runs after the relation savers, before the batch commits any files.
+    def pending(name):
+        return batch.files[name] if name in batch.files else read(Path(plugin.data_dir) / name)
+
     if checked:
-        groups = read(dest / "steam_groups.json")
-        push = read(dest / "push_groups.json")
-        sessions = read(dest / "notify_sessions.json")
+        groups = pending("steam_groups.json")
+        push = pending("push_groups.json")
+        sessions = pending("notify_sessions.json")
         for sid, gid, session in checked:
             if sid not in groups.get(gid, []) and gid not in push.get(sid, []):
                 return False
             if session and gid not in sessions:
                 return False
-    if legacy and complete:
+    save_monitor_json(plugin, ".shell_mapping.json", progress)
+
+
+def import_rows(plugin, legacy=()):
+    dest = Path(plugin.data_dir)
+    snapshot = read(dest / ".shell_mapping.json")
+    previous = set(snapshot.get("rows", []))
+    imported = set(snapshot.get("legacy_rows", []))
+    configured = plugin.config.get("steam_group_mapping") or []
+
+    # Only configured rows can be reset by removing them from the settings.
+    # A settings-only save must never forget a partially completed migration.
+    done = previous.intersection(configured)
+    legacy_done = imported | previous.intersection(legacy)
+    pending = dict.fromkeys(row for row in legacy if row not in legacy_done)
+    pending.update(dict.fromkeys(row for row in configured if row not in done))
+    if pending or done != previous or legacy_done != imported:
+        checked = {}
+        with monitor_batch(plugin) as batch:
+            for row in pending:
+                try:
+                    sid, gid, session = mapping(row)
+                except ValueError as exc:
+                    logger.warning(f"[Shell] 跳过无效映射：{exc}")
+                    continue
+                result = plugin.monitor_admin.add_player(gid, sid)
+                if not result.changed and result.message not in ("already exists", "already push group"):
+                    logger.warning(f"[Shell] 群 {gid} 导入失败: {result.message}，调整群容量后重载")
+                    continue
+                if session and gid not in plugin.notify_sessions:
+                    plugin.notify_sessions[gid] = session
+                    batch.save(plugin._save_notify_session)
+                checked[row] = sid, gid, session
+            legacy_done.update(checked.keys() & set(legacy))
+            done.update(checked.keys() & set(configured))
+            if done != previous or legacy_done != imported:
+                progress = {"rows": sorted(done), "legacy_rows": sorted(legacy_done)}
+                batch.save(_stage_progress, plugin=plugin, batch=batch, checked=checked.values(), progress=progress)
+
+    legacy_complete = legacy_done.issuperset(legacy)
+    if legacy and legacy_complete:
         (dest / ".shell_data_done").touch()
-    if set(done) != previous:
-        write(snapshot, {"rows": done})
-    return complete
+    return legacy_complete and done.issuperset(configured)

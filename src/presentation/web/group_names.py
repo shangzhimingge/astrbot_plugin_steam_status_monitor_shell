@@ -2,6 +2,7 @@
 import asyncio
 import inspect
 
+from ...application.services.monitor_groups import MonitorGroups
 from ...shared.utils.notify_session import (
     build_group_notify_session, extract_group_session_id, is_valid_group_id,
 )
@@ -13,7 +14,8 @@ def _platform(plugin, session):
     context = plugin.context
     platform_id = session.partition(":")[0]
     if platform_id:
-        bound = context.get_platform_inst(platform_id)
+        lookup = getattr(context, "get_platform_inst", None)
+        bound = lookup(platform_id) if callable(lookup) else None
         if bound is not None:
             return bound
     # Without a binding never guess between different accounts.
@@ -22,7 +24,7 @@ def _platform(plugin, session):
     if platform_id:
         # Older Shell bindings sometimes store the adapter type instead of its instance ID.
         candidates = [p for p in candidates if callable(getattr(p, "meta", None))
-                      and getattr(p.meta(), "name", None) == platform_id]
+                      and platform_id in (getattr(p.meta(), "id", None), getattr(p.meta(), "name", None))]
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -56,7 +58,9 @@ async def _lookup(platform, gid, session, refresh):
     return name.strip() if isinstance(name, str) else None
 
 
-async def resolve_names(plugin, refresh=False, known=None):
+async def resolve_names(plugin, refresh=False, known=None, *, visible=None):
+    if visible is None:
+        visible = MonitorGroups(plugin).members
     sessions = getattr(plugin, "notify_sessions", {}) or {}
     names = dict(known or {})
     limit = asyncio.Semaphore(4)
@@ -74,7 +78,7 @@ async def resolve_names(plugin, refresh=False, known=None):
         except Exception as exc:
             logger.debug(f"群 {gid} 名称查询失败：{type(exc).__name__}")
 
-    tasks = [asyncio.create_task(resolve(str(gid))) for gid in plugin.group_steam_ids if gid not in names]
+    tasks = [asyncio.create_task(resolve(gid)) for gid in visible if gid not in names]
     if tasks:
         try:
             await asyncio.wait(tasks, timeout=6)
@@ -103,17 +107,27 @@ async def _joined(platform, refresh):
     if inspect.isawaitable(result):
         result = await result
     if isinstance(result, dict):
+        if result.get("status") == "failed" or result.get("retcode", 0) not in (0, "0"):
+            return None
         result = result.get("data")
     return result if isinstance(result, (list, tuple)) else None
 
 
-async def group_directory(plugin, refresh=False, *, platform_id=None, include_names=True):
+async def promotion_membership(plugin):
+    """A missing account means unknown membership, not an empty directory."""
+    membership = {}
+    await group_directory(plugin, refresh=True, include_names=False, membership=membership)
+    return membership
+
+
+async def group_directory(plugin, refresh=False, *, platform_id=None, include_names=True, membership=None):
     """Read-only directory: never add groups or change bindings during discovery."""
-    manager = getattr(plugin.context, "platform_manager", None)
+    manager = getattr(getattr(plugin, "context", None), "platform_manager", None)
     platforms = list(getattr(manager, "platform_insts", ()) or ())
     sessions = getattr(plugin, "notify_sessions", {}) or {}
     joined = {}
     known = {}
+    visible = MonitorGroups(plugin).members if include_names else {}
 
     async def collect(platform):
         try:
@@ -123,13 +137,17 @@ async def group_directory(plugin, refresh=False, *, platform_id=None, include_na
             groups = await asyncio.wait_for(_joined(platform, refresh), 4)
             if groups is None:
                 return False
+            ids = set()
+            complete = True
             for group in groups:
                 def field(key):
                     return group.get(key) if isinstance(group, dict) else getattr(group, key, None)
 
                 gid = str(field("group_id") or "").strip()
                 if not is_valid_group_id(gid):
+                    complete = False
                     continue
+                ids.add(gid)
                 name = str(field("group_name") or "").strip()
                 bound = sessions.get(gid, "")
                 session = build_group_notify_session(pid, gid)
@@ -139,16 +157,20 @@ async def group_directory(plugin, refresh=False, *, platform_id=None, include_na
                         session = bound
                     else:
                         conflict = True
-                if name and not conflict and gid in plugin.group_steam_ids and (bound or len(platforms) == 1):
+                if name and not conflict and gid in visible and (bound or len(platforms) == 1):
                     known[gid] = name
                 joined[pid, gid] = {"id": gid, "name": name, "platform": pid,
                                     "session": session, "conflict": conflict}
+            if membership is not None and complete:
+                membership[pid] = ids
             return True
         except Exception as exc:
             logger.debug(f"平台群列表查询失败：{type(exc).__name__}")
             return False
 
     results = await asyncio.gather(*(collect(platform) for platform in platforms))
-    names = await resolve_names(plugin, refresh, known) if include_names and platform_id is None else known
+    names = known
+    if include_names and platform_id is None:
+        names = await resolve_names(plugin, refresh, known, visible=visible)
     return {"group_names": names, "joined_groups": list(joined.values()),
             "platform_count": len(results), "available_count": sum(results)}

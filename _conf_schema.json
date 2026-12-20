@@ -7,7 +7,7 @@
   "steam_group_mapping": {
     "description": "批量添加监控（增量导入，删除请到群聊管理）",
     "type": "list",
-    "hint": "每行 SteamID64|群号 或 SteamID64|平台:GroupMessage:会话ID；重载后应用。",
+    "hint": "每行 SteamID64|群号 或 SteamID64|平台:GroupMessage:会话ID。修改此配置后重载导入；也可在群聊管理 → 高级导入中提交并立即尝试导入。删行不会停止监控。",
     "default": []
   },
   "enable_failure_blacklist": {
@@ -305,15 +305,15 @@
     "default": ""
   },
   "rank_push_hour": {
-    "description": "每日排行榜推送时间-小时（24小时制）-修改后重启AstrBot生效",
+    "description": "每日排行榜推送时间-小时（24小时制）",
     "type": "int",
-    "hint": "每日自动推送排行榜的小时数，默认8（即8:30推送）",
+    "hint": "取值为 0–23 的整数，默认 8。通过插件页面或 /steam set 保存后立即生效。",
     "default": 8
   },
   "rank_push_minute": {
-    "description": "每日排行榜推送时间-分钟 -修改后重启AstrBot生效",
+    "description": "每日排行榜推送时间-分钟",
     "type": "int",
-    "hint": "每日自动推送排行榜的分钟数，默认30（即8:30推送）",
+    "hint": "取值为 0–59 的整数，默认 30。通过插件页面或 /steam set 保存后立即生效。",
     "default": 30
   },
   "enable_owned_games_notify": {

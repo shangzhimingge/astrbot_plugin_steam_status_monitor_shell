@@ -8,6 +8,49 @@ from ..shared.network import configure_tls
 from ..shared.paths import CONFIG_PATH
 
 
+RANK_PUSH_LIMITS = {"rank_push_hour": 23, "rank_push_minute": 59}
+
+
+def rank_push_patch(data):
+    """Validate only supplied time fields; never fill a patch from stale runtime values."""
+    patch = {}
+    for key, maximum in RANK_PUSH_LIMITS.items():
+        if key not in data:
+            continue
+        value = data[key]
+        if isinstance(value, str) and value.strip().isdecimal():
+            value = int(value.strip())
+        if type(value) is not int or not 0 <= value <= maximum:
+            raise ValueError(f"{key} 必须是 0–{maximum} 之间的整数")
+        patch[key] = value
+    return patch
+
+
+def _sync_rank_push_time(plugin):
+    plugin.rank_push_hour = plugin.config.get("rank_push_hour", 8)
+    plugin.rank_push_minute = plugin.config.get("rank_push_minute", 30)
+
+
+class ConfigSaveError(Exception):
+    """A rejected save must not publish a new schedule to the poller."""
+
+
+def save_settings_patch(plugin, updates):
+    """Commit validated settings once, then publish the saved time pair."""
+    config = plugin.config
+    before = dict(config)
+    try:
+        config.update(updates)
+        if hasattr(config, "save_config") and config.save_config() is False:
+            raise OSError("save_config returned False")
+    except Exception as exc:
+        config.clear()
+        config.update(before)
+        raise ConfigSaveError("插件配置保存失败，请检查文件权限") from exc
+    if RANK_PUSH_LIMITS.keys() & updates.keys():
+        _sync_rank_push_time(plugin)
+
+
 def load_config_dict(config=None):
     """读 AstrBot 配置；空则回退本地 config.json。"""
     if config:
@@ -117,8 +160,7 @@ def apply_runtime_config(plugin, config=None):
     )
     config["smart_poll_intervals"] = ",".join(str(x) for x in plugin.smart_poll_intervals)
     plugin.max_achievement_notifications = config.get("max_achievement_notifications", 5)
-    plugin.rank_push_hour = config.get("rank_push_hour", 8)
-    plugin.rank_push_minute = config.get("rank_push_minute", 30)
+    _sync_rank_push_time(plugin)
     # 静默时段：旧配置缺键时补默认值，保证闸门与 WebUI 读到一致的字符串
     config.setdefault("notify_quiet_hours", "0,0")
     ensure_socks_support(plugin.proxy)
@@ -156,6 +198,13 @@ _TRUE_WORDS = {"1", "true", "on", "yes", "开启", "启用"}
 
 def apply_hot_update(plugin, key, value):
     """/steam set 热更新：改 config 并同步已暴露的运行时属性。"""
+    if key in RANK_PUSH_LIMITS:
+        try:
+            patch = rank_push_patch({key: value})
+            save_settings_patch(plugin, patch)
+        except (ValueError, ConfigSaveError) as exc:
+            return False, str(exc)
+        return True, f"已设置 {key} = {patch[key]}"
     if key not in plugin.config and key not in OWNED_GAMES_HOT_KEYS:
         return False, f"无效参数: {key}"
     if key == "steam_group_mapping":

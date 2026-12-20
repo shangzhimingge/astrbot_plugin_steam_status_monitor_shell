@@ -17,10 +17,14 @@ from .qqofficial_settings import (
 )
 from .response_cache import AsyncTTLCache
 from ...application.services.monitor_admin import MonitorAdminService
+from ...application.services.monitor_groups import MonitorGroups
+from ...infrastructure.persistence.monitor_write import MonitorWriteError, monitor_batch
+from ...plugin.runtime_config import ConfigSaveError, rank_push_patch, save_settings_patch, sync_keys
 from ...shared.network import configure_tls, httpx_client_kwargs
 from ...shared.logging import logger
 from ...shared.paths import PROJECT_ROOT
 from ...shared.utils.notify_session import is_valid_group_id
+from .group_names import promotion_membership
 from .statistics import (
     MAX_PROFILE_DAYS,
     build_active_profile,
@@ -56,7 +60,7 @@ WEB_INT_RANGES = {
 }
 
 
-def _get_player_display_name(p, sid):
+def _get_player_display_name(p, sid, *, primary_state=None):
     """获取玩家显示名：绑定备注 > Steam昵称 > SteamID"""
     # 1) 从绑定表查
     bind_data = getattr(p, "_bind_data", {}) or {}
@@ -66,6 +70,8 @@ def _get_player_display_name(p, sid):
             if nick and nick != "*":
                 return nick
             break
+    if primary_state is not None:
+        return primary_state.get("name") or primary_state.get("personaname") or str(sid)
     # 2) 从 last_states 查 Steam 用户名
     for gid_states in (getattr(p, "group_last_states", {}) or {}).values():
         state = gid_states.get(str(sid), {})
@@ -151,6 +157,25 @@ def safe_api(handler):
             return error_response(str(e), status_code=500)
 
     return wrapper
+
+
+def _report_write_failure(handler):
+    @wraps(handler)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await handler(*args, **kwargs)
+        except MonitorWriteError as exc:
+            return _monitor_error(str(exc), status_code=500)
+
+    return wrapper
+
+
+def _monitor_error(message, status_code=409):
+    # Keep the AstrBot error envelope and the monitor page's "error" field.
+    return json_response(
+        {"status": "error", "message": message, "data": None, "ok": False, "error": message},
+        status_code=status_code,
+    )
 
 
 def _resume_web_groups(plugin):
@@ -530,8 +555,7 @@ class WebAdminAPI:
             period = 30
         period = max(1, min(period, 366))
         group_id = str(request.query.get("group_id", "")).strip()
-        groups = getattr(self.plugin, "group_steam_ids", {}) or {}
-        if group_id and group_id not in groups:
+        if group_id and group_id not in MonitorGroups(self.plugin).members:
             return error_response("群组不存在", status_code=404)
         now = datetime.now()
         return await self._cached_response(
@@ -551,8 +575,7 @@ class WebAdminAPI:
         period = max(1, min(period, 366))
         effective_days = min(period, MAX_PROFILE_DAYS)
         group_id = str(request.query.get("group_id", "")).strip()
-        groups = getattr(self.plugin, "group_steam_ids", {}) or {}
-        if group_id and group_id not in groups:
+        if group_id and group_id not in MonitorGroups(self.plugin).members:
             return error_response("群组不存在", status_code=404)
         now = datetime.now()
         return await self._cached_response(
@@ -698,12 +721,13 @@ class WebAdminAPI:
         if refresh:
             self._response_cache.invalidate("group_names")
         sessions = getattr(self.plugin, "notify_sessions", {}) or {}
-        routes = tuple((gid, sessions.get(gid)) for gid in self.plugin.group_steam_ids)
+        routes = tuple((gid, sessions.get(gid)) for gid in MonitorGroups(self.plugin).members)
         directory = await self._response_cache.get_or_create(
             ("group_names", routes), 60, lambda: group_directory(self.plugin, refresh)
         )
         return json_response(directory)
 
+    @_report_write_failure
     async def _api_groups_add(self, request):
         p = self.plugin
         try:
@@ -726,18 +750,20 @@ class WebAdminAPI:
                 status_code=400,
             )
         sid = resolved
-        result = self.admin.add_player(gid, sid)
-        if not result.changed:
-            if result.message in {"already exists", "already push group"}:
-                return json_response({"ok": True, "message": result.message})
-            return json_response({"error": result.message}, status_code=400)
-        qq = str(data.get("qq", "")).strip()
-        if qq:
-            nick = str(data.get("nickname", "")).strip()
-            self.admin.set_binding(qq, sid, nick or "*")
+        with monitor_batch(p):
+            result = self.admin.add_player(gid, sid)
+            if not result.changed:
+                if result.message in {"already exists", "already push group"}:
+                    return json_response({"ok": True, "message": result.message})
+                return json_response({"error": result.message}, status_code=400)
+            qq = str(data.get("qq", "")).strip()
+            if qq:
+                nick = str(data.get("nickname", "")).strip()
+                self.admin.set_binding(qq, sid, nick or "*")
         self._invalidate_statistics_cache()
         return json_response({"ok": True, "message": result.message})
 
+    @_report_write_failure
     async def _api_groups_edit_routes(self, request):
         from .group_names import group_directory
 
@@ -783,6 +809,7 @@ class WebAdminAPI:
             self._invalidate_statistics_cache()
         return json_response({"ok": True, "added": added, "removed": removed})
 
+    @_report_write_failure
     async def _api_groups_promote(self, request):
         try:
             data = await request.json()
@@ -802,24 +829,36 @@ class WebAdminAPI:
         if not isinstance(keep_old, bool):
             return error_response("保留原主群选项必须为布尔值", status_code=400)
         session = None
+        membership = {}
         if "platform" in data:
             from .group_names import group_directory
 
             platform = data["platform"]
             if not isinstance(platform, str) or not platform.strip():
                 return error_response("请选择机器人平台", status_code=400)
-            directory = await group_directory(self.plugin, refresh=True, platform_id=platform)
+            directory = await group_directory(
+                self.plugin, refresh=True, platform_id=platform, membership=membership
+            )
             match = next((g for g in directory["joined_groups"]
                           if g["id"] == target and g["platform"] == platform), None)
-            if not match or match["conflict"]:
-                return error_response("目标群不可用或会话冲突，请刷新机器人群列表。本批未切换。", status_code=409)
-            session = match["session"]
+            if match and not match["conflict"]:
+                session = match["session"]
+            else:
+                # Without a directory, only an existing route on this account
+                # may be promoted. Never manufacture a session for a new group.
+                bound = self.plugin.notify_sessions.get(target) or ""
+                if match or platform in membership or bound.partition(":")[0] != platform:
+                    return _monitor_error("目标群不可用或会话冲突，请刷新机器人群列表。本批未切换。")
+        else:
+            membership = await promotion_membership(self.plugin)
         added = sum(old != target and target not in self.plugin.push_groups.get(sid, ())
                     for sid, old in expected.items())
         try:
-            changed = self.admin.promote_players(target, expected, target_session=session, keep_old=keep_old)
+            changed = self.admin.promote_players(
+                target, expected, target_session=session, keep_old=keep_old, membership=membership
+            )
         except ValueError as exc:
-            return error_response(str(exc) + "。本批未切换。", status_code=409)
+            return _monitor_error(f"{exc}。本批未切换。")
         if changed:
             self._invalidate_statistics_cache()
         return json_response({"ok": True, "target": target, "changed": changed, "added": added, "keep_old": keep_old,
@@ -830,6 +869,7 @@ class WebAdminAPI:
         # silently discard the additions that will take over a primary.
         return await self._api_groups_delete_batch(request, mixed=True)
 
+    @_report_write_failure
     async def _api_groups_delete_batch(self, request, *, mixed=False):
         from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session
         try:
@@ -862,6 +902,7 @@ class WebAdminAPI:
 
         additions = {}
         new_sessions = {}
+        membership = {}
         adding = {sid: set() for sid in players}
         if mixed:
             from .group_names import group_directory
@@ -878,7 +919,9 @@ class WebAdminAPI:
                 for sid in item["players"]:
                     adding[sid].add(gid)
                 additions[gid] = {"enabled": True, "add_only": item["players"]}
-            directory = await group_directory(self.plugin, refresh=True, include_names=False)
+            directory = await group_directory(
+                self.plugin, refresh=True, include_names=False, membership=membership
+            )
             for group in directory["joined_groups"]:
                 gid = group["id"]
                 if gid in raw_add and not group["conflict"] and raw_add[gid]["platform"] == group["platform"]:
@@ -887,6 +930,8 @@ class WebAdminAPI:
                 return error_response("新增目标群不可用或会话冲突，请刷新重选。本批未修改。", status_code=409)
         elif "additions" in data:
             return error_response("请使用批量增删入口", status_code=400)
+        elif preferred or data.get("role") != "push":
+            membership = await promotion_membership(self.plugin)
 
         sessions = getattr(self.plugin, "notify_sessions", {}) or {}
         groups = {}
@@ -959,42 +1004,43 @@ class WebAdminAPI:
             for sid, keep in policies.items()
         ):
             return error_response("原主群保留选项无效，本批未修改", status_code=400)
-        successors = {}
-        if preferred or policies:
-            try:
-                successors = self.admin.plan_successors(
-                    preferred, per_player, additions, {**sessions, **new_sessions}
-                )
-                for sid, keep in policies.items():
-                    if sid not in successors:
-                        raise ValueError(f"{sid} 没有可切换的新主监控群")
-                    if keep and not is_sendable_group_session(sessions.get(snapshot[sid]["primary"])):
-                        raise ValueError(f"{sid} 原主群缺少有效推送会话")
-            except ValueError as exc:
-                return error_response(f"{exc}。本批未修改。", status_code=409)
+        removals = per_player if per_player is not None else {sid: groups for sid in sorted(players)}
+        try:
+            successors = self.admin.plan_successors(
+                preferred, removals, additions, {**sessions, **new_sessions}, role=role, membership=membership
+            )
+            for sid, keep in policies.items():
+                if sid not in successors:
+                    raise ValueError(f"{sid} 没有可切换的新主监控群")
+                if keep and not is_sendable_group_session(sessions.get(snapshot[sid]["primary"])):
+                    raise ValueError(f"{sid} 原主群缺少有效推送会话")
+        except ValueError as exc:
+            return _monitor_error(f"{exc}。本批未修改。")
 
         # All network calls and snapshot checks are complete. New routes must
         # exist before the normal removal flow selects a surviving primary.
         added = 0
-        if mixed:
-            owners = {sid: snapshot[sid]["primary"] for sid in players}
-            try:
-                added, _ = self.admin.edit_push_routes(owners, additions, new_sessions)
-            except ValueError as exc:
-                return error_response(f"{exc}。本批未修改。", status_code=409)
-        counts, promoted = self.admin.remove_players_from_groups(
-            groups, sorted(players), role=role, per_player=per_player, successors=successors,
-            keep_old_by_player=policies,
-        )
+        try:
+            with monitor_batch(self.plugin):
+                if mixed:
+                    owners = {sid: snapshot[sid]["primary"] for sid in players}
+                    added, _ = self.admin.edit_push_routes(owners, additions, new_sessions)
+                counts, promoted = self.admin.remove_players_from_groups(
+                    groups, sorted(players), role=role, per_player=per_player, successors=successors,
+                    keep_old_by_player=policies,
+                )
+                if promoted:
+                    _resume_web_groups(self.plugin)
+        except ValueError as exc:
+            return _monitor_error(f"{exc}。本批未修改。")
         removed = sum(row["removed"] for row in counts.values())
         if removed or added or promoted:
             self._invalidate_statistics_cache()
-            if promoted:
-                _resume_web_groups(self.plugin)
         return json_response({"ok": True, "added": added, "removed": removed, "groups": counts,
                               "skipped": sum(row["skipped"] for row in counts.values()),
                               "promoted": promoted})
 
+    @_report_write_failure
     async def _api_groups_delete(self, request):
         p = self.plugin
         try:
@@ -1008,16 +1054,19 @@ class WebAdminAPI:
                 {"error": "invalid group_id or steamid"},
                 status_code=400,
             )
-        result = self.admin.remove_player(gid, sid)
+        membership = await promotion_membership(p) if self.admin.primary_group_of(sid) == gid else {}
+        with monitor_batch(p):
+            result = self.admin.remove_player(gid, sid, membership=membership)
+            if result.changed:
+                _resume_web_groups(p)
         if not result.changed:
-            return json_response(
-                {"ok": False, "error": result.message},
-                status_code=404,
-            )
+            if result.message == "player not found":
+                return json_response({"ok": False, "error": result.message}, status_code=404)
+            return _monitor_error(result.message)
         self._invalidate_statistics_cache()
-        _resume_web_groups(p)
         return json_response({"ok": True, "message": result.message})
 
+    @_report_write_failure
     async def _api_groups_add_group(self, request):
         """新增一个空群聊"""
         p = self.plugin
@@ -1036,6 +1085,7 @@ class WebAdminAPI:
             payload["message"] = result.message
         return json_response(payload)
 
+    @_report_write_failure
     async def _api_groups_delete_group(self, request):
         """删除一个群聊及其所有 SteamID"""
         p = self.plugin
@@ -1046,17 +1096,30 @@ class WebAdminAPI:
         gid = str(data.get("group_id", "")).strip()
         if not gid:
             return json_response({"error": "invalid group_id"}, status_code=400)
-        # Whole-group cleanup otherwise drops all downstream subscriptions.
-        routed = [sid for sid in self.admin.groups.get(gid, []) if p.push_groups.get(sid)]
-        _, promoted = self.admin.remove_players_from_groups([gid], routed)
-        if promoted:
-            self.admin.groups.setdefault(gid, [])  # still run the upstream group cleanup
-        if self.admin.remove_group(gid).changed:
+        membership = await promotion_membership(p)
+        # Older callers send only the group ID. The staged editor also confirms
+        # the full affected set. Check it after the last await, before mutation.
+        if "snapshot" in data:
+            view = MonitorGroups(p)
+            routes = getattr(p, "push_groups", {}) or {}
+            current = {
+                sid: {
+                    "primary": view.primary.get(sid, ""),
+                    "routes": sorted({str(target) for target in routes.get(sid, ())}),
+                }
+                for sid in view.members.get(gid, {})
+            }
+            if gid not in view.members or current != data["snapshot"]:
+                self._invalidate_statistics_cache()
+                return error_response("群成员或监控关系已变化，请重新核对。本批未删除。", status_code=409)
+        result = self.admin.remove_group(gid, membership=membership)
+        if result.blocked:
+            return _monitor_error(result.message)
+        if result.changed:
             self._invalidate_statistics_cache()
-        if promoted:
-            _resume_web_groups(p)
-        return json_response({"ok": True, "promoted": promoted})
+        return json_response({"ok": True, "promoted": result.promoted})
 
+    @_report_write_failure
     async def _api_groups_import_batch(self, request):
         """批量导入：每行 steamid/链接 [qq] [备注]，空格分隔"""
         p = self.plugin
@@ -1083,7 +1146,8 @@ class WebAdminAPI:
         # Resolve each input once before touching any group, including URL aliases.
         players, errors, seen = {}, [], set()
         for i, line in enumerate(str(data.get("text") or "").splitlines(), 1):
-            parts = line.split()
+            # The optional nickname is the rest of the row, including spaces.
+            parts = line.strip().split(maxsplit=2)
             if not parts or parts[0].startswith("#") or parts[0] in seen:
                 continue
             seen.add(parts[0])
@@ -1111,36 +1175,38 @@ class WebAdminAPI:
         )):
             return error_response("所选玩家已失去主监控或解析失败，请刷新后重选。本批未添加。", status_code=409)
 
-        counts = {gid: {"primary": 0, "push": 0, "skipped": 0} for gid in targets}
-        for sid, binding in players.items():
-            # Try non-full groups first, then let upstream add routes even to full groups.
-            order = sorted(targets, key=lambda g: len(self.admin.groups.get(g, ())) >= self.admin.max_group_size)
-            changed = False
-            for gid in order:
-                result = self.admin.add_player(gid, sid)
-                if result.changed:
-                    kind = "primary" if result.message == "added as primary monitor" else "push"
-                    counts[gid][kind] += 1
-                    changed = True
-                elif result.message in ("already exists", "already push group"):
-                    counts[gid]["skipped"] += 1
-                else:
-                    errors.append(f"群 {gid} · {sid}：{result.message}")
-            if changed and binding:
-                self.admin.set_binding(binding[0], sid, binding[1] if len(binding) > 1 else "*")
+        with monitor_batch(p) as batch:
+            counts = {gid: {"primary": 0, "push": 0, "skipped": 0} for gid in targets}
+            for sid, binding in players.items():
+                # Try non-full groups first, then let upstream add routes even to full groups.
+                order = sorted(targets, key=lambda g: len(self.admin.groups.get(g, ())) >= self.admin.max_group_size)
+                changed = False
+                for gid in order:
+                    result = self.admin.add_player(gid, sid)
+                    if result.changed:
+                        kind = "primary" if result.message == "added as primary monitor" else "push"
+                        counts[gid][kind] += 1
+                        changed = True
+                    elif result.message in ("already exists", "already push group"):
+                        counts[gid]["skipped"] += 1
+                    else:
+                        errors.append(f"群 {gid} · {sid}：{result.message}")
+                if changed and binding:
+                    self.admin.set_binding(binding[0], sid, binding[1] if len(binding) > 1 else "*")
 
-        totals = {key: sum(c[key] for c in counts.values()) for key in ("primary", "push", "skipped")}
-        imported = totals["primary"] + totals["push"]
+            totals = {key: sum(c[key] for c in counts.values()) for key in ("primary", "push", "skipped")}
+            imported = totals["primary"] + totals["push"]
+            if imported:
+                for gid, session in targets.items():
+                    if session and (counts[gid]["primary"] or counts[gid]["push"]):
+                        p.notify_sessions[gid] = session
+                if totals["push"]:
+                    # Persist empty groups created by add_player for distribution-only targets.
+                    batch.save(p._save_group_steam_ids)
+                if any(targets.values()):
+                    batch.save(p._save_notify_session)
+                _resume_web_groups(p)
         if imported:
-            for gid, session in targets.items():
-                if session and (counts[gid]["primary"] or counts[gid]["push"]):
-                    p.notify_sessions[gid] = session
-            if totals["push"]:
-                # Persist empty groups created by add_player for distribution-only targets.
-                p._save_group_steam_ids()
-            if any(targets.values()):
-                p._save_notify_session()
-            _resume_web_groups(p)
             self._invalidate_statistics_cache()
         return json_response({
             "ok": True, "imported": imported, "errors": errors, "groups": counts, **totals,
@@ -1158,7 +1224,7 @@ class WebAdminAPI:
             state = player["state"]
             result.append({
                 "sid": sid,
-                "name": _get_player_display_name(p, sid),
+                "name": _get_player_display_name(p, sid, primary_state=state),
                 "gameid": state.get("gameid", ""),
                 "game": state.get("gameextrainfo", ""),
                 "personastate": state.get("personastate", 0),
@@ -1179,6 +1245,7 @@ class WebAdminAPI:
             })
         return json_response({"bindings": result})
 
+    @_report_write_failure
     async def _api_bindings_add(self, request):
         p = self.plugin
         try:
@@ -1197,6 +1264,7 @@ class WebAdminAPI:
         self._invalidate_statistics_cache()
         return json_response({"ok": True})
 
+    @_report_write_failure
     async def _api_bindings_delete(self, request):
         p = self.plugin
         try:
@@ -1208,6 +1276,7 @@ class WebAdminAPI:
         self._invalidate_statistics_cache()
         return json_response({"ok": True})
 
+    @_report_write_failure
     async def _api_bindings_update(self, request):
         p = self.plugin
         try:
@@ -1229,7 +1298,7 @@ class WebAdminAPI:
             "rank_push_minute": getattr(p, "rank_push_minute", 30),
             "rank_push_groups": getattr(p, "rank_push_groups", []),
             "rank_push_all": getattr(p, "rank_push_all", False),
-            "all_groups": list((getattr(p, "group_steam_ids", {}) or {}).keys()),
+            "all_groups": list(MonitorGroups(p).members),
         })
 
     async def _api_push_update(self, request):
@@ -1238,26 +1307,20 @@ class WebAdminAPI:
             data = await request.json()
         except Exception:
             return json_response({"error": "invalid JSON"}, status_code=400)
+        if not isinstance(data, dict):
+            return json_response({"error": "需要推送时间对象"}, status_code=400)
         try:
-            hour = int(data.get("rank_push_hour", p.rank_push_hour))
-            minute = int(data.get("rank_push_minute", p.rank_push_minute))
-        except (TypeError, ValueError):
-            return json_response(
-                {"error": "invalid push time"},
-                status_code=400,
-            )
-        if not 0 <= hour <= 23 or not 0 <= minute <= 59:
-            return json_response(
-                {"error": "push time out of range"},
-                status_code=400,
-            )
-        p.rank_push_hour = hour
-        p.rank_push_minute = minute
-        p.config["rank_push_hour"] = p.rank_push_hour
-        p.config["rank_push_minute"] = p.rank_push_minute
-        if hasattr(p.config, "save_config"):
-            p.config.save_config()
-        return json_response({"ok": True})
+            patch = rank_push_patch(data)
+            if not patch or patch.keys() != data.keys():
+                raise ValueError("仅支持设置排行榜推送小时和分钟")
+            save_settings_patch(p, patch)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status_code=400)
+        except ConfigSaveError as exc:
+            return json_response({"error": str(exc)}, status_code=500)
+        return json_response({
+            "ok": True, "rank_push_hour": p.rank_push_hour, "rank_push_minute": p.rank_push_minute,
+        })
 
     async def _api_push_group_add(self, request):
         p = self.plugin
@@ -1316,6 +1379,7 @@ class WebAdminAPI:
         config.pop("web_port", None)
         return json_response(config)
 
+    @_report_write_failure
     async def _api_settings_update(self, request):
         p = self.plugin
         try:
@@ -1323,7 +1387,6 @@ class WebAdminAPI:
         except Exception:
             return json_response({"error": "invalid JSON"}, status_code=400)
         from ...plugin.shell_import import mapping, import_rows, keys
-        from ...plugin.runtime_config import sync_keys
         skip_keys = {"steam_api_key", "sgdb_api_key", "itad_api_key", "qq_official_secret"}
         if not isinstance(data, dict):
             return error_response("需要配置对象", status_code=400)
@@ -1344,10 +1407,11 @@ class WebAdminAPI:
             base = str(data.get(field) or "").strip()
             if base and not base.startswith(("http://", "https://")):
                 return error_response(f"{field} 必须以 http:// 或 https:// 开头", status_code=400)
-        before = dict(p.config)
-        # 这两类键必须先校验再落盘：原实现是「先 p.config[key] = value 再分支处理」，
-        # 校验失败时脏值已经写进配置，接口虽返 400 但配置已被污染。
-        validated = {}
+        # 校验完整补丁后再保存，任何字段错误都不应污染其他配置。
+        try:
+            validated = rank_push_patch(data)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
         for key, value in data.items():
             if key == "owned_games_notify_style":
                 style = str(value or "").strip().lower()
@@ -1400,16 +1464,12 @@ class WebAdminAPI:
                 configure_tls(updates["ssl_ca_file"])
             except (OSError, ValueError) as exc:
                 return error_response(str(exc), status_code=400)
-        p.config.update(updates)
         try:
-            if hasattr(p.config, "save_config"):
-                p.config.save_config()
-        except Exception:
-            p.config.clear()
-            p.config.update(before)
+            save_settings_patch(p, updates)
+        except ConfigSaveError as exc:
             if "ssl_ca_file" in updates:
-                configure_tls(before.get("ssl_ca_file"))
-            return error_response("插件配置保存失败，请检查文件权限", status_code=500)
+                configure_tls(p.config.get("ssl_ca_file"))
+            return error_response(str(exc), status_code=500)
         if "smart_poll_intervals" in updates:
             p.smart_poll_intervals = list(map(int, updates["smart_poll_intervals"].split(",")))
         for field, fallback in (("steam_api_base", "https://api.steampowered.com"),
@@ -1428,8 +1488,7 @@ class WebAdminAPI:
             p.achievement_monitor.steam_api_base = p.STEAM_API_BASE
         sync_keys(p)
         for key, attr in (("fixed_poll_interval", "fixed_poll_interval"), ("retry_times", "RETRY_TIMES"), ("max_group_size", "max_group_size"),
-                          ("detailed_poll_log", "detailed_poll_log"), ("rank_push_hour", "rank_push_hour"),
-                          ("rank_push_minute", "rank_push_minute")):
+                          ("detailed_poll_log", "detailed_poll_log")):
             if key in data:
                 setattr(p, attr, p.config[key])
         warning = ""
@@ -1534,17 +1593,11 @@ class WebAdminAPI:
         p = self.plugin
         from datetime import datetime
         steamid = request.match_info.get("steamid", "")
-        name = _get_player_display_name(p, steamid)
-
         # 获取当前状态
-        current_game = ""
-        personastate = 0
-        for gid_states in (getattr(p, "group_last_states", {}) or {}).values():
-            state = gid_states.get(steamid, {})
-            if state:
-                current_game = state.get("gameextrainfo", "")
-                personastate = state.get("personastate", 0)
-                break
+        state = MonitorGroups(p).states.get(steamid, {})
+        name = _get_player_display_name(p, steamid, primary_state=state)
+        current_game = state.get("gameextrainfo", "")
+        personastate = state.get("personastate", 0)
 
         # 累计统计（session_records + play_records）
         total_minutes = 0

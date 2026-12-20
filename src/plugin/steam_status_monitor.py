@@ -63,8 +63,10 @@ class SteamStatusMonitorV3(
         self.superpower = SuperpowerPicker(ABILITIES_PATH)
         self._game_name_cache = {}  # 修复: 游戏名缓存，防止 AttributeError
         from ..infrastructure.persistence.data_dir import ensure_plugin_data_dir
+        from ..infrastructure.persistence.monitor_write import recover_monitor_files
         from .shell_import import prepare, import_rows
         self.data_dir = str(ensure_plugin_data_dir())
+        recover_monitor_files(self.data_dir)  # Before Shell preparation can read or merge existing files.
         legacy = []
         try:
             legacy = prepare(config, self.data_dir)
