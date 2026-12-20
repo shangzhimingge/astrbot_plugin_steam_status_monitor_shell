@@ -504,6 +504,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
           <button class="btn btn-sm" id="unlink-reset" disabled>清空移除勾选</button>
           <span class="form-help" id="unlink-summary" role="status"></span>
         </div>
+        <div id="mixed-bar" class="mt-8" hidden>
+          <button class="btn btn-primary" id="mixed-submit">一键提交全部增删</button>
+          <span id="mixed-summary" class="form-help" role="status"></span>
+        </div>
         <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
         <section id="route-panel" hidden>
           <strong>批量编辑分发群</strong>
@@ -672,7 +676,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const gapSubmit=document.getElementById("gap-submit");
   const gapReset=document.getElementById("gap-reset");
   function updateGapBatch(){
-    const partial=coverageFilter.value==="partial";
+    const partial=selected.size>1&&visiblePlayers.some(p=>coverageCounts.get(p.sid)<selected.size);
     document.getElementById("gap-batch").hidden=!partial;
     if(!partial)return;
     const count=Array.from(gapChoices.values()).reduce((sum,s)=>sum+s.size,0);
@@ -705,10 +709,25 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const unlinkChoices=new Map();
   const unlinkSubmit=document.getElementById("unlink-submit");
   const unlinkReset=document.getElementById("unlink-reset");
+  const mixedSubmit=document.getElementById("mixed-submit");
+  function updateMixed(){
+    const mixed=gapChoices.size>0&&unlinkChoices.size>0;
+    document.getElementById("mixed-bar").hidden=!mixed;
+    gapSubmit.hidden=unlinkSubmit.hidden=mixed;
+    mixedSubmit.disabled=!!routeEdits.size;
+    if(mixed){
+      const ids=new Set([...gapChoices.keys(),...unlinkChoices.keys()]);
+      const size=map=>Array.from(map.values()).reduce((n,set)=>n+set.size,0);
+      document.getElementById("mixed-summary").textContent=ids.size+" 位玩家 · 新增 "+size(gapChoices)+" 条 · 移除 "+size(unlinkChoices)+" 条（含搜索隐藏项）";
+    }
+    for(const btn of playerList.querySelectorAll(".fill-player"))btn.hidden=mixed;
+    document.getElementById("fill-coverage").hidden=selected.size<2||mixed;
+  }
   function updateUnlink(){
     const count=Array.from(unlinkChoices.values()).reduce((n,set)=>n+set.size,0);
     unlinkSubmit.disabled=!count||!!routeEdits.size;
     unlinkReset.disabled=!count;
+    updateMixed();
     removePlayers.disabled=!checked.size||!!count;
     document.getElementById("unlink-summary").textContent=routeEdits.size?
       "请先保存或撤销分发群修改。":count?
@@ -739,29 +758,46 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     return area;
   }
   unlinkReset.onclick=()=>{unlinkChoices.clear();renderPlayers()};
-  unlinkSubmit.onclick=async()=>{
+  unlinkSubmit.onclick=mixedSubmit.onclick=async()=>{
     if(!unlinkChoices.size||routeEdits.size)return;
+    const mixed=gapChoices.size>0;
+    const submit=mixed?mixedSubmit:unlinkSubmit;
     const per_player={},snapshot={},groups=new Set(),lines=[];
-    for(const [sid,set] of unlinkChoices){
+    const additions=Object.create(null);
+    const bySession=new Map(Array.from(selected.values(),g=>[g.session,g]));
+    for(const sid of new Set([...unlinkChoices.keys(),...gapChoices.keys()])){
       const p=players.get(sid);
+      const set=unlinkChoices.get(sid)||new Set();
       per_player[sid]=Array.from(set);
       snapshot[sid]={primary:p.primary,routes:Array.from(p.routes)};
       for(const gid of set)groups.add(gid);
-      const losingPrimary=set.has(p.primary);
-      const survives=Array.from(p.routes).some(gid=>!set.has(gid));
-      const effect=!losingPrimary?"主监控不变":survives?"剩余分发群接管":"停止监控并清理绑定";
-      lines.push((p.steam||p.name)+" ("+sid+")："+Array.from(set,groupLabel).join("、")+" → "+effect);
+      const add=[];
+      for(const session of gapChoices.get(sid)||[]){
+        const g=bySession.get(session);
+        if(!g)return toast("目标群已变化，请刷新后重选","error");
+        additions[g.id]??={platform:g.platform,players:[]};
+        additions[g.id].players.push(sid);
+        add.push(groupLabel(g.id));
+      }
+      const survives=add.length||Array.from(p.routes).some(gid=>!set.has(gid));
+      const effect=!set.has(p.primary)?"主监控不变":survives?"剩余分发群接管":"停止监控并清理绑定";
+      const actions=[];
+      if(add.length)actions.push("新增 "+add.join("、"));
+      if(set.size)actions.push("移除 "+Array.from(set,groupLabel).join("、"));
+      lines.push((p.steam||p.name)+" ("+sid+")："+actions.join("，")+" → "+effect);
     }
     const group_ids=Array.from(groups,gid=>selected.get(gid)?.session||gid);
     const payload={group_ids,steamids:Object.keys(per_player),per_player,snapshot,role:roleFilter.value};
-    if(!await pageConfirm("确认仅移除以下监控关系？"+lines.join("；"))||!unlinkSubmit.isConnected)return;
-    const enabled=unlinkSubmit.closest(".card").querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled");
+    if(mixed)payload.additions=additions;
+    const title=mixed?"确认一次提交以下新增和移除关系？":"确认仅移除以下监控关系？";
+    if(!await pageConfirm(title+lines.join("；"))||!submit.isConnected)return;
+    const enabled=submit.closest(".card").querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled");
     enabled.forEach(el=>el.disabled=true);
     try{
-      const r=await API.post("/api/groups/delete-batch",payload);
-      if(!r.ok)throw new Error(r.error||"移除失败");
-      if(!unlinkSubmit.isConnected)return;
-      const summary="已移除 "+r.removed+" 条监控关系";
+      const r=await API.post(mixed?"/api/groups/change-batch":"/api/groups/delete-batch",payload);
+      if(!r.ok)throw new Error(r.error||"提交失败");
+      if(!submit.isConnected)return;
+      const summary=(mixed?"新增 "+r.added+" 条，":"")+"已移除 "+r.removed+" 条监控关系";
       const changes=Object.entries(r.promoted).map(([sid,gid])=>sid+" → 新主监控群 "+groupLabel(gid));
       await renderGroups(targets(),[],currentFilters());
       document.getElementById("quick-result").textContent=[summary,...changes].join("\n");
@@ -800,6 +836,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         if(input.checked)sessions.add(group.session);else sessions.delete(group.session);
         update();
         updateGapBatch();
+        updateMixed();
       };
       label.append(input,name);
       missing.append(label);
@@ -825,7 +862,6 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   function updateFill(){
     updateGapBatch();
     updateUnlink();
-    document.getElementById("fill-coverage").hidden=selected.size<2;
     const ids=missingPlayers();
     const missing=ids.reduce((sum,sid)=>sum+selected.size-coverageCounts.get(sid),0);
     for(const button of playerList.querySelectorAll(".fill-player")){
@@ -1075,7 +1111,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         line.textContent=text;body.append(line);
       }
       row.append(box,body);
-      return playerRelationsRow(p,row,coverage==="partial");
+      return playerRelationsRow(p,row,selected.size>1&&coverageCounts.get(p.sid)<selected.size);
     }));
     if(!matching.length)playerList.textContent=visiblePlayers.length?"没有匹配的玩家":selected.size?"当前范围和角色下没有玩家":"暂无已监控玩家";
     updatePlayerCount();

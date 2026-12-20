@@ -203,6 +203,7 @@ class WebAdminAPI:
         r("POST", "/groups/add", self._api_groups_add)
         r("POST", "/groups/delete", self._api_groups_delete)
         r("POST", "/groups/delete-batch", self._api_groups_delete_batch)
+        r("POST", "/groups/change-batch", self._api_groups_change_batch)
         r("POST", "/groups/edit-routes", self._api_groups_edit_routes)
         r("POST", "/groups/promote", self._api_groups_promote)
         r("POST", "/groups/add-group", self._api_groups_add_group)
@@ -824,7 +825,12 @@ class WebAdminAPI:
         return json_response({"ok": True, "target": target, "changed": changed, "added": added, "keep_old": keep_old,
                               "skipped": len(expected) - len(changed)})
 
-    async def _api_groups_delete_batch(self, request):
+    async def _api_groups_change_batch(self, request):
+        # Use a distinct endpoint: a legacy delete-only handler must never
+        # silently discard the additions that will take over a primary.
+        return await self._api_groups_delete_batch(request, mixed=True)
+
+    async def _api_groups_delete_batch(self, request, *, mixed=False):
         from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session
         try:
             data = await request.json()
@@ -845,6 +851,34 @@ class WebAdminAPI:
             if not sid or not sid.isdigit() or len(sid) != 17:
                 return error_response(f"无法解析玩家 {raw}，本批未删除", status_code=400)
             players.add(sid)
+
+        additions = {}
+        new_sessions = {}
+        adding = {sid: set() for sid in players}
+        if mixed:
+            from .group_names import group_directory
+
+            raw_add = data.get("additions")
+            if not isinstance(raw_add, dict) or not raw_add or "per_player" not in data:
+                return error_response("请明确指定新增和移除关系", status_code=400)
+            for gid, item in raw_add.items():
+                if not (isinstance(gid, str) and is_valid_group_id(gid)
+                        and isinstance(item, dict) and isinstance(item.get("platform"), str)
+                        and isinstance(item.get("players"), list) and item["players"]
+                        and all(isinstance(s, str) and s in players for s in item["players"])):
+                    return error_response("新增玩家或目标群无效", status_code=400)
+                for sid in item["players"]:
+                    adding[sid].add(gid)
+                additions[gid] = {"enabled": True, "add_only": item["players"]}
+            directory = await group_directory(self.plugin, refresh=True, include_names=False)
+            for group in directory["joined_groups"]:
+                gid = group["id"]
+                if gid in raw_add and not group["conflict"] and raw_add[gid]["platform"] == group["platform"]:
+                    new_sessions[gid] = group["session"]
+            if set(new_sessions) != set(additions):
+                return error_response("新增目标群不可用或会话冲突，请刷新重选。本批未修改。", status_code=409)
+        elif "additions" in data:
+            return error_response("请使用批量增删入口", status_code=400)
 
         sessions = getattr(self.plugin, "notify_sessions", {}) or {}
         groups = {}
@@ -868,7 +902,7 @@ class WebAdminAPI:
                 return error_response("请确认每位玩家要移除的群聊", status_code=400)
             per_player = {}
             for sid, gids in choices.items():
-                if not isinstance(gids, list) or not gids or not all(
+                if not isinstance(gids, list) or (not gids and not adding[sid]) or not all(
                     isinstance(gid, str) and gid in groups for gid in gids
                 ):
                     return error_response("移除的群聊超出勾选范围", status_code=400)
@@ -892,6 +926,8 @@ class WebAdminAPI:
                     return error_response(f"{sid} 的监控关系已变化，请刷新后重新确认。本批未删除。", status_code=409)
                 if per_player is not None:
                     requested = set(per_player[sid])
+                    if adding[sid].intersection(routes | {owner}):
+                        return error_response("新增关系与现有监控冲突，本批未修改", status_code=409)
                     if (not requested.issubset(routes | {owner})
                             or (role == "primary" and requested != {owner})
                             or (role == "push" and owner in requested)):
@@ -909,6 +945,15 @@ class WebAdminAPI:
             if per_player is None and role == "all" and set(groups) != confirmed_groups:
                 return error_response("群聊范围与确认内容不一致，本批未删除", status_code=409)
 
+        # All network calls and snapshot checks are complete. New routes must
+        # exist before the normal removal flow selects a surviving primary.
+        added = 0
+        if mixed:
+            owners = {sid: snapshot[sid]["primary"] for sid in players}
+            try:
+                added, _ = self.admin.edit_push_routes(owners, additions, new_sessions)
+            except ValueError as exc:
+                return error_response(f"{exc}。本批未修改。", status_code=409)
         counts, promoted = self.admin.remove_players_from_groups(
             groups, sorted(players), role=role, per_player=per_player
         )
@@ -917,7 +962,7 @@ class WebAdminAPI:
             self._invalidate_statistics_cache()
             if promoted:
                 _resume_web_groups(self.plugin)
-        return json_response({"ok": True, "removed": removed, "groups": counts,
+        return json_response({"ok": True, "added": added, "removed": removed, "groups": counts,
                               "skipped": sum(row["skipped"] for row in counts.values()),
                               "promoted": promoted})
 
