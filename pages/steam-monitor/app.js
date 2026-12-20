@@ -499,6 +499,11 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
           <button class="btn btn-sm" id="gap-reset" disabled>清空缺失群勾选</button>
           <span class="form-help" id="gap-summary" role="status"></span>
         </div>
+        <div class="mt-8" id="unlink-bar">
+          <button class="btn btn-danger" id="unlink-submit" disabled>批量移除勾选关系</button>
+          <button class="btn btn-sm" id="unlink-reset" disabled>清空移除勾选</button>
+          <span class="form-help" id="unlink-summary" role="status"></span>
+        </div>
         <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
         <section id="route-panel" hidden>
           <strong>批量编辑分发群</strong>
@@ -697,16 +702,82 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     }
     await saveRouteEdits(gapSubmit,owners,edits,Array.from(checked),count);
   };
-  function partialCoverageRow(player,playerLabel){
+  const unlinkChoices=new Map();
+  const unlinkSubmit=document.getElementById("unlink-submit");
+  const unlinkReset=document.getElementById("unlink-reset");
+  function updateUnlink(){
+    const count=Array.from(unlinkChoices.values()).reduce((n,set)=>n+set.size,0);
+    unlinkSubmit.disabled=!count||!!routeEdits.size;
+    unlinkReset.disabled=!count;
+    removePlayers.disabled=!checked.size||!!count;
+    document.getElementById("unlink-summary").textContent=routeEdits.size?
+      "请先保存或撤销分发群修改。":count?
+      "待移除 "+unlinkChoices.size+" 位玩家、"+count+" 条关系（含搜索隐藏项）":
+      "在每位玩家下方勾选要移除的群，无需勾选玩家。";
+  }
+  function removalChoices(p){
+    const area=document.createElement("div");
+    area.className="coverage-known unlink-options";
+    area.append("已监控（勾选移除）：");
+    for(const gid of new Set([p.primary,...p.routes])){
+      if(!gid||(selected.size&&!selected.has(gid)))continue;
+      const primary=p.primary===gid;
+      const label=document.createElement("label");
+      const box=document.createElement("input");
+      box.type="checkbox";box.value=gid;
+      box.disabled=roleFilter.value===(primary?"push":"primary");
+      box.checked=unlinkChoices.get(p.sid)?.has(gid)||false;
+      box.onchange=()=>{
+        const set=unlinkChoices.get(p.sid)||new Set();
+        if(box.checked)set.add(gid);else set.delete(gid);
+        if(set.size)unlinkChoices.set(p.sid,set);else unlinkChoices.delete(p.sid);
+        updateUnlink();
+      };
+      label.append(box,groupLabel(gid)+(primary?" · 主监控":" · 分发"));
+      area.append(label);
+    }
+    return area;
+  }
+  unlinkReset.onclick=()=>{unlinkChoices.clear();renderPlayers()};
+  unlinkSubmit.onclick=async()=>{
+    if(!unlinkChoices.size||routeEdits.size)return;
+    const per_player={},snapshot={},groups=new Set(),lines=[];
+    for(const [sid,set] of unlinkChoices){
+      const p=players.get(sid);
+      per_player[sid]=Array.from(set);
+      snapshot[sid]={primary:p.primary,routes:Array.from(p.routes)};
+      for(const gid of set)groups.add(gid);
+      const losingPrimary=set.has(p.primary);
+      const survives=Array.from(p.routes).some(gid=>!set.has(gid));
+      const effect=!losingPrimary?"主监控不变":survives?"剩余分发群接管":"停止监控并清理绑定";
+      lines.push((p.steam||p.name)+" ("+sid+")："+Array.from(set,groupLabel).join("、")+" → "+effect);
+    }
+    const group_ids=Array.from(groups,gid=>selected.get(gid)?.session||gid);
+    const payload={group_ids,steamids:Object.keys(per_player),per_player,snapshot,role:roleFilter.value};
+    if(!await pageConfirm("确认仅移除以下监控关系？"+lines.join("；"))||!unlinkSubmit.isConnected)return;
+    const enabled=unlinkSubmit.closest(".card").querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled");
+    enabled.forEach(el=>el.disabled=true);
+    try{
+      const r=await API.post("/api/groups/delete-batch",payload);
+      if(!r.ok)throw new Error(r.error||"移除失败");
+      if(!unlinkSubmit.isConnected)return;
+      const summary="已移除 "+r.removed+" 条监控关系";
+      const changes=Object.entries(r.promoted).map(([sid,gid])=>sid+" → 新主监控群 "+groupLabel(gid));
+      await renderGroups(targets(),[],currentFilters());
+      document.getElementById("quick-result").textContent=[summary,...changes].join("\n");
+      toast(summary);
+    }catch(e){toast(e.message,"error")}
+    finally{enabled.forEach(el=>el.disabled=false)}
+  };
+  function playerRelationsRow(player,playerLabel,partial){
     // Keep group inputs outside the player label: each action has a separate scope.
     const card=document.createElement("div");
     card.className="coverage-row";
-    const covered=document.createElement("div");
-    covered.className="coverage-known";
+    card.append(playerLabel,removalChoices(player));
+    if(!partial)return card;
     const missing=document.createElement("div");
     missing.className="coverage-gaps";
     missing.append("未监控：");
-    const names=[];
     const sessions=new Set();
     const button=document.createElement("button");
     button.className="btn btn-primary btn-sm fill-player";
@@ -719,10 +790,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     };
     for(const group of selected.values()){
       const name=(group.name||groupNames[group.id]||"未命名群")+" ("+group.id+")";
-      if(player.primary===group.id||player.routes.has(group.id)){
-        names.push(name+(player.primary===group.id?" · 主监控":" · 分发"));
-        continue;
-      }
+      if(player.primary===group.id||player.routes.has(group.id))continue;
       const label=document.createElement("label");
       const input=document.createElement("input");
       input.type="checkbox";input.value=group.session;
@@ -736,7 +804,6 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       label.append(input,name);
       missing.append(label);
     }
-    covered.textContent="已监控："+names.join("、");
     update();
     button.onclick=()=>{
       if(!sessions.size||routeEdits.size)return;
@@ -744,7 +811,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       return submitMonitors(button,Array.from(sessions),false,[player.sid],targets(),null,restore);
     };
     missing.append(button);
-    card.append(playerLabel,covered,missing);
+    card.append(missing);
     return card;
   }
   const fillButton=document.getElementById("fill-missing");
@@ -757,6 +824,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   }
   function updateFill(){
     updateGapBatch();
+    updateUnlink();
     document.getElementById("fill-coverage").hidden=selected.size<2;
     const ids=missingPlayers();
     const missing=ids.reduce((sum,sid)=>sum+selected.size-coverageCounts.get(sid),0);
@@ -940,7 +1008,6 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     renderPromotion();
     renderDestinations();
     document.getElementById("player-count").textContent="匹配 "+matching.length+" / "+visiblePlayers.length+" · 已选 "+checked.size;
-    removePlayers.disabled=!checked.size;
     const action={all:"从所选群移除",primary:"移除所选群的主监控",push:"移除所选群的分发"};
     removePlayers.textContent=(selected.size?action[roleFilter.value]:"停止所有群监控")+" ("+checked.size+" 人)";
   }
@@ -964,6 +1031,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const key=JSON.stringify([coverage,role,...targets().sort()]);
     if(selectionKey!==key){
       if(selectionKey)gapChoices.clear();
+      unlinkChoices.clear();
       selectionKey=key;
       checked.clear();
       coverageCounts.clear();
@@ -1007,7 +1075,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         line.textContent=text;body.append(line);
       }
       row.append(box,body);
-      return coverage==="partial"?partialCoverageRow(p,row):row;
+      return playerRelationsRow(p,row,coverage==="partial");
     }));
     if(!matching.length)playerList.textContent=visiblePlayers.length?"没有匹配的玩家":selected.size?"当前范围和角色下没有玩家":"暂无已监控玩家";
     updatePlayerCount();

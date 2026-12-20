@@ -861,8 +861,22 @@ class WebAdminAPI:
         role = data.get("role", "all")
         if role not in ("all", "primary", "push") or (role != "all" and "snapshot" not in data):
             return error_response("监控角色或确认范围无效", status_code=400)
+        per_player = None
+        if "per_player" in data:
+            choices = data["per_player"]
+            if "snapshot" not in data or not isinstance(choices, dict) or set(choices) != players:
+                return error_response("请确认每位玩家要移除的群聊", status_code=400)
+            per_player = {}
+            for sid, gids in choices.items():
+                if not isinstance(gids, list) or not gids or not all(
+                    isinstance(gid, str) and gid in groups for gid in gids
+                ):
+                    return error_response("移除的群聊超出勾选范围", status_code=400)
+                per_player[sid] = list(dict.fromkeys(gids))
+            if set(groups) != {gid for gids in per_player.values() for gid in gids}:
+                return error_response("目标群与勾选关系不一致", status_code=400)
         if "snapshot" in data:
-            # Validate both global and role-scoped confirmations before any mutation.
+            # Validate every confirmed relationship before any mutation.
             snapshot = data["snapshot"]
             if not isinstance(snapshot, dict) or set(snapshot) != players:
                 return error_response("玩家选择无效，请刷新后重选", status_code=400)
@@ -876,23 +890,35 @@ class WebAdminAPI:
                         and all(isinstance(gid, str) for gid in row["routes"])
                         and set(row["routes"]) == routes and (owner or routes)):
                     return error_response(f"{sid} 的监控关系已变化，请刷新后重新确认。本批未删除。", status_code=409)
+                if per_player is not None:
+                    requested = set(per_player[sid])
+                    if (not requested.issubset(routes | {owner})
+                            or (role == "primary" and requested != {owner})
+                            or (role == "push" and owner in requested)):
+                        return error_response("玩家和勾选群的关系不匹配，本批未删除", status_code=409)
+                    service = getattr(self.plugin, "_session_service", None)
+                    if owner in requested and service and service.is_busy(owner, sid):
+                        return error_response("玩家状态正在更新，请稍后重试。本批未删除。", status_code=409)
+                    continue
                 if ((role == "primary" and owner not in groups)
                         or (role == "push" and not routes.intersection(groups))):
                     return error_response("玩家与所选群的角色不匹配，本批未删除", status_code=409)
                 if owner:
                     confirmed_groups.add(owner)
                 confirmed_groups.update(routes)
-            if role == "all" and set(groups) != confirmed_groups:
+            if per_player is None and role == "all" and set(groups) != confirmed_groups:
                 return error_response("群聊范围与确认内容不一致，本批未删除", status_code=409)
 
-        counts, promoted = self.admin.remove_players_from_groups(groups, sorted(players), role=role)
+        counts, promoted = self.admin.remove_players_from_groups(
+            groups, sorted(players), role=role, per_player=per_player
+        )
         removed = sum(row["removed"] for row in counts.values())
         if removed:
             self._invalidate_statistics_cache()
             if promoted:
                 _resume_web_groups(self.plugin)
         return json_response({"ok": True, "removed": removed, "groups": counts,
-                              "skipped": len(players) * len(groups) - removed,
+                              "skipped": sum(row["skipped"] for row in counts.values()),
                               "promoted": promoted})
 
     async def _api_groups_delete(self, request):

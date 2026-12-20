@@ -718,3 +718,57 @@ async def test_sparse_fill_rejects_invalid_pair_before_writes(tmp_path):
         payload["edits"]["666"] = {**edit, **invalid}
         assert (await api._api_groups_edit_routes(request(payload))).status_code == 400
     assert p.push_groups[SID] == ["456", "789", "999"] and "555" not in p.notify_sessions
+
+
+@pytest.mark.asyncio
+async def test_per_player_removal_promotes_only_survivors_without_cross_deleting(tmp_path):
+    from src.domain.monitoring.session import PlayingSession
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    p.monitor_admin.add_player("123", OTHER)
+    p.monitor_admin.add_player("789", OTHER)
+    p.session_service = p._session_service = SessionService(p)
+    del p._save_persistent_data
+    p.playing_sessions["123", SID] = PlayingSession(SID, "42", 101, "playing", "123")
+    p.group_last_states["123"] = {SID: {"name": "One", "gameid": "42"}}
+    p.next_poll_time["123"] = {SID: 150}
+    payload = {
+        "group_ids": [p.notify_sessions[gid] for gid in ("123", "456", "789")],
+        "steamids": [SID, OTHER],
+        "snapshot": {SID: {"primary": "123", "routes": ["456", "789", "999"]},
+                     OTHER: {"primary": "456", "routes": ["123", "789"]}},
+        "per_player": {SID: ["123", "456", "456"], OTHER: ["789"]},
+    }
+    result = json.loads((await WebAdminAPI(p)._api_groups_delete_batch(request(payload))).body)
+    assert result["removed"] == 3 and result["skipped"] == 0
+    assert result["promoted"] == {SID: "789"}
+    assert p.next_poll_time["789"][SID] == 150
+    restored = Plugin(tmp_path)
+    restored.session_service = SessionService(restored)
+    restored._load_persistent_data()
+    assert restored.monitor_admin.primary_group_of(SID) == "789"
+    assert restored.monitor_admin.primary_group_of(OTHER) == "456"
+    assert restored.push_groups == {SID: ["999"], OTHER: ["123"]}
+    assert restored.session_service.get("789", SID).started_at == 101
+    assert restored.group_last_states["789"][SID]["gameid"] == "42"
+    assert "123" in restored.notify_sessions
+
+
+@pytest.mark.asyncio
+async def test_per_player_removal_rejects_stale_invalid_or_wrong_role_before_writes(tmp_path):
+    p = deletion_plugin(tmp_path)
+    p.monitor_admin.add_player("456", OTHER)
+    api = WebAdminAPI(p)
+    data = {"group_ids": ["123", "456"], "steamids": [SID, OTHER],
+            "snapshot": {SID: {"primary": "123", "routes": ["456", "789", "999"]},
+                         OTHER: {"primary": "456", "routes": []}}}
+    for choices, status in [({SID: ["123"]}, 400), ({SID: [], OTHER: ["456"]}, 400),
+                            ({SID: ["456"], OTHER: ["123"]}, 409)]:
+        response = await api._api_groups_delete_batch(request(dict(data, per_player=choices)))
+        assert response.status_code == status
+    data["per_player"] = {SID: ["123"], OTHER: ["456"]}
+    assert (await api._api_groups_delete_batch(request(dict(data, role="push")))).status_code == 409
+    data["snapshot"][OTHER]["routes"] = ["789"]
+    assert (await api._api_groups_delete_batch(request(data))).status_code == 409
+    assert p.group_steam_ids["123"] == [SID] and p.group_steam_ids["456"] == [OTHER]
+    assert p.push_groups == {SID: ["456", "789", "999"]}

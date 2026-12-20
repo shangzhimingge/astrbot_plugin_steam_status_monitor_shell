@@ -194,7 +194,7 @@ class MonitorAdminService:
         self._plugin._save_bind_data()
         return True
 
-    def remove_players_from_groups(self, group_ids, steam_ids, *, role="all"):
+    def remove_players_from_groups(self, group_ids, steam_ids, *, role="all", per_player=None):
         """Remove selected routes first, so only surviving groups can be promoted."""
         counts = {gid: {"removed": 0, "skipped": 0} for gid in group_ids}
         promoted = {}
@@ -203,7 +203,7 @@ class MonitorAdminService:
         # routes before evaluating whether an emptied owner still needs its session.
         for sid in dict.fromkeys(steam_ids):
             primary = self.primary_group_of(sid)
-            for gid in counts:
+            for gid in (per_player[sid] if per_player is not None else counts):
                 if (role == "primary" and gid != primary) or (role == "push" and gid == primary):
                     counts[gid]["skipped"] += 1
                     continue
