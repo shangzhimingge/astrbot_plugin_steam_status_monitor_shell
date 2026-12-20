@@ -658,6 +658,56 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const routeSave=document.getElementById("route-save");
   const routeReset=document.getElementById("route-reset");
   const routeEdits=new Map();
+  const gapChoices=filters.gapChoices||new Map();
+  function partialCoverageRow(player,playerLabel){
+    // Keep group inputs outside the player label: each action has a separate scope.
+    const card=document.createElement("div");
+    card.className="coverage-row";
+    const covered=document.createElement("div");
+    covered.className="coverage-known";
+    const missing=document.createElement("div");
+    missing.className="coverage-gaps";
+    missing.append("未监控：");
+    const names=[];
+    const sessions=new Set();
+    const button=document.createElement("button");
+    button.className="btn btn-primary btn-sm fill-player";
+    button.type="button";
+    const update=()=>{
+      button.disabled=!sessions.size||!!routeEdits.size;
+      button.textContent="补齐勾选群 ("+sessions.size+")";
+      if(sessions.size)gapChoices.set(player.sid,sessions);
+      else gapChoices.delete(player.sid);
+    };
+    for(const group of selected.values()){
+      const name=(group.name||groupNames[group.id]||"未命名群")+" ("+group.id+")";
+      if(player.primary===group.id||player.routes.has(group.id)){
+        names.push(name+(player.primary===group.id?" · 主监控":" · 分发"));
+        continue;
+      }
+      const label=document.createElement("label");
+      const input=document.createElement("input");
+      input.type="checkbox";input.value=group.session;
+      input.checked=gapChoices.get(player.sid)?.has(group.session)||false;
+      if(input.checked)sessions.add(group.session);
+      input.onchange=()=>{
+        if(input.checked)sessions.add(group.session);else sessions.delete(group.session);
+        update();
+      };
+      label.append(input,name);
+      missing.append(label);
+    }
+    covered.textContent="已监控："+names.join("、");
+    update();
+    button.onclick=()=>{
+      if(!sessions.size||routeEdits.size)return;
+      const restore={...currentFilters(),gapChoices,playerChecks:Array.from(checked)};
+      return submitMonitors(button,Array.from(sessions),false,[player.sid],targets(),null,restore);
+    };
+    missing.append(button);
+    card.append(playerLabel,covered,missing);
+    return card;
+  }
   const fillButton=document.getElementById("fill-missing");
   const fillPreview=document.getElementById("fill-preview");
   function missingPlayers(){
@@ -670,6 +720,9 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     document.getElementById("fill-coverage").hidden=selected.size<2;
     const ids=missingPlayers();
     const missing=ids.reduce((sum,sid)=>sum+selected.size-coverageCounts.get(sid),0);
+    for(const button of playerList.querySelectorAll(".fill-player")){
+      button.disabled=!!routeEdits.size||!button.parentElement.querySelector("input:checked");
+    }
     fillButton.disabled=!missing||!!routeEdits.size;
     fillPreview.textContent=routeEdits.size?"请先保存或撤销分发群修改。":
       !checked.size?"勾选部分群监控的玩家，可一次补齐缺失的分发关系。":
@@ -866,6 +919,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       "全部玩家视图：将停止勾选玩家在所有群的监控，并清理其绑定。仅移除部分群，请先在上方勾选群聊。";
     const key=JSON.stringify([coverage,role,...targets().sort()]);
     if(selectionKey!==key){
+      if(selectionKey)gapChoices.clear();
       selectionKey=key;
       checked.clear();
       coverageCounts.clear();
@@ -902,7 +956,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         line.textContent=text;body.append(line);
       }
       row.append(box,body);
-      return row;
+      return coverage==="partial"?partialCoverageRow(p,row):row;
     }));
     if(!matching.length)playerList.textContent=visiblePlayers.length?"没有匹配的玩家":selected.size?"当前范围和角色下没有玩家":"暂无已监控玩家";
     updatePlayerCount();
@@ -1053,8 +1107,8 @@ async function submitMonitors(button,group_ids,remove=false,chosen=null,restore=
     const details=Object.entries(r.groups||{}).map(([gid,c])=>"群 "+gid+"：主监控 +"+c.primary+"，分发 +"+c.push+"，跳过 "+c.skipped);
     if(r.inactive?.length)details.push("主监控未启动，请确认 API Key 或在群内执行 /steam on："+r.inactive.join("、"));
     if(!button.isConnected)return;
-    const filling=button.id==="fill-missing";
-    if(r.imported||filling)await renderGroups(restore,[],filters);
+    const filling=button.id==="fill-missing"||button.classList.contains("fill-player");
+    if(r.imported||filling)await renderGroups(restore,filters.playerChecks||[],filters);
     if(filling)toast("补齐 "+r.push+" 条分发关系，已有跳过 "+r.skipped+" 条");
     document.getElementById("quick-result").textContent=[summary,...details,...r.errors].join("\n");
   }catch(e){result.textContent=e.message}finally{enabled.forEach(el=>el.disabled=false)}

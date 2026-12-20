@@ -320,3 +320,12 @@ textarea.form-input { resize:vertical; min-height:80px; }
 #route-list .btn { margin-left:auto; white-space:nowrap; }
 #route-summary { font-size:13px; color:var(--text-muted); }
 #route-panel .flex-between { flex-wrap:wrap; gap:8px; }
+
+.coverage-row { padding-bottom:12px; border-bottom:1px solid var(--border-color); }
+.coverage-row .monitor-player { border-bottom:0; padding-bottom:6px; }
+.coverage-known, .coverage-gaps { padding:4px 12px 4px 36px; font-size:13px; overflow-wrap:anywhere; }
+.coverage-gaps { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.coverage-gaps label { display:flex; align-items:center; gap:6px; cursor:pointer; padding:5px 8px; border-radius:6px; border:1px solid var(--border-color); }
+.coverage-gaps label:has(:checked) { border-color:var(--accent); }
+.coverage-gaps input { accent-color:var(--accent); }
+.fill-player:disabled { opacity:.45; cursor:not-allowed; }
