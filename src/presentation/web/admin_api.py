@@ -842,7 +842,7 @@ class WebAdminAPI:
         preferred = data.get("preferred", {})
         if not isinstance(preferred, dict) or (preferred and "per_player" not in data):
             return error_response("新主监控群参数无效", status_code=400)
-        if not (inputs and (targets or (mixed and preferred)) and all(
+        if not (inputs and (targets or preferred) and all(
                 isinstance(items, list) and all(isinstance(x, str) and x.strip() for x in items)
                 for items in (targets, inputs))):
             return error_response("请明确指定目标群和监控 ID", status_code=400)
@@ -910,7 +910,7 @@ class WebAdminAPI:
                 return error_response("请确认每位玩家要移除的群聊", status_code=400)
             per_player = {}
             for sid, gids in choices.items():
-                if not isinstance(gids, list) or (not gids and not adding[sid]) or not all(
+                if not isinstance(gids, list) or (not gids and not adding[sid] and sid not in preferred) or not all(
                     isinstance(gid, str) and gid in groups for gid in gids
                 ):
                     return error_response("移除的群聊超出勾选范围", status_code=400)
@@ -937,7 +937,7 @@ class WebAdminAPI:
                     if adding[sid].intersection(routes | {owner}):
                         return error_response("新增关系与现有监控冲突，本批未修改", status_code=409)
                     if (not requested.issubset(routes | {owner})
-                            or (role == "primary" and requested != {owner})
+                            or (role == "primary" and requested and requested != {owner})
                             or (role == "push" and owner in requested)):
                         return error_response("玩家和勾选群的关系不匹配，本批未删除", status_code=409)
                     service = getattr(self.plugin, "_session_service", None)

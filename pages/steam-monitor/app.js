@@ -504,6 +504,13 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
           <button class="btn btn-sm" id="unlink-reset" disabled>清空移除勾选</button>
           <span class="form-help" id="unlink-summary" role="status"></span>
         </div>
+        <div id="bulk-successor-panel" class="mt-8" hidden>
+          <label for="bulk-successor">统一设置新主监控群</label>
+          <select id="bulk-successor" class="form-input"></select>
+          <label><input type="checkbox" id="bulk-keep-old" checked> 保留原主监控群作为分发群</label>
+          <button class="btn btn-sm" id="bulk-apply">应用到勾选玩家</button>
+          <span id="bulk-help" class="form-help" role="status"></span>
+        </div>
         <div id="mixed-bar" class="mt-8" hidden>
           <button class="btn btn-primary" id="mixed-submit">一键提交全部增删</button>
           <span id="mixed-summary" class="form-help" role="status"></span>
@@ -712,9 +719,40 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const mixedSubmit=document.getElementById("mixed-submit");
   const preferred=new Map();
   const keepByPlayer=new Map();
+  const bulkTarget=document.getElementById("bulk-successor");
+  const bulkKeep=document.getElementById("bulk-keep-old");
+  const bulkApply=document.getElementById("bulk-apply");
+  const relationIds=()=>new Set([...gapChoices.keys(),...unlinkChoices.keys()]);
+  const pendingIds=()=>new Set([...relationIds(),...preferred.keys()]);
+  function renderBulkSuccessor(candidates){
+    const scope=checked.size?[...checked]:[...relationIds()];
+    document.getElementById("bulk-successor-panel").hidden=!scope.length;
+    const previous=bulkTarget.value;
+    const common=scope.length?[...candidates.get(scope[0]).keys()].filter(
+      gid=>scope.every(sid=>candidates.get(sid).has(gid))
+    ):[];
+    bulkTarget.replaceChildren(new Option(common.length?"请选择共同可用群":"暂无共同可用群",""),
+      ...common.map(gid=>new Option(groupLabel(gid),gid)));
+    bulkTarget.value=common.includes(previous)?previous:"";
+    bulkTarget.disabled=!common.length;
+    bulkTarget.onchange=()=>{bulkApply.disabled=!bulkTarget.value||!!routeEdits.size};
+    bulkTarget.onchange();
+    bulkApply.textContent="应用到 "+scope.length+(checked.size?" 位勾选玩家":" 位待增删玩家");
+    document.getElementById("bulk-help").textContent=common.length?
+      "包含搜索隐藏项。应用后可逐人调整，确认提交才生效。":
+      "请为这些玩家勾选相同的新增群，或逐人指定剩余分发群。";
+    bulkApply.onclick=()=>{
+      if(!bulkTarget.value||routeEdits.size)return;
+      for(const sid of scope){
+        preferred.set(sid,bulkTarget.value);
+        keepByPlayer.set(sid,bulkKeep.checked);
+      }
+      updateMixed();
+    };
+  }
   function updateSuccessors(){
     const candidates=new Map();
-    for(const sid of new Set([...gapChoices.keys(),...unlinkChoices.keys()])){
+    for(const sid of new Set([...relationIds(),...checked])){
       const p=players.get(sid);
       const removed=unlinkChoices.get(sid)||new Set();
       const options=new Map();
@@ -727,6 +765,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       }
       candidates.set(sid,options);
     }
+    renderBulkSuccessor(candidates);
     for(const [sid,gid] of preferred)if(!candidates.get(sid)?.has(gid))preferred.delete(sid);
     for(const sid of keepByPlayer.keys()){
       if(!candidates.get(sid)?.size||(!preferred.has(sid)&&!unlinkChoices.get(sid)?.has(players.get(sid).primary)))
@@ -756,7 +795,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     mixedSubmit.disabled=!!routeEdits.size;
     document.getElementById("unlink-summary").hidden=mixed&&!routeEdits.size;
     if(mixed){
-      const ids=new Set([...gapChoices.keys(),...unlinkChoices.keys()]);
+      const ids=pendingIds();
       let removed=0;
       for(const sid of ids){
         const set=unlinkChoices.get(sid)||new Set();
@@ -813,7 +852,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const per_player={},snapshot={},groups=new Set(),lines=[],policies={};
     const additions=Object.create(null);
     const bySession=new Map(Array.from(selected.values(),g=>[g.session,g]));
-    for(const sid of new Set([...unlinkChoices.keys(),...gapChoices.keys()])){
+    for(const sid of pendingIds()){
       const p=players.get(sid);
       const set=unlinkChoices.get(sid)||new Set();
       per_player[sid]=Array.from(set);
