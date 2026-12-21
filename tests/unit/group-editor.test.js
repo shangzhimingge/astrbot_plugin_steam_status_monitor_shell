@@ -95,7 +95,7 @@ async function page(extra = []) {
       }
       if (endpoint === "bindings") return {bindings: [{steamid: y, nickname: "备注乙"}]};
       if (endpoint === "push/settings") return {...server.push};
-      if (endpoint === "settings") {
+      if (endpoint === "settings" || endpoint === "settings/mapping") {
         if (server.settingsError) throw new Error(server.settingsError);
         return server.settings;
       }
@@ -2480,7 +2480,7 @@ test("G8: mapping uses the common review, pins original rows and saves just the 
   assert.deepEqual(p.posts, [{endpoint: "settings/update", payload: {steam_group_mapping: [existing, added]}}]);
   assert.equal(p.reads.filter(r => r === "groups").length, 2);
   assert.equal(p.reads.filter(r => r === "bindings").length, 2);
-  assert.equal(p.reads.filter(r => r === "settings").length, 3);
+  assert.equal(p.reads.filter(r => r === "settings/mapping").length, 3);
   assert.equal(field.value, existing + "\n" + added);
   assert.match(p.get("quick-result").textContent, /部分映射未导入/);
   assert.equal(p.unload(), false);

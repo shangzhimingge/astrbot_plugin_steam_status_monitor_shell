@@ -1,5 +1,3 @@
-import traceback
-
 from ...application.services.rank_view import parse_rank_period
 from ...shared.logging import logger
 from ...shared.utils.notify_session import BINDING_CONFLICT, accepts_binding
@@ -17,8 +15,8 @@ async def render_and_send(plugin, event, group_id, days, period_label, is_all=Fa
             return
         yield event.image_result(tmp_path)
     except Exception as exc:
-        logger.error(f"[排行榜] 渲染失败: {exc}\n{traceback.format_exc()}")
-        yield event.plain_result(f"排行榜生成失败: {exc}")
+        logger.error(f"[排行榜] 渲染失败: {type(exc).__name__}")
+        yield event.plain_result(f"排行榜生成失败（{type(exc).__name__}），请检查字体资源和网络连接。")
 
 
 async def rank(plugin, event, period: str = ""):

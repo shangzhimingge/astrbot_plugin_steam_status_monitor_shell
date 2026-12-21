@@ -323,8 +323,8 @@ class StatusChangeTrackingMixin:
 
     def _enqueue_presence(self, group_id, sid, player_name, event_time, kind, online_minutes):
         """presence 通知入队，复用游戏通知的合并发送、去重与失败重试管线。"""
-        if not self.config.get("notify_send_text", True):
-            # 上线/下线是纯文本通知；文本关闭时没有可发送内容，直接丢弃
+        from ...plugin.web_fields import presence_options
+        if not any(presence_options(self.config)):
             return
         enqueue_notifications(self, group_id, [{
             "type": kind,

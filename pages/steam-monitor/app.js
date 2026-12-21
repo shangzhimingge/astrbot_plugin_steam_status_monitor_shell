@@ -636,6 +636,7 @@ const healthLabels=new Map([
   ["stale_preference","玩家偏好已不在本群监控范围"],
   ["keys_unavailable","没有可用 Key · 请查看轮询诊断"],
   ["invalid_session","推送会话缺失、失效或与群不符"],
+  ["qq_official_sdk_truncates_group_openid","QQ 官方适配器可能截断含下划线的群 OpenID，已暂停主动投递。请核对宿主版本；群内指令仍可用。"],
   ["left_group","已退群 · 绑定账号的完整群目录中没有此群"],
   ["directory_unknown","群目录未知 · 未取得完整目录，尚未确认入群状态"],
   ["disabled","监控已停用"],
@@ -766,8 +767,8 @@ async function postGroupChange(request,rejected){
 }
 
 async function readMapping(){
-  const settings=await API.get("/api/settings");
-  const rows=settings?.steam_group_mapping??[];
+  const settings=await API.get("/api/settings/mapping");
+  const rows=settings?.steam_group_mapping;
   if(!settings||typeof settings!=="object"||Array.isArray(settings)||settings.error||
      settings.ok===false||settings.status==="error"||!Array.isArray(rows)||rows.some(row=>typeof row!=="string"))
     throw new Error(settings?.error||settings?.message||"监控映射格式异常，请检查插件配置");
@@ -1059,7 +1060,40 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       <div class="form-group"><label class="form-label">备注名（可选）</label><input id="bind-nick" class="form-input"></div>
       <div class="modal-actions"><button class="btn" onclick="document.getElementById('bind-modal').classList.remove('show')">取消</button><button class="btn btn-primary" id="bind-confirm">确认</button></div></div></div>`;
   let sel=gids[0]||null;
-  let groupNames=Object.create(null);
+  let groupNames=Object.create(null),groupAliases=Object.create(null),groupEnabled=Object.create(null);
+  async function editGroupOption(gid,rename){
+    if(!allowIndependentAction()||!revision)return;
+    const change={group_id:gid,graph_revision:revision};
+    if(rename){
+      const previous=groupAliases[gid]||"";
+      const value=await showPageDialog({title:"群备注 · "+gid,label:"仅作本地显示，最多 48 字。清空恢复群名。",mode:"prompt",value:previous});
+      if(value===null||value===previous)return;
+      if(Array.from(value).length>48){toast("备注最多 48 字","error");return}
+      Object.assign(change,{alias:value,previous});
+    }else{
+      change.enabled=!groupEnabled[gid];
+      const action=change.enabled?"恢复监控或分发接收":"暂停监控及分发接收";
+      if(!await pageConfirm(`${action}：${groupNames[gid]||gid}（${gid}）？立即保存，不删除玩家。主群暂停后，依赖它的分发群也会停止获取新状态。`))return;
+    }
+    if(!panel.isConnected||!allowIndependentAction())return;
+    groupCommit.busy=true;
+    renderDraft();
+    try{
+      const result=await API.post("/api/groups/preferences",change);
+      if(!result?.ok)throw new Error(result?.message||result?.error||"群设置未确认");
+      if(!rename){
+        groupCommit.readRequired="saved";
+        await readBack();
+        if(groupCommit.readRequired)throw new Error("未能回读监控关系");
+      }
+      const read=await loadNames(false);
+      if(!read||(rename?(groupAliases[gid]||"")!==change.alias:groupEnabled[gid]!==change.enabled))
+        throw new Error("群设置回读不一致");
+      toast(rename?"已更新本地备注":change.enabled?"已恢复监控或分发接收":"已暂停监控或分发接收");
+    }catch(error){
+      toast((error.message||"请求失败")+"，请重新读取核对，勿重复提交","error");
+    }finally{groupCommit.busy=false;if(panel.isConnected)renderDraft()}
+  }
   const list=document.getElementById("group-list");
   const groupRows=new Map();
   const detailHeader=document.getElementById("group-detail-header");
@@ -1098,7 +1132,14 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   };
   function renderDetailHeader(gid){
     const gname=groupNames[gid]||`群${gid}`;
-    detailHeader.innerHTML=`<div class="flex-between mb-16"><div><span class="card-title" style="margin-bottom:0">${escapeHtml(gname)}</span>${gname!==`群${gid}`&&gname!==gid?`<div style="font-size:12px;color:var(--text-muted);margin-top:4px">ID: ${escapeHtml(gid)}</div>`:``}</div><div class="flex gap-8"><button class="btn btn-primary btn-sm" onclick="prepareGroupInput(${jsArg(gid)})">添加或导入</button></div></div>`;
+    const tools=revision&&Object.hasOwn(groupEnabled,gid)?`
+      <button id="group-alias" class="btn btn-sm">群备注</button>
+      <button id="group-switch" class="btn btn-sm">${groupEnabled[gid]?"暂停监控":"恢复监控"}</button>`:"";
+    detailHeader.innerHTML=`<div class="flex-between mb-16"><div><span class="card-title" style="margin-bottom:0">${escapeHtml(gname)}</span>${gname!==`群${gid}`&&gname!==gid?`<div style="font-size:12px;color:var(--text-muted);margin-top:4px">ID: ${escapeHtml(gid)}</div>`:``}</div><div class="flex gap-8 flex-wrap"><button class="btn btn-primary btn-sm" onclick="prepareGroupInput(${jsArg(gid)})">添加或导入</button>${tools}</div></div>`;
+    if(tools){
+      byId("group-alias").onclick=()=>editGroupOption(gid,true);
+      byId("group-switch").onclick=()=>editGroupOption(gid,false);
+    }
   }
   async function renderDetail(gid){
     renderDetailHeader(gid);
@@ -2244,6 +2285,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
           return;
         }
       }
+      const membershipChanged=gids.length!==snapshot.gids.length||snapshot.gids.some(id=>!Object.hasOwn(groups,id));
       ({groups,binds,gids,players,orderedPlayers,revision}=snapshot);
       pickerRows.clear();
       updateGroupOrder();
@@ -2280,6 +2322,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         }
         backupStatus.textContent=groupCommit.message;
         return;
+      }
+      if(membershipChanged){
+        await loadNames(false);
+        if(!panel.isConnected)return;
       }
       groupCommit.readRequired="";
       groupCommit.message=reason==="saved"?"已保存，监控关系已刷新。":"已重新读取关系，请核对当前状态与草稿。";
@@ -2787,6 +2833,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     try{
       const r=await API.get(refresh?"/api/groups/names?refresh=1":"/api/groups/names");
       if(!list.isConnected||version!==current)return;
+      groupEnabled=Object.assign(Object.create(null),r.group_enabled);
+      groupAliases=Object.assign(Object.create(null),r.group_aliases);
       const previousNames=groupNames;
       const namesOnly=scopeKey&&!restored.length&&!selected.size&&!pending.size&&!groupBatch;
       directory=orderedDirectory(r.joined_groups||[],groups,"name");
@@ -2808,7 +2856,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       for(const [gid,{label}] of groupRows){
         if(previousNames[gid]!==groupNames[gid])label.innerHTML=listLabel(gid);
       }
-      if(sel&&previousNames[sel]!==groupNames[sel])renderDetailHeader(sel);
+      if(sel)renderDetailHeader(sel);
       orderedGroups=orderedDirectory(directory,groups,sortGroups.value||"active");
       if(namesOnly){
         pickerRows.clear();
@@ -2821,6 +2869,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       const targets=document.getElementById("monitor-targets");
       for(const option of targets.options)option.label=groupNames[option.value]||option.value;
       if(refresh)toast(status.textContent,r.available_count?"success":"error");
+      return true;
     }catch(e){
       if(!list.isConnected||version!==current)return;
       status.textContent="群列表加载失败，请刷新或手动指定目标。";
@@ -2994,6 +3043,12 @@ const SELV={
   ]
 };
 
+function clearField(key,configured){
+  return configured?`<label class="filter-switch"><input type="checkbox" data-clear="${escapeAttr(key)}"> 保存时清空此项</label>`:"";
+}
+function clearedFields(){
+  return Array.from(document.querySelectorAll("#content [data-clear]:checked"),input=>input.dataset.clear);
+}
 async function renderQQOfficial(){
   const visit=viewVersion;
   const data=await API.get("/api/qq-official/settings");
@@ -3005,8 +3060,8 @@ async function renderQQOfficial(){
       <div class="flex-between mb-20"><div><div class="card-title">基础接入配置</div><p class="form-help">配置仅保存在当前插件中；密钥读取时自动脱敏。修改后建议重载插件。</p></div><label class="toggle"><input type="checkbox" id="qq-official-enabled" aria-label="启用官方机器人接入" ${data.qq_official_enabled?"checked":""}><span class="slider"></span></label></div>
       <div class="settings-grid">
         <div class="form-group"><label class="form-label" for="qq-appid">机器人 AppID</label><input id="qq-appid" class="form-input" inputmode="numeric" maxlength="20" value="${escapeAttr(data.qq_official_appid||"")}" placeholder="QQ 开放平台 AppID"><p class="form-help">5 至 20 位数字。</p></div>
-        <div class="form-group"><label class="form-label" for="qq-secret">机器人密钥</label><div class="secret-input"><input id="qq-secret" class="form-input" type="password" maxlength="256" value="${escapeAttr(data.qq_official_secret||"")}" placeholder="QQ 开放平台机器人密钥"><button class="btn btn-sm" type="button" onclick="toggleQQSecret()">显示/隐藏</button></div><p class="form-help">保留脱敏值不会覆盖现有密钥。</p></div>
-        <div class="form-group settings-span"><label class="form-label" for="qq-callback">回调地址</label><input id="qq-callback" class="form-input" type="url" value="${escapeAttr(data.qq_official_callback_url||"")}" placeholder="https://example.com/qq/webhook"><p class="form-help">仅 Webhook 接入需要，必须是完整 HTTP/HTTPS 地址。</p></div>
+        <div class="form-group"><label class="form-label" for="qq-secret">机器人密钥</label><div class="secret-input"><input id="qq-secret" class="form-input" type="password" maxlength="256" autocomplete="new-password" placeholder="${data.qq_official_secret?"已配置，留空保留":"QQ 开放平台机器人密钥"}"><button class="btn btn-sm" type="button" onclick="toggleQQSecret()">显示/隐藏</button></div><p class="form-help">${clearField("qq_official_secret",data.qq_official_secret)} 仅输入新密钥时替换。</p></div>
+        <div class="form-group settings-span"><label class="form-label" for="qq-callback">回调地址</label><input id="qq-callback" class="form-input" type="password" autocomplete="new-password" placeholder="${data.qq_official_callback_url?"已配置，留空保留":"https://example.com/qq/webhook"}"><p class="form-help">${clearField("qq_official_callback_url",data.qq_official_callback_url)} 仅 Webhook 接入需要完整 HTTP/HTTPS 地址。</p></div>
         <div class="form-group"><label class="form-label" for="qq-format">消息格式</label><select id="qq-format" class="form-input"><option value="plain" ${data.qq_official_message_format==="plain"?"selected":""}>纯文本（plain）</option><option value="markdown" ${data.qq_official_message_format==="markdown"?"selected":""}>Markdown</option></select></div>
       </div>
     </div>
@@ -3044,11 +3099,13 @@ window.saveQQOfficial=()=>saveForm(async()=>{
   const menuCommands=collectQQMenuCommands();
   if(menuCommands.some(item=>!item.command.startsWith("/")||!item.description)){toast("每个菜单项都需要以 / 开头的指令和说明","error");return}
   const payload={qq_official_enabled:document.getElementById("qq-official-enabled").checked,qq_official_appid:appid,qq_official_secret:document.getElementById("qq-secret").value.trim(),qq_official_callback_url:callback,qq_official_message_format:document.getElementById("qq-format").value,qq_menu_enabled:document.getElementById("qq-menu-enabled").checked,qq_menu_scope:document.getElementById("qq-menu-scope").value,qq_menu_group_openids:document.getElementById("qq-openids").value,qq_menu_commands:menuCommands};
+  const clear=clearedFields();
+  if(clear.length)payload.clear_fields=clear;
   try{const result=await API.post("/api/qq-official/settings",payload);if(result.ok){toast("QQ 官方机器人配置已保存");await renderQQOfficial()}else toast(result.error||"保存失败","error")}catch(error){toast(error.message||"保存失败","error")}
 });
 window.resetQQOfficial=async()=>{if(!await pageConfirm("确认恢复 QQ 官方机器人默认配置？AppID、密钥和面板 ID 将被清空，当前编辑也将丢失。"))return;return saveForm(async()=>{const result=await API.post("/api/qq-official/settings/reset",{});if(result.ok){toast("已恢复默认配置");await renderQQOfficial()}else toast(result.error||"重置失败","error")})};
 const IK=["daily_monitor_backups","font_download_timeout_sec","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_daily_budget","owned_games_grace_days","fixed_poll_interval","retry_times","max_group_size","cache_avatar_hours","cache_avatar_frame_hours","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify"];
-const SEK=["itad_api_key","steam_api_key","sgdb_api_key"];
+
 function bindSettingFields(){
   const field=k=>document.getElementById("cfg-"+k);
   const search=document.getElementById("setting-search");
@@ -3100,6 +3157,20 @@ async function renderSettings(){
   const [data,report]=await Promise.all([API.get("/api/settings"),API.get("/api/test/steam/keys").catch(()=>null)]);
   if(visit!==viewVersion)return;
   const c=document.getElementById("content");
+  if(["glass","classic"].includes(data.image_render_style)&&!SO.includes("image_render_style")){
+    settingSections.find(section=>section.keys.includes("enable_steam_style")).keys.unshift("image_render_style");
+    SO.push("image_render_style");
+    SL.image_render_style="全局图片主题";
+    SELV.image_render_style=[{v:"glass",t:"毛玻璃极光"},{v:"classic",t:"经典"}];
+  }
+  if(typeof data.enable_presence_image==="boolean"&&!SO.includes("enable_presence_image")){
+    settingSections.find(section=>section.keys.includes("notify_send_image")).keys.push("enable_presence_image");
+    SO.push("enable_presence_image");
+    BK.push("enable_presence_image");
+    SL.enable_presence_image="毛玻璃主题下发送上下线图片";
+  }
+  const privateFields=new Set(data.write_only_fields||["itad_api_key","steam_api_key","sgdb_api_key","proxy_url","ssl_ca_file","font_pack_url","itad_api_base","steam_api_base","steam_store_base","sgdb_api_base"]);
+  const configured=new Set(data.configured_fields||[]);
   let h=`<div class="flex-between mb-12"><h2 class="page-title">插件设置</h2>
     <button class="btn" onclick="navigateTo('settings')">重新读取插件配置</button></div>
     <p class="form-help mb-12">按需展开。排行榜时间和接收群在「每日排行榜」设置，密钥检测在「运行诊断」。</p>
@@ -3130,8 +3201,9 @@ async function renderSettings(){
         h+=`<div class="form-group"><label class="form-label" for="cfg-${k}">${l}</label>`;
         if(SELV[k]){
           h+=`<select id="cfg-${k}" class="form-input">${SELV[k].map(o=>`<option value="${escapeAttr(o.v)}" ${String(data[k])===String(o.v)?"selected":""}>${escapeHtml(o.t)}</option>`).join("")}</select>`;
-        }else if(SEK.includes(k)){
-          h+=`<input id="cfg-${k}" class="form-input" autocomplete="new-password" type="password" placeholder="${data[k]?"已配置，留空保留":"未配置"}" ${steam&&!slots?"disabled":""}>`;
+        }else if(privateFields.has(k)){
+          const exists=configured.has(k)||!!data[k];
+          h+=`<input id="cfg-${k}" class="form-input" autocomplete="new-password" type="password" placeholder="${exists?"已配置，留空保留":"未配置"}" ${steam&&!slots?"disabled":""}>${clearField(k,!steam&&exists)}`;
           if(steam&&!slots)h+='<p class="form-help">密钥状态读取失败，请重新读取配置后再编辑密钥。</p>';
         }else{
           h+=`<input id="cfg-${k}" class="form-input" type="${IK.includes(k)?"number":"text"}" value="${escapeAttr(data[k]??"")}">`;
@@ -3175,7 +3247,7 @@ async function renderSettings(){
         continue;
       }
       if(original.get(key)===valueOf(key))continue;
-      if(SEK.includes(key)){
+      if(privateFields.has(key)){
         if(!field.disabled&&field.value.trim())patch[key]=field.value.trim();
         continue;
       }
@@ -3185,8 +3257,11 @@ async function renderSettings(){
       const value=BK.includes(key)?field.checked:IK.includes(key)?Number(field.value):field.value;
       if(value!==data[key])patch[key]=value;
     }
+    const clear=clearedFields();
+    if(clear.length)patch.clear_fields=clear;
     if(!Object.keys(patch).length){toast("没有改动");return}
-    if(patch.key_edits&&Object.values(patch.key_edits.slots).includes(null)&&!await pageConfirm("确认移除勾选的 Steam Key 并保存其他修改？"))return;
+    if((patch.clear_fields||Object.values(patch.key_edits?.slots||{}).includes(null))&&
+       !await pageConfirm("确认清空勾选的配置或移除密钥，并保存其他修改？"))return;
     return saveForm(async()=>{
       const result=await API.post("/api/settings/update",patch);
       if(!result.ok)throw new Error(result.error||result.message||"保存失败");

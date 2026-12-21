@@ -36,8 +36,12 @@ from ...plugin.runtime_config import (
 from ...shared.network import httpx_client_kwargs
 from ...shared.logging import logger
 from ...application.services.rank_view import update_rank_push
-from ...shared.utils.notify_session import accepts_binding, bound_group_platform, compatible_session, is_valid_group_id
+from ...shared.utils.notify_session import (
+    accepts_binding, bound_group_platform, compatible_session, delivery_block_reason,
+    is_valid_group_id, parse_group_target,
+)
 from .group_names import promotion_membership
+from ...plugin.web_fields import QQ_PRIVATE, renderer_options, resolve_private_fields, web_settings_payload
 from .statistics import (
     MAX_PROFILE_DAYS,
     _session_interval,
@@ -153,21 +157,22 @@ class _PluginPageRequest:
         return payload
 
 
-def safe_api(handler):
+def safe_api(handler, *, require_login=False):
     """Catch handler failures and return a consistent Plugin Pages error."""
 
     @wraps(handler)
     async def wrapper(*_args, **_kwargs):
         try:
-            return await handler(_PluginPageRequest())
+            req = _PluginPageRequest()
+            if require_login and (not isinstance(req.username, str) or not req.username.strip()):
+                return error_response("请先登录 AstrBot 管理后台", status_code=401,
+                                      headers={"Cache-Control": "no-store"})
+            return await handler(req)
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.error(
-                f"[WebAdmin] API 异常 {handler.__name__}: {e}",
-                exc_info=True,
-            )
-            return error_response(str(e), status_code=500)
+            logger.error("[WebAdmin] API 异常 %s: %s", handler.__name__, type(e).__name__)
+            return error_response("请求处理失败，请核对当前状态和服务日志", status_code=500)
 
     return wrapper
 
@@ -274,7 +279,7 @@ class WebAdminAPI:
         def r(method, path, handler):
             context.register_web_api(
                 f"/{PLUGIN_NAME}{path}",
-                safe_api(handler),
+                safe_api(handler, require_login=path.startswith(("/settings", "/qq-official/"))),
                 [method],
                 f"Steam Monitor Page: {handler.__name__}",
             )
@@ -292,6 +297,7 @@ class WebAdminAPI:
         r("GET", "/heatmap/activity", self._api_heatmap_activity)
         r("GET", "/groups", self._api_groups_list)
         r("GET", "/groups/names", self._api_groups_names)
+        r("POST", "/groups/preferences", self._api_group_options)
         r("GET", "/groups/health", self._api_groups_health)
         r("POST", "/groups/maintenance", self._api_maintenance)
         r("GET", "/groups/notifications", self._api_notification_preferences)
@@ -321,6 +327,7 @@ class WebAdminAPI:
         r("POST", "/push/groups/remove", self._api_push_group_remove)
         r("POST", "/push/rank-scope", self._api_push_rank_scope)
         r("GET", "/settings", self._api_settings_get)
+        r("GET", "/settings/mapping", self._api_settings_mapping)
         r("POST", "/settings/update", self._api_settings_update)
         r("GET", "/qq-official/settings", self._api_qq_official_settings_get)
         r("POST", "/qq-official/settings", self._api_qq_official_settings_update)
@@ -468,7 +475,7 @@ class WebAdminAPI:
                 rank_data, period_label,
                 font_path=font_path,
                 proxy=getattr(p, "proxy", None),
-                cover_fetcher=cover_fetcher,
+                cover_fetcher=cover_fetcher, **renderer_options(p),
             )
             encoded = base64.b64encode(img_bytes).decode("ascii")
             return json_response({"data_url": f"data:image/png;base64,{encoded}"})
@@ -724,7 +731,61 @@ class WebAdminAPI:
         directory = await self._response_cache.get_or_create(
             ("group_names", routes), 60, lambda: group_directory(self.plugin, refresh)
         )
-        return json_response(directory)
+        # Overlay local labels after the cached platform lookup, never change identity.
+        p = self.plugin
+        members = MonitorGroups(p).members
+        aliases = {g: v for g, v in getattr(p, "group_aliases", {}).items() if g in members}
+        switches = getattr(p, "group_monitor_enabled", {})
+        return json_response({
+            **directory,
+            "group_names": {**directory.get("group_names", {}), **aliases},
+            "group_aliases": aliases,
+            "group_enabled": {g: switches.get(g, True) for g in members},
+            "joined_groups": [
+                {**item, "name": aliases[item["id"]]} if item.get("id") in aliases
+                and not item.get("conflict") else item for item in directory.get("joined_groups", [])
+            ],
+        }, headers={"Cache-Control": "no-store"})
+
+    @_dashboard_api("群设置未确认，请刷新后核对，不要重复提交。")
+    async def _api_group_options(self, request, *, headers):
+        from ...infrastructure.persistence.plugin_data import set_group_alias
+        p = self.plugin
+        try:
+            data, revision = await self._graph_request(request)
+            gid = data.get("group_id")
+            if not isinstance(gid, str) or not is_valid_group_id(gid) or gid not in MonitorGroups(p).members:
+                raise ValueError
+            if "graph_revision" not in data:
+                raise _GraphConflict
+            self._check_graph(revision)
+            if set(data) == {"group_id", "graph_revision", "alias", "previous"}:
+                if getattr(p, "group_aliases", {}).get(gid, "") != data["previous"]:
+                    raise _GraphConflict
+                set_group_alias(p, gid, data["alias"])
+            elif set(data) == {"group_id", "graph_revision", "enabled"} and type(data["enabled"]) is bool:
+                if p.group_monitor_enabled.get(gid, True) == data["enabled"]:
+                    raise _GraphConflict
+                if data["enabled"]:
+                    result = await p.monitor_control.start(gid, p.notify_sessions.get(gid))
+                else:
+                    gate = getattr(p, "_poll_gate", None)
+                    if (gate and gate.locked()) or getattr(p, "_poll_stopping", False):
+                        return error_response("正在轮询或停机，请稍后再试", status_code=409, headers=headers)
+                    result = p.monitor_control.stop(gid)
+                if not result.ok:
+                    return error_response(result.message, status_code=409, headers=headers)
+            else:
+                raise ValueError
+        except _GraphConflict:
+            return error_response("群设置已变化，请重新读取", status_code=409, headers=headers)
+        except (ValueError, TypeError):
+            return error_response("请选择有效群聊，备注限 48 个可见字符", status_code=400, headers=headers)
+        except MonitorWriteError:
+            return error_response("保存失败，请检查数据文件和权限", status_code=500, headers=headers)
+        finally:
+            self._invalidate_statistics_cache()
+        return json_response({"ok": True}, headers=headers)
 
     @_dashboard_api("操作异常，请回读核对状态，勿重复提交。")
     async def _api_maintenance(self, request, *, headers):
@@ -1110,7 +1171,6 @@ class WebAdminAPI:
 
     @_report_write_failure
     async def _api_groups_delete_batch(self, request, *, mixed=False):
-        from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session
         try:
             data, revision = await self._graph_request(request)
         except Exception:
@@ -1176,9 +1236,7 @@ class WebAdminAPI:
         sessions = getattr(self.plugin, "notify_sessions", {}) or {}
         groups = {}
         for raw in targets:
-            target = raw.strip()
-            session = target if is_sendable_group_session(target) else ""
-            gid = extract_group_session_id(session) if session else target
+            gid, session = parse_group_target(self.plugin, raw)
             if not is_valid_group_id(gid):
                 return error_response("目标群无效，本批未删除", status_code=400)
             if (not compatible_session(gid, groups.get(gid), session)
@@ -1267,7 +1325,10 @@ class WebAdminAPI:
             for sid, keep in policies.items():
                 if sid not in successors:
                     raise ValueError(f"{sid} 没有可切换的新主监控群")
-                if keep and not is_sendable_group_session(sessions.get(snapshot[sid]["primary"])):
+                original = snapshot[sid]["primary"]
+                if keep and not accepts_binding(self.plugin, original, sessions.get(original)):
+                    raise ValueError(f"{sid} 原主群会话不匹配")
+                if keep and not sessions.get(original):
                     raise ValueError(f"{sid} 原主群缺少有效推送会话")
         except ValueError as exc:
             return _monitor_error(f"{exc}。本批未修改。")
@@ -1384,16 +1445,13 @@ class WebAdminAPI:
             data, revision = await self._graph_request(request)
         except Exception:
             return json_response({"error": "invalid JSON"}, status_code=400)
-        from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session
 
         raw_targets = data.get("group_ids", [data.get("group_id")])
         if not isinstance(raw_targets, list) or not raw_targets:
             return error_response("请选择目标群", status_code=400)
         targets = {}
         for raw in raw_targets:
-            target = str(raw or "").strip()
-            session = target if is_sendable_group_session(target) else ""
-            gid = extract_group_session_id(session) if session else target
+            gid, session = parse_group_target(self.plugin, raw)
             if not is_valid_group_id(gid):
                 return error_response("无效的群号或会话", status_code=400)
             if gid in targets and (not compatible_session(gid, targets[gid], session)
@@ -1573,7 +1631,7 @@ class WebAdminAPI:
             patch = rank_push_patch(data)
             if not patch or patch.keys() != data.keys():
                 raise ValueError("仅支持设置排行榜推送小时和分钟")
-            save_settings_patch(p, patch)
+            save_settings_patch(p, patch, require_save=True)
         except ValueError as exc:
             return json_response({"error": str(exc)}, status_code=400)
         except ConfigSaveError as exc:
@@ -1631,17 +1689,17 @@ class WebAdminAPI:
 
     # ────── Settings ──────
 
+    @_dashboard_api("读取监控映射失败")
+    async def _api_settings_mapping(self, request, *, headers):
+        return json_response({"steam_group_mapping": self.plugin.config.get("steam_group_mapping", [])},
+                             headers=headers)
+
     async def _api_settings_get(self, request):
-        p = self.plugin
-        config = dict(p.config)
-        config.setdefault("daily_monitor_backups", 0)
-        for key in ("steam_api_key", "sgdb_api_key", "itad_api_key", "qq_official_secret"):
-            if config.get(key):
-                config[key] = "******"
-        config.pop("steam_api_keys", None)
-        config.pop("poll_alert_session", None)
-        config.pop("web_port", None)
-        return json_response(config)
+        data = web_settings_payload(self.plugin.config)
+        style = renderer_options(self.plugin).get("style")
+        if style:
+            data["image_render_style"] = style
+        return json_response(data, headers={"Cache-Control": "no-store"})
 
     @_report_write_failure
     async def _api_settings_update(self, request):
@@ -1662,13 +1720,15 @@ class WebAdminAPI:
             sessions = dict(getattr(p, "notify_sessions", {}))
             for index, row in enumerate(entries, 1):
                 try:
-                    _, gid, session = mapping(row)
+                    _, gid, session = mapping(row, p)
                     if session and not compatible_session(gid, sessions.setdefault(gid, session), session):
                         return _monitor_error(f"第{index}行群 {gid} 会话冲突，请核对平台后重试。")
                 except ValueError as exc:
                     return error_response(f"第{index}行：{exc}", status_code=400)
         try:
-            publish_patch(p, validated_patch(apply_key_edits(p, data)))
+            patch = validated_patch(apply_key_edits(p, resolve_private_fields(data)))
+            if patch:
+                publish_patch(p, patch, require_save=True)
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
         except ConfigSaveError as exc:
@@ -1695,13 +1755,12 @@ class WebAdminAPI:
             key: config.get(key, default)
             for key, default in QQ_OFFICIAL_DEFAULTS.items()
         }
-        payload["qq_official_secret"] = mask_secret(
-            payload["qq_official_secret"]
-        )
+        for key in QQ_PRIVATE:
+            payload[key] = mask_secret(payload[key])
         return payload
 
     async def _api_qq_official_settings_get(self, request):
-        return json_response(self._qq_official_settings_payload())
+        return json_response(self._qq_official_settings_payload(), headers={"Cache-Control": "no-store"})
 
     async def _api_qq_official_settings_update(self, request):
         try:
@@ -1712,8 +1771,13 @@ class WebAdminAPI:
             return json_response({"error": "配置内容必须是对象"}, status_code=400)
 
         try:
+            patch = resolve_private_fields(data, QQ_PRIVATE)
+            current = {k: self.plugin.config.get(k, v) for k, v in QQ_OFFICIAL_DEFAULTS.items()}
+            for key in ("qq_official_enabled", "qq_menu_enabled"):
+                if key in patch and type(patch[key]) is not bool:
+                    raise ValueError("开关必须为布尔值")
             settings = normalise_qq_official_settings(
-                data,
+                {**current, **patch},
                 current_secret=str(
                     self.plugin.config.get("qq_official_secret", "") or ""
                 ),
@@ -1721,23 +1785,20 @@ class WebAdminAPI:
         except ValueError as exc:
             return json_response({"error": str(exc)}, status_code=400)
 
-        for key, value in settings.items():
-            self.plugin.config[key] = value
-        self.plugin.config.save_config()
-        return json_response({
-            "ok": True,
-            "settings": self._qq_official_settings_payload(),
-        })
+        return self._save_qq_settings(settings)
+
+    def _save_qq_settings(self, settings):
+        from ...shared.logging import register_sensitive_values
+        try:
+            save_settings_patch(self.plugin, settings, require_save=True)
+        except ConfigSaveError as exc:
+            return json_response({"error": str(exc)}, status_code=500)
+        register_sensitive_values(*(settings.get(key) for key in QQ_PRIVATE))
+        return json_response({"ok": True, "settings": self._qq_official_settings_payload()},
+                             headers={"Cache-Control": "no-store"})
 
     async def _api_qq_official_settings_reset(self, request):
-        for key, value in QQ_OFFICIAL_DEFAULTS.items():
-            self.plugin.config[key] = list(value) if isinstance(value, list) else value
-        self.plugin.config["qq_menu_panel_id"] = ""
-        self.plugin.config.save_config()
-        return json_response({
-            "ok": True,
-            "settings": self._qq_official_settings_payload(),
-        })
+        return self._save_qq_settings({**QQ_OFFICIAL_DEFAULTS, "qq_menu_panel_id": ""})
 
     # ────── Search ──────
 
@@ -1847,7 +1908,7 @@ class WebAdminAPI:
         for gid in [owner, *p.push_groups.get(sid, ())]:
             policies[gid] = {}
             eligible = bool(p.group_monitor_enabled.get(gid, True)
-                            and bound_group_platform(p.notify_sessions.get(gid), gid))
+                            and not delivery_block_reason(p, p.notify_sessions.get(gid), gid))
             for kind in ("start", "end", "network", "online", "offline", "owned", "achievement"):
                 rule = resolve_notification_policy(p.config, recipient_group_id=gid, sid=sid, kind=kind,
                                                    overrides=p.notification_overrides,
@@ -1867,6 +1928,7 @@ class WebAdminAPI:
         # 只读本地快照，不沿用统计缓存；手动冷却与 Key 退避是独立的限制。
         return json_response({
             **self.plugin.poll_diagnostics(),
+            **({"delivery": self.plugin._last_delivery} if getattr(self.plugin, "_last_delivery", None) else {}),
             "wait_seconds": self.plugin.manual_poll_wait(),
         }, headers=headers)
 

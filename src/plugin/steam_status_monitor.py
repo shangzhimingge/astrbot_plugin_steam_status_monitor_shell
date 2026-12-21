@@ -21,7 +21,12 @@ from ..application.services.polling_tracking import PollingTrackingMixin
 from ..domain.monitoring import MonitorStateStore, StateBackedMonitorMixin
 from ..presentation.commands import achievement_admin, monitor, ops, rank, store
 from ..presentation.renderers.superpower import SuperpowerPicker
-from ..presentation.web.admin_api import WebAdminAPI
+try:
+    from ..presentation.web.admin_api import WebAdminAPI
+except ModuleNotFoundError as exc:
+    if exc.name != "astrbot.api.web":
+        raise
+    WebAdminAPI = None
 from ..infrastructure.persistence.plugin_data import PersistenceMixin
 from ..infrastructure.fonts import FontPackService
 from ..infrastructure.clients.steam import SteamClientMixin, initialize_steam_store_client, close_steam_store_client
@@ -180,9 +185,13 @@ class SteamStatusMonitorV3(
         self.owned_games = OwnedGamesService(self)
         self._owned_games_task = asyncio.create_task(self.owned_games.run_loop())
         # --- AstrBot Plugin Pages 管理后台 ---
-        self.web_api = WebAdminAPI(self)
-        self.web_api.register_routes(context)
-        logger.info("[WebAdmin] 管理页面已注册到 AstrBot 内置 WebUI")
+        self.web_api = None
+        if WebAdminAPI is not None and callable(getattr(context, "register_web_api", None)):
+            self.web_api = WebAdminAPI(self)
+            self.web_api.register_routes(context)
+            logger.info("[WebAdmin] 管理页面已注册到 AstrBot 内置 WebUI")
+        else:
+            logger.warning("[WebAdmin] 宿主缺少 Plugin Pages 接口，仅启用指令和监控。请升级 AstrBot 后使用管理页面。")
 
     async def terminate(self):
         '''插件被卸载/停用时取消所有后台任务并保存持久化数据'''

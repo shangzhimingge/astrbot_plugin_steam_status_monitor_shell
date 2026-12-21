@@ -10,7 +10,7 @@ from ...presentation.renderers.rank import render_rank_image
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
 from ...shared.utils.notify_session import (
-    bound_group_platform, is_sendable_group_session, is_valid_group_id,
+    delivery_block_reason, is_valid_group_id, send_group_message,
 )
 
 
@@ -129,13 +129,14 @@ class RankViewService:
             return await plugin.get_game_cover_url(gameid)
 
         font_path = resolve_font_path("NotoSansHans-Regular.otf")
+        from ...plugin.web_fields import renderer_options
         img_bytes = await render_rank_image(
             plugin.data_dir,
             rank_data,
             period_label,
             font_path=font_path,
             proxy=plugin.proxy,
-            cover_fetcher=cover_fetcher,
+            cover_fetcher=cover_fetcher, **renderer_options(plugin),
             avatar_frame_paths=avatar_frame_paths,
         )
         if not img_bytes:
@@ -217,7 +218,8 @@ class RankViewService:
         for scope in self._push_scopes():
             group_id, _ = scope
             session = sessions.get(group_id)
-            if bound_group_platform(session, group_id) and plugin._rank_push_allowed(now_dt, group_id):
+            if (not delivery_block_reason(plugin, session, group_id)
+                    and (now_dt is None or plugin._rank_push_allowed(now_dt, group_id))):
                 targets[scope] = session
         return targets
 
@@ -232,11 +234,13 @@ class RankViewService:
             )
             return
 
+        # Manual tests bypass quiet hours only, never account/scope checks.
+        targets = self.scheduled_targets(None) if scheduled_targets is None else dict(scheduled_targets)
         rendered_files = {}
         try:
             for scope in scopes:
                 target_group_id, data_group_id = scope
-                if scheduled_targets is not None and scope not in scheduled_targets:
+                if scope not in targets:
                     continue
                 render_key = (
                     ("global", None)
@@ -261,7 +265,7 @@ class RankViewService:
                         rendered_files[render_key] = tmp_path
                     except Exception as exc:
                         logger.error(
-                            f"[排行榜] 渲染群 {data_group_id or '全局'} 昨日榜单失败: {exc}"
+                            f"[排行榜] 渲染群 {data_group_id or '全局'} 昨日榜单失败: {type(exc).__name__}"
                         )
                         rendered_files[render_key] = None
 
@@ -270,24 +274,19 @@ class RankViewService:
                     continue
                 try:
                     session = getattr(plugin, "notify_sessions", {}).get(target_group_id)
-                    if not is_sendable_group_session(session):
-                        logger.warning(
-                            f"[排行榜] 群 {target_group_id} 未找到有效推送会话，跳过"
-                        )
+                    if (session != targets[scope] or scope not in self._push_scopes()
+                            or delivery_block_reason(plugin, session, target_group_id)
+                            or (scheduled_targets is not None
+                                and not plugin._rank_push_allowed(datetime.now(), target_group_id))):
                         continue
-                    # 渲染和前序投递可能跨过静默边界，或期间发生退订、换绑。
-                    if scheduled_targets is not None and (
-                        session != scheduled_targets[scope]
-                        or not plugin._rank_push_allowed(datetime.now(), target_group_id)
-                        or scope not in self._push_scopes()
-                    ):
+                    if await self.send_rank_image(session, tmp_path) is False:
+                        logger.warning("[排行榜] 未匹配投递平台或投递被拦截，请核对账号和群会话")
                         continue
-                    await self.send_rank_image(session, tmp_path)
                     logger.info(f"[排行榜] 已推送昨日排行榜到群 {target_group_id}")
                 except Exception as exc:
-                    logger.error(f"[排行榜] 推送群 {target_group_id} 失败: {exc}")
+                    logger.error(f"[排行榜] 推送群 {target_group_id} 失败: {type(exc).__name__}")
         except Exception as exc:
-            logger.error(f"[排行榜] 每日推送异常: {exc}")
+            logger.error(f"[排行榜] 每日推送异常: {type(exc).__name__}")
         finally:
             for tmp_path in {path for path in rendered_files.values() if path}:
                 try:
@@ -295,12 +294,12 @@ class RankViewService:
                 except OSError as exc:
                     logger.warning(f"[排行榜] 清理临时图片失败 {tmp_path}: {exc}")
 
-    async def send_rank_image(self, session: str, tmp_path: str) -> None:
+    async def send_rank_image(self, session: str, tmp_path: str) -> bool:
         from astrbot.api.event import MessageChain
         from astrbot.api.message_components import Image, Plain
 
-        await self._plugin.context.send_message(
-            session,
+        return await send_group_message(
+            self._plugin, session,
             MessageChain([
                 Plain("📊 昨日游戏时长排行榜来啦！\n"),
                 Image.fromFileSystem(tmp_path),

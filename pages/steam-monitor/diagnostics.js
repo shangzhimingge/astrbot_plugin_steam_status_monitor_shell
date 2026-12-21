@@ -52,7 +52,7 @@ async function renderTest(){
         <div><dt>执行结果</dt><dd id="poll-result"></dd></div>
         <div><dt>下次计划检查</dt><dd id="poll-next"></dd></div>
       </dl>
-      <p id="poll-reasons"></p>
+      <p id="poll-reasons"></p><p id="delivery-report"></p>
       <p>更新诊断只读取记录。手动刷新会查询运行中的监控玩家，可能触发结算和通知。所有管理员共享 60 秒间隔。</p>
       <p id="poll-notice" role="status" aria-live="polite"></p>
     </section>
@@ -109,6 +109,7 @@ async function renderTest(){
     pollReadyAt=0;
     last.textContent=result.textContent=next.textContent="—";
     reasons.textContent="";
+    get("delivery-report").textContent="";
     pollNotice.textContent=message;
   }
   async function readPoll(message=""){
@@ -118,6 +119,10 @@ async function renderTest(){
       if(data?.error||data?.status==="error"||data?.ok===false||typeof data?.in_progress!=="boolean"||
          !pollCount(data.wait_seconds)||(data.next_poll_at!==null&&!pollTime(data.next_poll_at))||
          (data.last!==null&&!validPollRound(data.last)))throw data;
+      const labels={submitted:"已提交平台（不代表已送达）",blocked:"会话不安全，已拦截",rejected:"平台未匹配，请核对账号",failed:"发送异常，请检查连接和权限"};
+      const delivery=data.delivery;
+      get("delivery-report").textContent=delivery&&Object.hasOwn(labels,delivery.result)&&pollTime(delivery.at)?
+        "最近一次群投递："+pollDate(delivery.at)+" · "+labels[delivery.result]:"本次运行暂无群投递记录";
       poll=data;
       pollReadyAt=performance.now()+data.wait_seconds*1000;
       const round=data.last;

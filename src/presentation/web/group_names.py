@@ -155,11 +155,11 @@ async def group_directory(plugin, refresh=False, *, platform_id=None, include_na
                 ids.add(gid)
                 name = str(field("group_name") or "").strip()
                 bound = sessions.get(gid, "")
-                session = build_group_notify_session(pid, gid)
+                session = build_group_notify_session(pid, gid, adapter=getattr(platform.meta(), "name", None))
                 conflict = False
                 if bound:
                     if (isinstance(bound, str) and _platform(plugin, bound) is platform
-                            and extract_group_session_id(bound) == gid):
+                            and extract_group_session_id(bound, adapter=getattr(platform.meta(), "name", None), group_id=gid) == gid):
                         session = bound
                     else:
                         conflict = True

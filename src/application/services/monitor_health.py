@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 
-from ...shared.utils.notify_session import bound_group_platform, is_valid_group_id
+from ...shared.utils.notify_session import bound_group_platform, delivery_block_reason, is_valid_group_id
 
 
 def _valid_player(sid):
@@ -88,8 +88,9 @@ def build_monitor_health(plugin, membership):
             report(code, group_id=gid, size=size, limit=limit)
 
         platform = bound_group_platform(sessions.get(gid), gid)
-        if not platform:
-            report("invalid_session", group_id=gid)
+        reason = delivery_block_reason(plugin, sessions.get(gid), gid)
+        if reason:
+            report(reason, group_id=gid)
             continue
         joined = membership.get(platform)
         if joined is None:

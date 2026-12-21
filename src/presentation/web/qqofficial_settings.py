@@ -35,7 +35,7 @@ def mask_secret(secret: Any) -> str:
     value = str(secret or "")
     if not value:
         return ""
-    return f"{_SECRET_MASK}{value[-4:]}" if len(value) > 4 else _SECRET_MASK
+    return _SECRET_MASK
 
 
 def normalise_qq_official_settings(
