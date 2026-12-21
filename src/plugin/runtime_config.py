@@ -290,7 +290,14 @@ def resume_groups(plugin):
     plugin.running_groups.update(MonitorAdminService(plugin).pollable_groups(plugin.notify_sessions))
 
 
+def check_capacity(p, updates):
+    limit = updates.get("max_group_size")
+    if limit is not None and limit < max(map(len, getattr(p, "group_steam_ids", {}).values()), default=0):
+        raise ValueError("群容量小于现有主群人数，请先移出或转移超额玩家。")
+
+
 def publish_patch(p, updates):
+    check_capacity(p, updates)
     if "ssl_ca_file" in updates:
         try:
             configure_tls(updates["ssl_ca_file"])
@@ -302,6 +309,9 @@ def publish_patch(p, updates):
         if "ssl_ca_file" in updates:
             configure_tls(p.config.get("ssl_ca_file"))
         raise
+    if "daily_monitor_backups" in updates:
+        if getattr(p, "_backup_status", {}).get("keep") != updates["daily_monitor_backups"]:
+            p._backup_status = {"state": "waiting" if updates["daily_monitor_backups"] else "disabled"}
     if "smart_poll_intervals" in updates:
         p.smart_poll_intervals = list(map(int, updates["smart_poll_intervals"].split(",")))
     for field, fallback in (("steam_api_base", "https://api.steampowered.com"),

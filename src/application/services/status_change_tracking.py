@@ -1,6 +1,6 @@
 import time
 
-from ...domain.monitoring.polling import calculate_poll_schedule
+from ...domain.monitoring.polling import calculate_poll_schedule, next_poll_deadline
 from ...domain.monitoring.presence import (
     PRESENCE_OFFLINE_DEBOUNCE_SECONDS,
     PRESENCE_OFFLINE_SUPPRESS_SECONDS,
@@ -46,9 +46,13 @@ class StatusChangeTrackingMixin:
             current_game = status.get("gameextrainfo")
             current_game_name = await self.get_chinese_game_name(current_gameid, current_game) if current_gameid else (current_game or "")
             # The batch request or name lookup may have overlapped a primary switch.
-            if hasattr(self, "monitor_admin") and (
+            def stale():
+                return hasattr(self, "monitor_admin") and (
                     sid not in self.group_steam_ids.get(group_id, ())
-                    or (not skip_push and (group_id not in self.running_groups or not self.group_monitor_enabled.get(group_id, True)))):
+                    or (not skip_push and (group_id not in self.running_groups
+                                           or not self.group_monitor_enabled.get(group_id, True))))
+
+            if stale():
                 continue
             player_name = self._resolve_bind_name(sid, status.get("name") or sid)
             previous = last_states.get(sid)
@@ -62,6 +66,8 @@ class StatusChangeTrackingMixin:
                 status=status,
                 skip_push=skip_push,
             )
+            if stale():
+                continue
             last_states[sid] = status
             next_poll = self.next_poll_time.setdefault(group_id, {})
             poll_interval, poll_level_str = calculate_poll_schedule(
@@ -72,11 +78,7 @@ class StatusChangeTrackingMixin:
                 fixed_interval=self.fixed_poll_interval,
                 intervals=self.smart_poll_intervals,
             )
-            interval_min = poll_interval // 60
-            next_time = ((now // 60) + max(1, (poll_interval + 59) // 60)) * 60
-            if interval_min >= 1 and interval_min in list(self.smart_poll_intervals)[1:]:
-                next_time = ((now // 60) // interval_min + 1) * interval_min * 60
-            next_poll[sid] = next_time
+            next_poll[sid] = next_poll_deadline(now, poll_interval, self.fixed_poll_interval, self.smart_poll_intervals)
             self.__dict__.setdefault("_player_poll", {}).setdefault(sid, {}).update(
                 interval=poll_interval, schedule=poll_level_str)
             # presence 跟踪必须在 next_poll 写入之后：防抖待定要钳制复查轮询，

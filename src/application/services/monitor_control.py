@@ -3,7 +3,7 @@ from typing import Optional
 import time
 
 from ...infrastructure.persistence.monitor_write import monitor_batch, monitor_mutation
-from ...shared.utils.notify_session import is_valid_group_id
+from ...shared.utils.notify_session import BINDING_CONFLICT, accepts_binding, is_valid_group_id
 
 
 @dataclass(frozen=True)
@@ -56,14 +56,14 @@ class MonitorControlService:
     def ensure_running(self, group_id: str, notify_session: Optional[str] = None) -> bool:
         """addid 自动启动：开开关并加入 running，不水合。已在跑则 False。"""
         plugin = self._plugin
-        if group_id in plugin.running_groups:
+        if group_id in plugin.running_groups or not accepts_binding(plugin, group_id, notify_session):
             return False
         plugin.group_monitor_enabled[group_id] = True
         plugin._save_group_switches()
         plugin.running_groups.add(group_id)
         if not hasattr(plugin, "notify_sessions"):
             plugin.notify_sessions = {}
-        if notify_session:
+        if notify_session and not plugin.notify_sessions.get(group_id):
             plugin.notify_sessions[group_id] = notify_session
             plugin._save_notify_session()
         if group_id not in plugin.group_last_states:
@@ -74,36 +74,29 @@ class MonitorControlService:
         plugin = self._plugin
         if not is_valid_group_id(group_id):
             return MonitorControlResult(False, "invalid_group", "请在群聊中使用该命令，私聊无法启动群监控。")
-        with monitor_batch(plugin):
-            plugin.group_monitor_enabled[group_id] = True
-            plugin._save_group_switches()
-            if not getattr(plugin, "API_KEY", ""):
-                return MonitorControlResult(
-                    False,
-                    "missing_api_key",
-                    "未配置 Steam API Key，请先在插件配置中填写 steam_api_key。",
-                )
-            steam_ids = plugin.group_steam_ids.get(group_id, [])
-            if not steam_ids or not any(isinstance(x, str) and x.strip() for x in steam_ids):
-                return MonitorControlResult(
-                    False,
-                    "empty_watchlist",
-                    "未设置监控的 SteamID 列表，请先在插件配置中填写 steam_ids，"
-                    "或使用 /steam addid [SteamID] 添加要监控的玩家。",
-                )
-            if group_id in plugin.running_groups:
-                return MonitorControlResult(False, "already_running", "本群Steam监控已在运行。")
-            plugin.running_groups.add(group_id)
-            if not hasattr(plugin, "notify_sessions"):
-                plugin.notify_sessions = {}
-            if notify_session:
-                plugin.notify_sessions[group_id] = notify_session
-                plugin._save_notify_session()
-            if group_id not in plugin.group_last_states:
-                plugin.group_last_states[group_id] = {}
+        if not accepts_binding(plugin, group_id, notify_session):
+            return MonitorControlResult(False, "account_conflict", BINDING_CONFLICT)
+        steam_ids = tuple(plugin.group_steam_ids.get(group_id, ()))
+        if not any(isinstance(s, str) and s.strip() for s in steam_ids):
+            if not any(group_id in targets for targets in (getattr(plugin, "push_groups", {}) or {}).values()):
+                return MonitorControlResult(False, "empty_watchlist", "本群尚未添加监控或分发玩家。")
+            with monitor_batch(plugin):
+                if notify_session and not plugin.notify_sessions.get(group_id):
+                    plugin.notify_sessions[group_id] = notify_session
+                    plugin._save_notify_session()
+                plugin.group_monitor_enabled[group_id] = True
+                plugin._save_group_switches()
+                plugin.running_groups.discard(group_id)
+            return MonitorControlResult(True, "route_enabled", "已开启本群分发接收，轮询由主监控群负责。")
+        if not getattr(plugin, "API_KEY", ""):
+            return MonitorControlResult(False, "missing_api_key", "未配置 Steam API Key，监控开关未改变。")
+        if not self.ensure_running(group_id, notify_session):
+            return MonitorControlResult(False, "already_running", "本群Steam监控已在运行。")
         status_map = await plugin.fetch_player_statuses_batch(steam_ids) if steam_ids else {}
         now = int(time.time())
         for sid in steam_ids:
+            if group_id not in plugin.running_groups or sid not in plugin.group_steam_ids.get(group_id, ()):
+                continue
             status = status_map.get(sid)
             if not status:
                 continue

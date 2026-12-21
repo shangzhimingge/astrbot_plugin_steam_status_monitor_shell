@@ -374,9 +374,11 @@ class PollingTrackingMixin:
         from ...infrastructure.persistence.monitor_backup_store import MonitorBackupStore
         status = {"day": day, "keep": keep, "attempts": attempts + 1}
         try:
-            MonitorBackupStore(self.data_dir).daily(self, day, keep)
+            status["latest"] = MonitorBackupStore(self.data_dir).daily(self, day, keep)
         except Exception as exc:
             status["state"] = "failed" if attempts >= 2 else "retry"
+            status["reason"] = ("目录权限或磁盘写入失败" if isinstance(exc, OSError)
+                                else "快照、来源索引或监控基线校验失败")
             logger.warning("[监控备份] 快照或清理失败（%s），请检查监控健康、目录权限和磁盘空间", type(exc).__name__)
         else:
             self._backup_day = day

@@ -20,7 +20,7 @@ from .response_cache import AsyncTTLCache
 from ...application.services.monitor_admin import MonitorAdminService
 from ...application.services.monitor_backup import MonitorBackupError, project_monitor_payload
 from ...application.services.monitor_groups import MonitorGroups
-from ...application.services.monitor_health import build_monitor_health
+from ...application.services.monitor_health import build_monitor_health, runtime_issues
 from ...application.services.monitor_restore import ConfirmationTickets, RestoreConfirmations
 from ...domain.monitoring.notification_policy import (
     is_notification_group, normalize_notification_overrides, notification_defaults,
@@ -743,12 +743,14 @@ class WebAdminAPI:
     # ────── Groups ──────
 
     async def _api_groups_list(self, request):
+        compact = getattr(request, "query", {}).get("compact") == "1"
         groups = await self._response_cache.get_or_create(
-            ("groups",),
+            ("groups", compact),
             10,
-            lambda: asyncio.to_thread(build_groups, self.plugin),
+            lambda: asyncio.to_thread(build_groups, self.plugin, compact=True)
+            if compact else asyncio.to_thread(build_groups, self.plugin),
         )
-        return json_response({"groups": groups})
+        return json_response(groups if compact else {"groups": groups})
 
     async def _api_groups_names(self, request):
         from .group_names import group_directory
@@ -789,6 +791,7 @@ class WebAdminAPI:
                 logger.warning("%s", exc)
             report = build_monitor_health(self.plugin, membership)
             members = MonitorGroups(self.plugin).members
+            report["issues"].extend(runtime_issues(self.plugin, members))
             suggest = getattr(request, "query", {}).get("suggest") == "1"
             suggestions = []
             for issue in report["issues"] if suggest else ():
@@ -852,7 +855,9 @@ class WebAdminAPI:
             "settings": settings,
         }
         # 版本仅用于识别过期草稿，覆盖群、可编辑玩家、偏好和继承基线。
-        view["revision"] = hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()
+        view["revision"] = hashlib.sha256(json.dumps(
+            [view, getattr(plugin, "notify_sessions", {}).get(gid)], sort_keys=True
+        ).encode()).hexdigest()
         return view
 
     @_dashboard_api("读取通知偏好失败，请刷新后重试。")
@@ -908,7 +913,8 @@ class WebAdminAPI:
     @_dashboard_api("读取监控备份列表失败，请检查备份目录、链接和读取权限。")
     async def _api_groups_backups(self, request, *, headers):
         store = MonitorBackupStore(self.plugin.data_dir)
-        items = store.list_backups(max_group_size=self.plugin.max_group_size)
+        items = store.list_backups(max_group_size=self.plugin.max_group_size,
+                                   details=getattr(request, "query", {}).get("details") == "1")
         return json_response({"backups": items}, headers=headers)
 
     @_dashboard_api("创建监控备份异常，请先刷新列表核对结果，再检查目录权限和磁盘空间。")
@@ -1464,9 +1470,6 @@ class WebAdminAPI:
                 for gid, session in targets.items():
                     if session and (counts[gid]["primary"] or counts[gid]["push"]):
                         p.notify_sessions[gid] = session
-                if totals["push"]:
-                    # Persist empty groups created by add_player for distribution-only targets.
-                    batch.save(p._save_group_steam_ids)
                 if any(targets.values()):
                     batch.save(p._save_notify_session)
                 resume_groups(p)

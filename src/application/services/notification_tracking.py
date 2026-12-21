@@ -11,7 +11,7 @@ from .notification_queue import (
 )
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
-from ...shared.utils.notify_session import is_sendable_group_session
+from ...shared.utils.notify_session import bound_group_platform
 from ...shared.utils.quiet_hours import in_quiet_hours
 from ...presentation.formatters.status import format_play_duration
 from ...presentation.renderers.game_start import render_game_start
@@ -35,46 +35,25 @@ class NotificationTrackingMixin:
         return 4
 
     def _get_notify_sessions(self, group_id, sid):
-        sessions = []
-        normalized_group_id = str(group_id)
-        normalized_sid = str(sid)
-        notify_sessions = {
-            str(key): value
-            for key, value in (getattr(self, "notify_sessions", {}) or {}).items()
-        }
+        def lookup(table, key):
+            # Legacy in-memory tables may still contain integer keys.
+            text = str(key)
+            if text in table:
+                return table[text]
+            if text.isascii() and text.isdigit() and len(text) <= 20 and not text.startswith("0"):
+                return table.get(int(text))
+            return None
+
+        bindings = getattr(self, "notify_sessions", {}) or {}
         enabled = getattr(self, "group_monitor_enabled", {}) or {}
-
-        def _group_enabled(gid):
-            return enabled.get(str(gid), True)
-
-        primary_session = notify_sessions.get(normalized_group_id)
-        if primary_session and _group_enabled(normalized_group_id):
-            sessions.append(primary_session)
-        monitored_groups = {
-            str(gid)
-            for gid, steam_ids in getattr(self, "group_steam_ids", {}).items()
-            if normalized_sid in {str(value) for value in steam_ids}
-        }
-        push_targets = (getattr(self, "push_groups", {}) or {}).get(normalized_sid)
-        if push_targets is None:
-            push_targets = next(
-                (
-                    targets
-                    for raw_sid, targets in (getattr(self, "push_groups", {}) or {}).items()
-                    if str(raw_sid) == normalized_sid
-                ),
-                [],
-            )
-        for push_gid in push_targets:
-            normalized_push_gid = str(push_gid)
-            push_session = notify_sessions.get(normalized_push_gid)
-            if push_session and push_session not in sessions and _group_enabled(normalized_push_gid):
-                sessions.append(push_session)
-        return [
-            session
-            for session in sessions
-            if is_sendable_group_session(session)
-        ]
+        routes = lookup(getattr(self, "push_groups", {}) or {}, sid) or ()
+        result = {}
+        for target in (group_id, *routes):
+            gid = str(target)
+            session = lookup(bindings, gid)
+            if session and enabled.get(gid, True) and bound_group_platform(session, gid):
+                result[session] = None
+        return list(result)
 
     async def _render_notification_image(self, noti):
         try:

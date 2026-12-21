@@ -50,6 +50,16 @@ class PollRound:
         }
 
 
+def next_poll_deadline(now, seconds, fixed, intervals):
+    # The global ticker wakes at minute boundaries. Fixed delays must never be shortened.
+    if fixed > 0:
+        return ((now + seconds + 59) // 60) * 60
+    minutes = max(1, (seconds + 59) // 60)
+    if minutes in list(intervals or DEFAULT_POLL_INTERVALS)[1:]:
+        return (now // (minutes * 60) + 1) * minutes * 60
+    return (now // 60 + minutes) * 60
+
+
 def calculate_poll_schedule(
     *,
     now: int,
@@ -70,8 +80,8 @@ def calculate_poll_schedule(
 
     if fixed_interval and fixed_interval > 0:
         label = (
-            f"固定{fixed_interval // 60 if fixed_interval >= 60 else fixed_interval}"
-            f"{'分钟' if fixed_interval >= 60 else '秒'}轮询"
+            f"固定{fixed_interval // 60 if fixed_interval % 60 == 0 else fixed_interval}"
+            f"{'分钟' if fixed_interval % 60 == 0 else '秒'}轮询"
         )
         return fixed_interval, label
 

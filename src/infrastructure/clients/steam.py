@@ -211,6 +211,28 @@ def _status_limited(response):
             or getattr(response, "headers", {}).get("x-eresult") == "84")
 
 
+async def pooled_get(owner, client, url, params, kind):
+    """One auxiliary request; the caller retains its existing retry budget and privacy semantics."""
+    if owner is None:
+        return await client.get(url, params=params)
+    index = take_index(owner)
+    if index is None:
+        return None
+    state = status_keys(owner)[index]
+    state.auxiliary_busy += 1
+    state.auxiliary[kind] = state.auxiliary.get(kind, 0) + 1
+    try:
+        response = await client.get(url, params={**params, "key": owner.steam_api_keys[index]})
+        if _status_limited(response):
+            state.auxiliary_limits += 1
+            state.cool(max(1, _status_backoff(response, 60)))
+        elif response.status_code == 403 or (response.status_code == 401 and kind != "achievement"):
+            state.cool(300)
+        return response
+    finally:
+        state.auxiliary_busy -= 1
+
+
 def _status_response(response):
     if _status_limited(response):
         return "rate_limited", None
@@ -383,18 +405,9 @@ class SteamClientMixin:
         for attempt in range(attempts):
             try:
                 async with httpx.AsyncClient(timeout=20, **httpx_client_kwargs(self.proxy)) as client:
-                    index = take_index(self)
-                    if index is None:
+                    resp = await pooled_get(self, client, url, params, "owned")
+                    if resp is None:
                         raise OwnedGamesRateLimited("暂无可用 Key，请稍后重试")
-                    state = status_keys(self)[index]
-                    state.owned_in_flight += 1
-                    try:
-                        resp = await client.get(url, params={**params, "key": self.steam_api_keys[index]})
-                    finally:
-                        state.owned_in_flight -= 1
-                if _status_limited(resp) or resp.status_code in (401, 403):
-                    cooldown = 300 if resp.status_code in (401, 403) else _status_backoff(resp, 60)
-                    state.cool(max(1, cooldown))
                 if _status_limited(resp):
                     raise OwnedGamesRateLimited("Steam 游戏库接口请求受限（HTTP 429）")
                 if resp.status_code >= 500:
@@ -486,13 +499,12 @@ class SteamClientMixin:
         '''调用 Steam ResolveVanityURL 接口把自定义 ID 转成 SteamID64'''
         if not self.API_KEY or not vanity:
             return None
-        url = (
-            f"{self.STEAM_API_BASE}/ISteamUser/ResolveVanityURL/v1/"
-            f"?key={self.API_KEY}&vanityurl={vanity}"
-        )
+        url = f"{self.STEAM_API_BASE}/ISteamUser/ResolveVanityURL/v1/"
         try:
             async with httpx.AsyncClient(timeout=15, **httpx_client_kwargs(self.proxy)) as client:
-                resp = await client.get(url)
+                resp = await pooled_get(self, client, url, {"vanityurl": vanity}, "vanity")
+                if resp is None:
+                    return None
                 if resp.status_code != 200:
                     logger.warning(f"[vanity解析] HTTP {resp.status_code} (vanity={vanity})")
                     return None
@@ -507,7 +519,7 @@ class SteamClientMixin:
                 logger.warning(f"[vanity解析] 失败 success={success} (vanity={vanity})")
                 return None
         except Exception as e:
-            logger.warning(f"[vanity解析] 异常: {e} (vanity={vanity})")
+            logger.warning("[vanity解析] 异常: %s", type(e).__name__)
             return None
 
     async def _review_summary(self, appid, language="all"):

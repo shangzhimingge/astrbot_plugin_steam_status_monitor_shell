@@ -1,5 +1,6 @@
-"""状态查询专用的内存统计。Key 只留在原配置池中，快照按当前序号展示。"""
-from dataclasses import dataclass
+"""状态查询与辅助请求共享的内存调度。Key 只留在原配置池中，快照按当前序号展示。"""
+from dataclasses import dataclass, field
+from hashlib import sha256
 from math import ceil
 from secrets import token_hex
 from time import monotonic, time
@@ -13,7 +14,9 @@ KEY_PROBE_INTERVAL = 60
 class StatusKeyState:
     elapsed_ms: float = 0
     last_success_at: int = 0
-    owned_in_flight: int = 0
+    auxiliary: dict = field(default_factory=dict)
+    auxiliary_busy: int = 0
+    auxiliary_limits: int = 0
     requests: int = 0
     successes: int = 0
     failures: int = 0
@@ -26,7 +29,7 @@ class StatusKeyState:
 
     @property
     def in_flight(self):
-        return self.owned_in_flight + self.requests - self.successes - self.failures - self.cancelled
+        return self.auxiliary_busy + self.requests - self.successes - self.failures - self.cancelled
 
     def available(self, now):
         # 冷却到期后只允许一个探测请求；普通查询仍可并发。
@@ -76,13 +79,22 @@ class StatusKeyState:
 def sync_status_keys(owner, pool):
     """按原值迁移状态，不按位置继承；在途请求仍指向原状态对象。"""
     previous = getattr(owner, "steam_api_keys", None) or []
+    now = monotonic()
+    # Keep only state for requests still in flight or subject to a deadline, not removed secrets.
+    retired = {k: v for k, v in getattr(owner, "_retired_key_states", {}).items()
+               if v.in_flight or max(v.cooldown_until, v.probe_after) > now}
     retained = dict(zip(previous, getattr(owner, "_status_keys", ())))
+    for key, state in retained.items():
+        if key not in pool and (state.in_flight or max(state.cooldown_until, state.probe_after) > now):
+            retired[sha256(key.encode()).digest()] = state
     if previous != pool or not hasattr(owner, "steam_key_cursor"):
         owner.steam_key_cursor = 0
     if previous != pool or not hasattr(owner, "_status_key_revision"):
         owner._status_key_revision = token_hex(12)
     owner.steam_api_keys = pool
-    owner._status_keys = [retained.get(key) or StatusKeyState() for key in pool]
+    owner._status_keys = [retained.get(key) or retired.pop(sha256(key.encode()).digest(), None)
+                          or StatusKeyState() for key in pool]
+    owner._retired_key_states = retired
 
 
 def status_keys(owner):
@@ -135,6 +147,9 @@ def status_key_report(owner):
     now = monotonic()
     for state, row in zip(status_keys(owner), rows):
         row["probe_wait_seconds"] = _probe_wait(owner, state, now)
+        if state.auxiliary:
+            row["auxiliary"] = dict(state.auxiliary)
+            row["auxiliary_limits"] = state.auxiliary_limits
     return {
         "revision": owner._status_key_revision,
         "keys": rows,

@@ -152,3 +152,36 @@ def apply_repairs(plugin, plan):
             plugin.notify_sessions.update(plan["sessions"])
             batch.save(plugin._save_notify_session)
             plugin.running_groups.update(plugin.monitor_admin.pollable_groups(plan["sessions"]))
+
+
+def runtime_issues(plugin, members):
+    """运行态诊断不参与快照校验；只返回有效标识，不输出配置、路径或平台会话。"""
+    if getattr(plugin, "_shell_incomplete", False):
+        yield {"code": "migration_pending"}
+    if getattr(plugin, "_backup_status", {}).get("state") in ("retry", "failed"):
+        yield {"code": "backup_failed"}
+    primary = plugin.group_steam_ids
+    if not any(primary.values()) and getattr(plugin, "push_groups", {}):
+        yield {"code": "missing_primary_graph"}
+    sessions = getattr(plugin, "playing_sessions", {})
+    for gid in getattr(plugin, "running_groups", ()):
+        if is_valid_group_id(gid) and not primary.get(gid):
+            yield {"code": "idle_running", "group_id": gid}
+    for key in sessions:
+        if isinstance(key, tuple) and len(key) == 2:
+            gid, sid = key
+            if (is_valid_group_id(gid) and _valid_player(sid)
+                    and members.get(gid, {}).get(sid) is not False):
+                yield {"code": "orphan_session", "group_id": gid, "steamid": sid}
+    for key in getattr(plugin, "achievement_poll_tasks", {}):
+        if isinstance(key, tuple) and len(key) == 3:
+            gid, sid, game = key
+            session = sessions.get((gid, sid))
+            if (is_valid_group_id(gid) and _valid_player(sid)
+                    and (members.get(gid, {}).get(sid) is not False
+                         or getattr(session, "gameid", None) != game)):
+                yield {"code": "stale_achievement", "group_id": gid, "steamid": sid}
+    for gid, prefs in getattr(plugin, "notification_overrides", {}).items():
+        for sid in prefs.get("players", {}):
+            if is_valid_group_id(gid) and _valid_player(sid) and sid not in members.get(gid, {}):
+                yield {"code": "stale_preference", "group_id": gid, "steamid": sid}

@@ -13,7 +13,7 @@ from src.application.services.notification_queue import (
 )
 from src.domain.monitoring.presence import presence_transition
 from src.presentation.formatters.status import format_play_duration
-from src.shared.utils.notify_session import is_sendable_group_session
+from src.shared.utils.notify_session import bound_group_platform
 from src.shared.utils.quiet_hours import in_quiet_hours
 from tests.unit.test_status_change_quit import FakePlugin
 
@@ -71,7 +71,7 @@ def _load_notification_methods(names):
         "Plain": _Plain,
         "Image": _Image,
         "MessageChain": _MessageChain,
-        "is_sendable_group_session": is_sendable_group_session,
+        "bound_group_platform": bound_group_platform,
         "format_play_duration": format_play_duration,
         "in_quiet_hours": in_quiet_hours,
         "enqueue_notifications": enqueue_notifications,
@@ -104,7 +104,7 @@ def _build_send_plugin():
     plugin_type = type("SendFakePlugin", (), {name: methods[name] for name in SEND_METHODS})
     plugin = plugin_type()
     plugin.config = {"notify_send_text": True, "notify_send_image": False}
-    plugin.notify_sessions = {"g1": "test:GroupMessage:123"}
+    plugin.notify_sessions = {"123": "test:GroupMessage:123"}
     plugin.push_groups = {}
     plugin.group_monitor_enabled = {}
     plugin.sent = []
@@ -420,7 +420,7 @@ class PresenceSendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_presence_lines_sent_as_merged_text(self):
         failed = await self.plugin._send_merged_notification(
-            "g1",
+            "123",
             [
                 {"type": "online", "sid": "s1", "name": "小明", "event_time": 1000, "online_minutes": None},
                 {"type": "offline", "sid": "s2", "name": "小红", "event_time": 1000, "online_minutes": 133.0},
@@ -437,7 +437,7 @@ class PresenceSendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_offline_without_duration_has_no_suffix(self):
         failed = await self.plugin._send_merged_notification(
-            "g1",
+            "123",
             [{"type": "offline", "sid": "s3", "name": "小刚", "event_time": 1000, "online_minutes": None}],
         )
         self.assertEqual([], failed)
@@ -452,7 +452,7 @@ class PresenceSendTests(unittest.IsolatedAsyncioTestCase):
     async def test_text_disabled_drops_presence_without_retry(self):
         self.plugin.config.update({"notify_send_text": False, "notify_send_image": True})
         failed = await self.plugin._send_merged_notification(
-            "g1",
+            "123",
             [{"type": "online", "sid": "s1", "name": "小明", "event_time": 1000, "online_minutes": None}],
         )
         self.assertEqual([], failed)

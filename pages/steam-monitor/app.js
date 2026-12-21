@@ -457,6 +457,13 @@ const healthLabels=new Map([
   ["successor","可手动切主 · 单人候选，提交时重新核对容量"],
   ["stale_subscription","仅剩榜单订阅 · 请到每日推送核对"],
   ["stale_poll","轮询超期 15 分钟或连续失败 3 次"],
+  ["migration_pending","旧版数据迁移未完成 · 核对群绑定及源文件后重载"],
+  ["missing_primary_graph","主群表为空但仍有分发 · 修复前请核对原文件和历史快照"],
+  ["backup_failed","自动备份未完成 · 请查看操作记录"],
+  ["idle_running","无主监控玩家的群仍在运行"],
+  ["orphan_session","游玩会话不属于当前主群"],
+  ["stale_achievement","成就任务与当前会话不符"],
+  ["stale_preference","玩家偏好已不在本群监控范围"],
   ["keys_unavailable","没有可用 Key · 请查看轮询诊断"],
   ["invalid_session","推送会话缺失、失效或与群不符"],
   ["left_group","已退群 · 绑定账号的完整群目录中没有此群"],
@@ -483,7 +490,7 @@ let groupDraft=GroupDraft.create();
 let groupBatch=null;
 const hasDraft=()=>!!groupBatch||groupDraft.rows.size>0;
 // Shared across page rebuilds so a second view cannot submit the same snapshot.
-const groupCommit={busy:false,readRequired:"",message:"",result:"",mappingCheck:null,restoreCheck:null,notificationCheck:null};
+const groupCommit={busy:false,readRequired:"",message:"",result:"",mappingCheck:null,maintenanceCheck:null,restoreCheck:null,notificationCheck:null};
 
 // Only the displayed diff travels with the draft. Never serialize a restore
 // credential into its lines, a generic batch request or a DOM attribute.
@@ -600,8 +607,8 @@ async function readMapping(){
 const sameRows=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 
 async function readGroupSnapshot(){
-  const [data,bindings]=await Promise.all([API.get("/api/groups"),API.get("/api/bindings")]);
-  const groups=data?.groups;
+  const [data,bindings]=await Promise.all([API.get("/api/groups?compact=1"),API.get("/api/bindings")]);
+  const groups=expandGroupSnapshot(data);
   if([data,bindings].some(reply=>reply?.error||reply?.ok===false||reply?.status==="error")||
      !groups||typeof groups!=="object"||Array.isArray(groups)||
      !Object.values(groups).every(Array.isArray)||!Array.isArray(bindings?.bindings)){
@@ -1200,21 +1207,23 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   function backupSummary(item){
     if(typeof item?.id!=="string"||!/^[0-9a-f]{32}$/.test(item.id))throw new Error();
     const {id,valid,version,created_at,group_count,player_count}=item;
-    if(valid===false)return {id,valid};
+    if(valid===false)return {id,valid,reason:item.reason==="capacity"?"capacity":"invalid"};
     const count=n=>Number.isSafeInteger(n)&&n>=0;
     if(valid!==true||version!==1||!count(group_count)||!count(player_count)||
        typeof created_at!=="string"||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(created_at)||
        new Date(created_at).toISOString()!==created_at.replace("Z",".000Z"))throw new Error();
-    return {id,valid,version,created_at,group_count,player_count};
+    const summary={id,valid,version,created_at,group_count,player_count};
+    Object.defineProperty(summary,"source",{value:item.source});
+    return summary;
   }
 
   function backupRow(item){
     const shortId="#"+item.id.slice(0,8);
-    if(!item.valid)return element("li",shortId+" · 校验失败，不可用","draft-warning");
+    if(!item.valid)return element("li",shortId+(item.reason==="capacity"?" · 超出当前群容量，调高后再恢复":" · 校验失败，不可用"),"draft-warning");
     const row=element("li");
     row.append(element("strong",new Date(item.created_at).toLocaleString("zh-CN",{hour12:false})),
       element("span",item.group_count+" 个群 · "+item.player_count+" 位玩家"),
-      element("span","v"+item.version+" · "+shortId));
+      element("span","v"+item.version+" · "+shortId+" · "+(({manual:"手动",automatic:"自动",protection:"恢复前",imported:"导入"})[item.source]||"旧版")));
     const button=element("button","预览恢复","btn btn-sm");
     button.setAttribute("aria-label","预览恢复备份 "+shortId);
     button.onclick=()=>previewRestore(item,button);
@@ -1230,7 +1239,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   });
 
   async function readBackupList(){
-    const result=await API.get(backupPath);
+    const result=await API.get(backupPath+"?details=1");
     if(result?.error||result?.status==="error"||result?.ok===false||!Array.isArray(result?.backups))throw result;
     const items=result.backups.map(backupSummary);
     if(new Set(items.map(item=>item.id)).size!==items.length)throw new Error();
@@ -1921,9 +1930,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const reason=groupCommit.readRequired;
     const check=groupCommit.restoreCheck;
     try{
-      const [snapshot,mapping,backups]=await Promise.all([
+      const [snapshot,mapping,backups,verified]=await Promise.all([
         readGroupSnapshot(),groupCommit.mappingCheck!==null?readMapping():null,
         check?readBackupList():null,
+        groupCommit.maintenanceCheck?verifyMaintenance(groupCommit.maintenanceCheck):null,
       ]);
       if(!panel.isConnected)return;
       if(check){
@@ -1971,6 +1981,11 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       }
       groupCommit.readRequired="";
       groupCommit.message=reason==="saved"?"已保存，监控关系已刷新。":"已重新读取关系，请核对当前状态与草稿。";
+      if(verified!==null){
+        groupCommit.maintenanceCheck=null;
+        if(verified&&groupBatch?.kind==="maintenance")groupBatch=null;
+        groupCommit.message=verified?"已回读，当前状态与维护目标一致。":"回读与维护目标不一致，请核对当前状态后重新预览，勿重复提交。";
+      }
       if(mapping!==null){
         const matched=sameRows(mapping,groupCommit.mappingCheck);
         groupCommit.mappingCheck=null;
@@ -2060,6 +2075,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       if(groupCommit.readRequired)groupCommit.notificationCheck=batch;
       if(response&&panel.isConnected)await readBack();
       return;
+    }
+    if(batch?.kind==="maintenance"&&(response||groupCommit.readRequired==="unknown")){
+      const {kind,raw}=request.payload;
+      groupCommit.maintenanceCheck={kind,raw};
     }
     if(batch?.kind==="mapping"&&(response||groupCommit.readRequired==="unknown")){
       groupCommit.mappingCheck=request.payload.steam_group_mapping;
@@ -2450,7 +2469,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
 }
 
 function batchResult(batch,r){
-  if(batch.kind==="maintenance")return batch.label+"：已提交 "+r.count+" 项。";
+  if(batch.kind==="maintenance")return batch.label+"：已提交 "+r.count+" 项。"+
+    (/^\.before-repair-[0-9a-f]{32}\.json$/.test(r.protection)?" 修复前原始副本："+r.protection:"");
   if(batch.kind==="mapping")return r.warning||"已保存增量导入清单，移出清单的行不会删除现有监控。";
   const lines=[];
   if(batch.kind==="import"){
@@ -2854,7 +2874,7 @@ async function renderTest(){
       title.textContent="Key #"+row.number;
       health.className="key-health "+row.health;
       stats.textContent="请求 "+row.requests+" · 成功 "+row.successes+" · 失败 "+row.failures+
-        " · 限流 "+row.rate_limits+" · 在途 "+row.in_flight+" · 取消 "+row.cancelled+
+        " · 限流 "+row.rate_limits+(row.auxiliary?" · 辅助请求 "+Object.values(row.auxiliary).reduce((a,b)=>a+Number(b),0)+"（限流 "+(row.auxiliary_limits||0)+"）":"")+" · 在途 "+row.in_flight+" · 取消 "+row.cancelled+
         " · 连续失败 "+row.consecutive_failures+(row.last_error?" · "+keyResults[row.last_error]:"")+
         " · 成功率 "+(Number.isFinite(row.success_percent)?row.success_percent+"%":"—")+
         " · 平均 "+(Number.isFinite(row.average_ms)?row.average_ms+" ms":"—")+

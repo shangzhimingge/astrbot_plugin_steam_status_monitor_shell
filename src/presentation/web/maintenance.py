@@ -3,11 +3,12 @@ import hashlib
 import json
 
 from ...application.services.monitor_backup import decode_backup, decode_monitor_object
+from ...application.services.monitor_groups import MonitorGroups
 from ...application.services.monitor_health import apply_repairs, repair_plan
 from ...domain.monitoring.notification_policy import normalize_notification_overrides
 from ...infrastructure.persistence.monitor_backup_store import MonitorBackupStore
 from ...infrastructure.persistence.monitor_write import check_storage, monitor_batch
-from ...plugin.runtime_config import SETTINGS_SCHEMA, publish_patch, validated_patch
+from ...plugin.runtime_config import SETTINGS_SCHEMA, check_capacity, publish_patch, validated_patch
 from ...shared.utils.notify_session import bound_group_platform, is_valid_group_id
 from .group_names import group_directory, promotion_membership
 
@@ -34,16 +35,18 @@ def preferences(p):
             "groups": list(p.rank_push_groups), "global": p.rank_push_all}
 
 
-def settings(p):
+def settings(p, *, preview=False):
     result = {}
     for key in sorted(PORTABLE):
         value = p.config.get(key, SETTINGS_SCHEMA[key]["default"])
-        # Do not include arbitrary strings saved under an invalid numeric or switch field.
-        kind = SETTINGS_SCHEMA[key]["type"]
-        if (kind == "int" and type(value) is not int) or (kind == "bool" and type(value) is not bool):
-            raise ValueError
-        result[key] = value
-    return validated_patch(result)
+        try:
+            result.update(validated_patch({key: value}))
+        except (TypeError, ValueError, OverflowError):
+            if not preview:
+                raise
+            # Invalid current data must not block repair or be echoed in a preview.
+            result[key] = "当前值无效"
+    return result
 
 
 def export_settings(p):
@@ -66,10 +69,9 @@ def configuration_plan(p, kind, raw, membership=None):
     if kind == "settings":
         if not target.keys() <= PORTABLE:
             raise ValueError
-        before = settings(p)
+        before = settings(p, preview=True)
         target = validated_patch(target)
-        if target.get("max_group_size", p.max_group_size) < max(map(len, p.group_steam_ids.values()), default=0):
-            raise ValueError
+        check_capacity(p, target)
         lines = [f"{k}：{before[k]} → {v}" for k, v in target.items() if before[k] != v]
     else:
         before = preferences(p)
@@ -95,7 +97,11 @@ def configuration_plan(p, kind, raw, membership=None):
         subscriptions = set(target["groups"])
         changed = subscriptions - set(before["groups"]) if before["global"] == target["global"] else subscriptions
         changed.update(gid for gid in old.keys() | new.keys() if old.get(gid) != new.get(gid))
+        members = MonitorGroups(p).members
         for gid in sorted(changed):
+            if gid in new and new[gid] != old.get(gid):
+                p.monitor_admin.validate_preferences(gid, new[gid], old.get(gid, {}),
+                                                     members=members, subscriptions=subscriptions)
             session = p.notify_sessions.get(gid)
             pid = bound_group_platform(session, gid)
             if (not pid or gid not in (membership or {}).get(pid, ())
@@ -120,6 +126,9 @@ def restore_delivery(p, target):
 async def maintenance(api, username, data):
     p = api.plugin
     kind = data.get("kind")
+    if data.get("verify_only") is True and (
+            kind not in ("repair", "settings", "delivery") or "token" in data or "confirmed" in data):
+        raise ValueError
     if kind == "history":
         return {"history": getattr(p, "_monitor_history", []),
                 "backup": getattr(p, "_backup_status", {"state": "waiting" if p.config.get("daily_monitor_backups") else "disabled"})}
@@ -130,7 +139,7 @@ async def maintenance(api, username, data):
         if kind == "download":
             return {"file": store.load(data["id"], max_group_size=p.max_group_size)}
         body = decode_backup(data["raw"].encode(), max_group_size=p.max_group_size)
-        return {"backup": store.create(body["payload"], max_group_size=p.max_group_size)}
+        return {"backup": store.create(body["payload"], max_group_size=p.max_group_size, source="imported")}
     result = {}
     # Consume before awaiting fresh membership: even a failed recheck invalidates this preview.
     ticket = api._maintenance_tickets.take(username, kind, data["token"]) if "token" in data else None
@@ -142,6 +151,9 @@ async def maintenance(api, username, data):
         store = MonitorBackupStore(p.data_dir)
         current = {"groups": p.group_steam_ids, "routes": p.push_groups}
         store.verify_baseline(p, current)
+        if p.push_groups and not any(p.group_steam_ids.values()):
+            # A syntactically valid empty primary file may still represent wholesale loss.
+            raise ValueError("主群表为空，请先核对原始数据")
         target, lines = repair_plan(p, directory)
         before = [p.group_steam_ids, p.push_groups, p.notify_sessions]
     elif kind in ("settings", "delivery"):
@@ -149,6 +161,8 @@ async def maintenance(api, username, data):
         before, target, lines = configuration_plan(p, kind, data["raw"], membership)
     else:
         raise ValueError
+    if data.get("verify_only") is True:
+        return {"matches": not lines}
     revision = _digest([kind, before, target])
     if ticket is None:
         ticket = api._maintenance_tickets.issue(username, kind, revision, {"changed": bool(lines)})

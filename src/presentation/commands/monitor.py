@@ -7,7 +7,7 @@ from ...infrastructure.persistence.monitor_write import MonitorWriteError, monit
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
 from ...shared.utils.mentions import parse_mentioned_user_id
-from ...shared.utils.notify_session import is_valid_group_id
+from ...shared.utils.notify_session import BINDING_CONFLICT, accepts_binding, is_valid_group_id
 from ..web.group_names import promotion_membership
 from . import group_id_of
 
@@ -22,6 +22,11 @@ def _report_write_failure(command):
     @wraps(command)
     async def wrapper(plugin, event, *args, **kwargs):
         try:
+            gid = group_id_of(event)
+            if (gid != "default" and is_valid_group_id(gid)
+                    and not accepts_binding(plugin, gid, getattr(event, "unified_msg_origin", None))):
+                yield event.plain_result(BINDING_CONFLICT)
+                return
             async for result in command(plugin, event, *args, **kwargs):
                 yield result
         except MonitorWriteError as exc:

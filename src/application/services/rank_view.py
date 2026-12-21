@@ -15,19 +15,19 @@ from ...shared.utils.notify_session import (
 
 
 def update_rank_push(plugin, *, add=(), remove=(), global_scope=None):
-    old_groups = plugin.rank_push_groups
-    old_scope = getattr(plugin, "rank_push_all", False)
-    removed = set(remove)
-    plugin.rank_push_groups = list(dict.fromkeys(
-        gid for gid in [*old_groups, *add] if gid not in removed
-    ))
-    if global_scope is not None:
-        plugin.rank_push_all = global_scope
+    from ...infrastructure.persistence.monitor_write import monitor_batch
+
     try:
-        if plugin._save_rank_push_groups() is False:
-            raise OSError
+        with monitor_batch(plugin) as batch:
+            old_groups = plugin.rank_push_groups
+            removed = set(remove)
+            plugin.rank_push_groups = list(dict.fromkeys(
+                gid for gid in [*old_groups, *add] if gid not in removed
+            ))
+            if global_scope is not None:
+                plugin.rank_push_all = global_scope
+            batch.save(plugin._save_rank_push_groups)
     except Exception as exc:
-        plugin.rank_push_groups, plugin.rank_push_all = old_groups, old_scope
         raise OSError("订阅保存失败，请检查插件数据目录权限及可用空间。") from exc
 
 

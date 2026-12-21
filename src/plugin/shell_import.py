@@ -74,7 +74,8 @@ def prepare(config, directory):
         return []
     root = Path(config.config_path).parent if getattr(config, "config_path", None) else None
     rows = []
-    for name in ("astrbot_plugin_steam_status_monitor_shell", "steam_status_monitor_shell"):
+    sources = ("astrbot_plugin_steam_status_monitor_shell", "steam_status_monitor_shell")
+    for name in sources:
         if root is None:
             break
         source = root / (name + "_config.json")
@@ -84,13 +85,17 @@ def prepare(config, directory):
         cfg = read(source)
         if not cfg:
             continue
+        from .runtime_config import validated_patch
         updates = {}
         for key, default in (("fixed_poll_interval", 0), ("retry_times", 3),
                              ("detailed_poll_log", True), ("enable_failure_blacklist", True),
                              ("sgdb_api_key", "")):
             value = cfg.get(key, False if key == "enable_failure_blacklist" else default)
             if config.get(key, default) == default and type(value) is type(default):
-                updates[key] = value
+                try:
+                    updates.update(validated_patch({key: value}))
+                except ValueError:
+                    logger.warning("[Shell] 设置 %s 无效，保留当前值，原始配置未改动", key)
         pool = keys(cfg.get("steam_api_key") or cfg.get("steam_api_keys"))
         if pool and (not keys(config.get("steam_api_key")) or source == Path(config.config_path)):
             updates["steam_api_key"] = ",".join(pool)
@@ -137,7 +142,7 @@ def prepare(config, directory):
                 continue
             counts.setdefault(gid, set()).add(sid)
         size = max(map(len, counts.values()), default=0)
-        if size > 20 and (rows or (dest / ".imported_astrbot_plugin_steam_status_monitor_shell").exists()):
+        if size > 20 and (rows or any((dest / (".imported_" + name)).exists() for name in sources)):
             config["max_group_size"] = size
             try:
                 if config.save_config() is False:
@@ -165,29 +170,34 @@ def _stage_progress(plugin, batch, checked, progress):
     save_monitor_json(plugin, ".shell_mapping.json", progress)
 
 
-def import_rows(plugin, legacy=()):
+def import_rows(plugin, legacy=(), *, startup=False):
     dest = Path(plugin.data_dir)
     if getattr(plugin, "_storage_errors", set()) & {
             "steam_groups.json", "notify_sessions.json", "push_groups.json", "bind_data.json", "group_switches.json"}:
         return False
     snapshot = read(dest / ".shell_mapping.json")
-    if (snapshot.keys() - {"rows", "legacy_rows"}
+    if (snapshot.keys() - {"rows", "legacy_rows", "pending_sessions"}
             or any(not isinstance(rows, list) or not all(isinstance(row, str) for row in rows)
                    for rows in snapshot.values())):
         raise ValueError("Shell 迁移记录格式异常")
     previous = set(snapshot.get("rows", []))
     imported = set(snapshot.get("legacy_rows", []))
+    hydrate = set(snapshot.get("pending_sessions", []))
+    for row in hydrate:
+        mapping(row)
     configured = plugin.config.get("steam_group_mapping") or []
 
     # Only configured rows can be reset by removing them from the settings.
     # A settings-only save must never forget a partially completed migration.
     done = previous.intersection(configured)
     legacy_done = imported | previous.intersection(legacy)
+    legacy_rows = set(legacy)
     pending = dict.fromkeys(row for row in legacy if row not in legacy_done)
     pending.update(dict.fromkeys(row for row in configured if row not in done))
     sessions, blocked = _sources(dest, configured, plugin.notify_sessions)
     for gid in blocked:
         logger.warning("[Shell] 群 %s 平台绑定不一致，暂停该群导入，请核对来源和目标后重载", gid)
+    progress = snapshot
     if sessions or pending or done != previous or legacy_done != imported:
         checked = {}
         with monitor_batch(plugin) as batch:
@@ -210,14 +220,36 @@ def import_rows(plugin, legacy=()):
                 if session and gid not in plugin.notify_sessions:
                     plugin.notify_sessions[gid] = session
                     batch.save(plugin._save_notify_session)
+                if startup and result.message == "added as primary monitor" and row in legacy_rows:
+                    hydrate.add(f"{sid}|{gid}")
                 checked[row] = sid, gid, session
-            legacy_done.update(checked.keys() & set(legacy))
+            legacy_done.update(checked.keys() & legacy_rows)
             done.update(checked.keys() & set(configured))
             if done != previous or legacy_done != imported:
                 progress = {"rows": sorted(done), "legacy_rows": sorted(legacy_done)}
+                if hydrate:
+                    progress["pending_sessions"] = sorted(hydrate)
                 batch.save(_stage_progress, plugin=plugin, batch=batch, checked=checked.values(), progress=progress)
 
     legacy_complete = not blocked and legacy_done.issuperset(legacy)
     if (legacy or (sessions and not read(dest.parent / "steam_status_monitor" / "steam_groups.json"))) and legacy_complete:
-        (dest / ".shell_data_done").touch()
+        if startup:
+            plugin._shell_finish = True
+        elif not hydrate:
+            (dest / ".shell_data_done").touch()
+    if startup:
+        plugin._shell_progress = progress
+        plugin._shell_pending = {mapping(row)[:2] for row in hydrate}
+        plugin._shell_incomplete = not legacy_complete or not done.issuperset(configured)
     return legacy_complete and done.issuperset(configured)
+
+
+def finish_startup(plugin):
+    """The completion marker follows a durable session write, never just relation import."""
+    if getattr(plugin, "_shell_pending", None):
+        progress = dict(plugin._shell_progress)
+        progress.pop("pending_sessions", None)
+        save_monitor_json(plugin, ".shell_mapping.json", progress)
+        plugin._shell_pending.clear()
+    if getattr(plugin, "_shell_finish", False):
+        (Path(plugin.data_dir) / ".shell_data_done").touch()

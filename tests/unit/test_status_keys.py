@@ -107,7 +107,7 @@ async def test_hot_reload_preserves_by_value_and_removes_retired_keys(env):
     client.configure("")
     assert not client.stats() and await client.fetch_player_status("4") is None
     client.configure("first-secret")
-    assert client.stats()[0]["health"] == "unknown"
+    assert client.stats()[0]["health"] == "cooling"
     assert env.get.await_count == 3
 
 

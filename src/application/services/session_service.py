@@ -49,6 +49,8 @@ class SessionService:
     ):
         key = self._key(group_id, sid)
         async with self._locks[key]:
+            if hasattr(self._plugin, "monitor_admin") and sid not in self._plugin.group_steam_ids.get(group_id, ()):
+                return None, []
             current = self._sessions().get(key)
             snapshot = {"steamid": str(sid), "group_id": str(group_id), "gameid": observed_gameid}
             next_session, events = apply(
@@ -213,13 +215,12 @@ class SessionService:
         return payload
 
     def load(self, payload: Optional[Dict[str, Any]]):
-        self._sessions().clear()
-        self._meta().clear()
-        if not payload:
-            return
-        for group_id, sids in payload.items():
-            for sid, item in (sids or {}).items():
-                state = item.get("state") or "playing"
+        restored, meta = {}, {}
+        for group_id, sids in (payload or {}).items():
+            for sid, item in sids.items():
+                if not isinstance(item, dict):
+                    raise ValueError("游戏会话格式异常")
+                state = item.get("state", "playing")
                 if state == "closed":
                     continue
                 session = PlayingSession(
@@ -232,14 +233,28 @@ class SessionService:
                     exited_at=item.get("exited_at"),
                     closed_at=item.get("closed_at"),
                 )
-                if not session.gameid or not session.started_at:
-                    continue
-                self._store(group_id, sid, session)
-                self._meta()[self._key(group_id, sid)] = {
+                if (type(item.get("gameid")) not in (str, int)
+                        or type(item.get("started_at")) not in (str, int)
+                        or any(item.get(field) is not None and not isinstance(item[field], str)
+                               for field in ("player_name", "game_name", "avatar_url"))
+                        or not session.gameid.strip() or session.gameid == "0" or session.started_at <= 0
+                        or session.group_id != group_id or session.sid != sid
+                        or state not in ("playing", "confirming_exit")
+                        or (state == "confirming_exit" and type(session.exit_deadline) is not int)
+                        or any(value is not None and type(value) is not int
+                               for value in (session.exit_deadline, session.exited_at, session.closed_at))):
+                    raise ValueError("游戏会话缺少有效字段")
+                restored[self._key(group_id, sid)] = session
+                meta[self._key(group_id, sid)] = {
                     "player_name": item.get("player_name") or str(sid),
                     "game_name": item.get("game_name") or "未知游戏",
                     "avatar_url": item.get("avatar_url"),
                 }
+
+        self._sessions().clear()
+        self._sessions().update(restored)
+        self._meta().clear()
+        self._meta().update(meta)
 
     def _sessions(self) -> Dict[SessionKey, PlayingSession]:
         sessions = getattr(self._plugin, "playing_sessions", None)
@@ -397,9 +412,6 @@ class SessionService:
                 "status": status or {},
                 "start_time": session.started_at,
             }])
-        if skip_push:
-            return
-        await self._ensure_achievement_poll(session, player_name=player_name, game_name=game_name)
 
     async def _ensure_achievement_poll(self, session: PlayingSession, *, player_name, game_name):
         plugin = self._plugin
@@ -417,6 +429,12 @@ class SessionService:
             plugin.API_KEY, session.group_id, session.sid, session.gameid,
             game_name=game_name,
         )
+        if (self.get(session.group_id, session.sid) is not session or getattr(plugin, "_poll_stopping", False)
+                or not getattr(plugin, "group_monitor_enabled", {}).get(session.group_id, True)
+                or (hasattr(plugin, "monitor_admin") and (
+                    session.group_id not in plugin.running_groups
+                    or session.sid not in plugin.group_steam_ids.get(session.group_id, ())))):
+            return
         plugin.achievement_snapshots[key] = list(achievements or [])
         try:
             asyncio.get_running_loop()

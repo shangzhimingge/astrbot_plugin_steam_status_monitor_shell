@@ -50,7 +50,7 @@ function bindMaintenance({byId,panel,queueBatch,renderDraft,playerLabel,groupLab
       const {history,backup}=await API.post(maintenance,{kind:"history"});
       const states={disabled:"已关闭",waiting:"等待调度",retry:"快照或清理失败，下分钟重试",failed:"多次失败，请检查健康、权限与磁盘",ok:"完成"};
       const status="自动备份："+(states[backup?.state]||"未知")+" "+(backup?.day||"")+(backup?.attempts?" · 尝试 "+backup.attempts+" 次":"");
-      out.textContent=status+"\n"+(history.map(item=>new Date(item.at*1000).toLocaleString()+" · "+item.action).join("\n")||"本次运行暂无变更");
+      out.textContent=status+(backup?.latest?" · 快照 "+backup.latest:"")+(backup?.reason?" · "+backup.reason:"")+"\n"+(history.map(item=>new Date(item.at*1000).toLocaleString()+" · "+item.action).join("\n")||"本次运行暂无变更");
       out.hidden=false;
     }catch{toast("读取操作记录失败","error")}
   };
@@ -100,7 +100,7 @@ async function renderPush(){
       <input class="form-input" id="push-search" placeholder="搜索群名或群号" aria-label="搜索订阅群">
       <button class="btn btn-sm" id="push-enable">订阅匹配群</button>
       <button class="btn btn-sm" id="push-disable">取消匹配群订阅</button>
-    </div><div id="push-group-list"></div></div>`;
+    </div>${listPager("push")}<div id="push-group-list"></div></div>`;
   const allG=d.all_groups||[],pushG=new Set(d.rank_push_groups||[]),stale=new Set(d.orphan_groups||[]);
   const subscriptions=document.getElementById("push-group-list"),search=document.getElementById("push-search");
   let names={},matched=[],saving=false;
@@ -108,10 +108,11 @@ async function renderPush(){
   function showSubscriptions(){
     const q=search.value.trim().toLowerCase();
     matched=allG.filter(gid=>[gid,names[gid]].some(v=>String(v||"").toLowerCase().includes(q)));
-    subscriptions.innerHTML=matched.map(gid=>`<div class="form-group"><label class="flex gap-8"><input type="checkbox" ${pushG.has(gid)?"checked":""} ${saving?"disabled":""} onchange="togGroup(${jsArg(gid)},this.checked)"><span>群${escapeHtml(gid)} ${escapeHtml(names[gid]||"")}${stale.has(gid)?" · 仅剩订阅，建议核对":""}</span></label></div>`).join("");
+    subscriptions.innerHTML=pushWindow.rows(matched).map(gid=>`<div class="form-group"><label class="flex gap-8"><input type="checkbox" ${pushG.has(gid)?"checked":""} ${saving?"disabled":""} onchange="togGroup(${jsArg(gid)},this.checked)"><span>群${escapeHtml(gid)} ${escapeHtml(names[gid]||"")}${stale.has(gid)?" · 仅剩订阅，建议核对":""}</span></label></div>`).join("");
     scopeField.disabled=saving;
   }
-  search.oninput=showSubscriptions;
+  const pushWindow=listWindow(id=>document.getElementById(id),"push",subscriptions,showSubscriptions);
+  search.oninput=()=>{pushWindow.reset();showSubscriptions()};
   showSubscriptions();
   API.get("/api/groups/names").then(result=>{
     if(!subscriptions.isConnected)return;
@@ -198,7 +199,7 @@ function listWindow(byId,prefix,list,render,size=150){
       node("pager").hidden=pages===1;
       node("prev").disabled=!page;
       node("next").disabled=page+1>=pages;
-      node("page").textContent=(page+1)+" / "+pages+(["monitor","joined","routes"].includes(prefix)?" · 全选覆盖所有匹配页":"");
+      node("page").textContent=(page+1)+" / "+pages+(["monitor","joined","routes","push"].includes(prefix)?" · 全选覆盖所有匹配页":"");
       return items.slice(page*size,(page+1)*size);
     }
   };
@@ -244,4 +245,32 @@ function indexCandidates(ids,groups,players,pending){
     }
   }
   return index;
+}
+
+
+// Keep the old response shape for SDKs/servers without compact snapshots.
+// Dense fan-out needs at most two display objects per SteamID.
+function expandGroupSnapshot(data){
+  if(!data?.format)return data?.groups;
+  if(data.format!=="groups-v1"||!data.groups||Array.isArray(data.groups)||typeof data.groups!=="object"||
+     !data.players||Array.isArray(data.players)||typeof data.players!=="object")throw new Error("监控快照格式异常");
+  const groups=Object.create(null),primary=new Map(),routes=new Map();
+  for(const [gid,rows] of Object.entries(data.groups)){
+    if(!Array.isArray(rows))throw new Error("监控群数据不完整");
+    groups[gid]=rows.map(row=>{
+      if(!Array.isArray(row)||row.length!==2)throw new Error("监控关系不完整");
+      const [sid,pushed]=row, profile=data.players[sid];
+      if(typeof sid!=="string"||typeof pushed!=="boolean"||profile?.sid!==sid)throw new Error("玩家数据不完整");
+      const cache=pushed?routes:primary;
+      if(!cache.has(sid))cache.set(sid,{...profile,is_push_group:pushed});
+      return cache.get(sid);
+    });
+  }
+  return groups;
+}
+
+async function verifyMaintenance({kind,raw}){
+  const result=await API.post("/api/groups/maintenance",{kind,raw,verify_only:true});
+  if(typeof result?.matches!=="boolean")throw new Error("维护结果未确认，请重新读取，勿重复提交");
+  return result.matches;
 }

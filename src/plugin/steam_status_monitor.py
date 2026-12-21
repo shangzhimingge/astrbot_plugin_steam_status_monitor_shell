@@ -68,6 +68,7 @@ class SteamStatusMonitorV3(
         from .shell_import import prepare, import_rows
         self.data_dir = str(ensure_plugin_data_dir())
         recover_monitor_files(self.data_dir)  # Before Shell preparation can read or merge existing files.
+        self._shell_incomplete = True
         legacy = None
         try:
             legacy = prepare(config, self.data_dir)
@@ -100,12 +101,22 @@ class SteamStatusMonitorV3(
         self.monitor_admin = MonitorAdminService(self)
         try:
             if legacy is not None:
-                import_rows(self, legacy)
+                import_rows(self, legacy, startup=True)
         except (OSError, ValueError, TypeError) as exc:
             logger.warning(f"[Shell] 映射未完全导入，请检查文件后重载：{type(exc).__name__}")
         self._load_persistent_data()
+        if getattr(self, "_storage_errors", None):
+            self._shell_incomplete |= bool(getattr(self, "_shell_pending", None) or getattr(self, "_shell_finish", False))
+        else:
+            from .shell_import import finish_startup
+            try:
+                finish_startup(self)
+            except OSError:
+                self._shell_incomplete = True
+                logger.warning("[Shell] 进度保存失败，保留原始数据，检查权限后重载")
         # 成就监控
         self.achievement_monitor = AchievementMonitor(self.data_dir, steam_api_base=self.STEAM_API_BASE, proxy=self.proxy)
+        self.achievement_monitor.key_owner = self
         # 首次启动：校验历史成就黑名单，自动移出被误拉黑（本身有成就）的游戏；仅执行一次
         if not self.achievement_monitor.is_blacklist_verified():
             self._achievement_blacklist_verify_task = asyncio.create_task(

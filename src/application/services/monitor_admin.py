@@ -9,7 +9,7 @@ from ...domain.ranking.push_scopes import build_rank_push_scopes
 from ...infrastructure.persistence.monitor_write import monitor_mutation
 from ...shared.logging import logger
 from ...shared.utils.notify_session import (
-    bound_group_platform, extract_group_session_id, is_sendable_group_session, is_valid_group_id,
+    BINDING_CONFLICT, accepts_binding, bound_group_platform, extract_group_session_id, is_sendable_group_session, is_valid_group_id,
 )
 from .monitor_groups import MonitorGroups
 
@@ -68,19 +68,24 @@ class MonitorAdminService:
         if entry == previous:
             return GroupMutationResult(False)
         if entry:
-            members = MonitorGroups(plugin).members
-            if group_id not in members and not any(
-                gid == group_id for gid, _ in build_rank_push_scopes(getattr(plugin, "rank_push_groups", []))
-            ):
-                raise ValueError("接收群已不存在，请刷新后重试。")
-            for sid, prefs in entry.get("players", {}).items():
-                if sid not in members.get(group_id, {}) and prefs != previous.get("players", {}).get(sid):
-                    raise ValueError("玩家不在该群的接收范围内，请刷新后重试。")
+            self.validate_preferences(group_id, entry, previous)
             current[group_id] = entry
         else:
             current.pop(group_id, None)
         self._batch.save(plugin._save_notification_overrides)
         return GroupMutationResult(True)
+
+    def validate_preferences(self, group_id, entry, previous, *, members=None, subscriptions=None):
+        plugin = self._plugin
+        if members is None:
+            members = MonitorGroups(plugin).members
+        if subscriptions is None:
+            subscriptions = getattr(plugin, "rank_push_groups", [])
+        if group_id not in members and not any(gid == group_id for gid, _ in build_rank_push_scopes(subscriptions)):
+            raise ValueError("接收群已不存在，请刷新后重试。")
+        for sid, prefs in entry.get("players", {}).items():
+            if sid not in members.get(group_id, {}) and prefs != previous.get("players", {}).get(sid):
+                raise ValueError("玩家不在该群的接收范围内，请刷新后重试。")
 
     def _remember_notify_session(self, group_id: str, notify_session: Optional[str] = None) -> None:
         if not notify_session or not is_sendable_group_session(notify_session):
@@ -88,6 +93,10 @@ class MonitorAdminService:
         plugin = self._plugin
         if not hasattr(plugin, "notify_sessions") or plugin.notify_sessions is None:
             plugin.notify_sessions = {}
+        if not accepts_binding(plugin, group_id, notify_session):
+            raise ValueError(BINDING_CONFLICT)
+        if plugin.notify_sessions.get(group_id):
+            return
         plugin.notify_sessions[group_id] = notify_session
         self._batch.save(plugin._save_notify_session)
 
@@ -101,33 +110,19 @@ class MonitorAdminService:
     ) -> GroupMutationResult:
         if not is_valid_group_id(group_id):
             return GroupMutationResult(False, "invalid group_id")
+        if not accepts_binding(self._plugin, group_id, notify_session):
+            return GroupMutationResult(False, BINDING_CONFLICT)
         new_group = group_id not in self.groups
         steam_ids = self.groups.setdefault(group_id, [])
         if steam_id in steam_ids:
             return GroupMutationResult(False, "already exists")
 
-        primary_group = next(
-            (
-                candidate
-                for candidate, candidate_ids in self.groups.items()
-                if candidate != group_id and steam_id in candidate_ids
-            ),
-            None,
-        )
-        if primary_group is not None:
-            push_groups = getattr(self._plugin, "push_groups", None)
-            if push_groups is None:
-                push_groups = self._plugin.push_groups = {}
+        if self.primary_group_of(steam_id) is not None:
             if new_group:
-                # Keep empty route-only rows consistent with verify_baseline even before reload.
+                # Persist empty push-only rows for the same baseline before and after reload.
                 self._batch.save(self._plugin._save_group_steam_ids)
-            targets = push_groups.setdefault(steam_id, [])
-            if group_id not in targets:
-                targets.append(group_id)
-                self._batch.save(self._plugin._save_push_groups)
-                self._remember_notify_session(group_id, notify_session)
+            if self._link_route(group_id, steam_id, notify_session):
                 return GroupMutationResult(True, "added as push group")
-            self._remember_notify_session(group_id, notify_session)
             return GroupMutationResult(False, "already push group")
 
         if len(steam_ids) >= self.max_group_size:
@@ -149,6 +144,9 @@ class MonitorAdminService:
         bind_nickname: Optional[str] = None,
         notify_session: Optional[str] = None,
     ) -> AddPlayersResult:
+        if not accepts_binding(self._plugin, group_id, notify_session):
+            return AddPlayersResult(message=BINDING_CONFLICT)
+        accepted = []
         added = []
         pushed = []
         already = []
@@ -158,6 +156,8 @@ class MonitorAdminService:
         limit = self.max_group_size
         for sid in steam_ids:
             result = self.add_player(group_id, sid, notify_session=notify_session)
+            if result.changed or result.message in ("already exists", "already push group"):
+                accepted.append(sid)
             if result.message == "already exists":
                 already.append(sid)
                 if bind_qq or bind_nickname:
@@ -174,14 +174,10 @@ class MonitorAdminService:
             if result.message == "added as primary monitor":
                 added.append(sid)
                 continue
-            if "group limit reached" in result.message:
-                break
-        if steam_ids and (bind_qq or bind_nickname):
-            for sid in steam_ids:
+        # A full group can still accept routes for existing owners later in this batch.
+        if accepted and (bind_qq or bind_nickname):
+            for sid in accepted:
                 self.bind_player(sid, qq=bind_qq, nickname=bind_nickname)
-            logger.info(
-                f"[绑定] {'QQ'+str(bind_qq) if bind_qq else '备注'} -> SteamID {steam_ids[-1]}，备注={bind_nickname or '无'}"
-            )
         msg = ""
         if added:
             msg += f"已为本群添加SteamID: {', '.join(added)}\n"
@@ -232,7 +228,8 @@ class MonitorAdminService:
             return False
         bindings = self.bindings
         if qq:
-            bindings[qq] = {"sid": str(steam_id), "nickname": nickname or "*"}
+            self.set_binding(qq, str(steam_id), nickname or "*")
+            return True
         else:
             matched = False
             for key, info in list(bindings.items()):
@@ -422,18 +419,7 @@ class MonitorAdminService:
             logger.info(f"[状态晋升] SteamID {steam_id} 主群 {group_id} 删除，晋升 {new_primary} 为新主群")
             
             self._transfer_primary(group_id, new_primary, steam_id, keep_old=False)
-            if not self.groups[group_id] and not self._has_push_target(group_id):
-                del self.groups[group_id]
-                # 原主群已空，停止该群的监控轮询
-                running_groups = getattr(self._plugin, 'running_groups', set())
-                running_groups.discard(group_id)
-                monitor_enabled = getattr(self._plugin, 'group_monitor_enabled', {})
-                monitor_enabled.pop(group_id, None)
-                notify_sessions = getattr(self._plugin, 'notify_sessions', {})
-                notify_sessions.pop(group_id, None)
-                self._batch.save(self._plugin._save_notify_session)
-                self._batch.save(self._plugin._save_group_switches)
-            
+            self._retire_empty(group_id)
             # 持久化（状态迁移与清理已发生，强制落盘避免异常退出前丢失）
             self._batch.save(self._plugin._save_group_steam_ids)
             self._batch.save(self._plugin._save_push_groups)
@@ -449,17 +435,7 @@ class MonitorAdminService:
             if steam_id not in owner_ids:
                 continue
             self.groups[owner] = [sid for sid in owner_ids if sid != steam_id]
-            if not self.groups[owner] and not self._has_push_target(owner):
-                del self.groups[owner]
-                # 群已空，停止该群的监控轮询
-                running_groups = getattr(self._plugin, 'running_groups', set())
-                running_groups.discard(owner)
-                monitor_enabled = getattr(self._plugin, 'group_monitor_enabled', {})
-                monitor_enabled.pop(owner, None)
-                notify_sessions = getattr(self._plugin, 'notify_sessions', {})
-                notify_sessions.pop(owner, None)
-                self._batch.save(self._plugin._save_notify_session)
-                self._batch.save(self._plugin._save_group_switches)
+            self._retire_empty(owner)
         push_groups.pop(steam_id, None)
         self._batch.save(self._plugin._save_group_steam_ids)
         self._batch.save(self._plugin._save_push_groups)
@@ -523,6 +499,17 @@ class MonitorAdminService:
         self._migrate_state_data(old, new, sid)
         if getattr(plugin, "API_KEY", None):
             plugin.running_groups.add(new)
+
+    def _retire_empty(self, gid):
+        if self.groups[gid] or self._has_push_target(gid):
+            return
+        del self.groups[gid]
+        plugin = self._plugin
+        getattr(plugin, "running_groups", set()).discard(gid)
+        getattr(plugin, "group_monitor_enabled", {}).pop(gid, None)
+        getattr(plugin, "notify_sessions", {}).pop(gid, None)
+        self._batch.save(plugin._save_notify_session)
+        self._batch.save(plugin._save_group_switches)
 
     def _has_push_target(self, group_id):
         return any(str(target) == str(group_id)
@@ -745,6 +732,20 @@ class MonitorAdminService:
             self._batch.save(plugin._save_push_groups)
         return len(additions), len(removals)
 
+    def _link_route(self, group_id, steam_id, notify_session, *, persist=True):
+        """Shared by automatic cross-group routing and explicit push_group."""
+        push_groups = getattr(self._plugin, "push_groups", None)
+        if push_groups is None:
+            push_groups = self._plugin.push_groups = {}
+        targets = push_groups.setdefault(steam_id, [])
+        already = group_id in targets
+        if not already:
+            targets.append(group_id)
+            if persist:
+                self._batch.save(self._plugin._save_push_groups)
+        self._remember_notify_session(group_id, notify_session)
+        return not already
+
     @monitor_mutation
     def add_push_route(
         self,
@@ -758,19 +759,14 @@ class MonitorAdminService:
             return GroupMutationResult(False, "请在群聊中使用该命令，私聊无法设置联动推送。")
         if not str(steam_id).isdigit() or len(str(steam_id)) != 17:
             return GroupMutationResult(False, "SteamID无效（需为64位数字串，17位）")
-        if self.primary_group_of(steam_id) is None:
+        if not accepts_binding(self._plugin, group_id, notify_session):
+            return GroupMutationResult(False, BINDING_CONFLICT)
+        owner = self.primary_group_of(steam_id)
+        if owner == group_id:
+            return GroupMutationResult(False, "本群已是主监控群，无需重复分发。")
+        if owner is None:
             return GroupMutationResult(False, "未找到已轮询该SteamID的主群，请先在任一群添加并开启监控。")
-        push_groups = getattr(self._plugin, "push_groups", None)
-        if push_groups is None:
-            push_groups = self._plugin.push_groups = {}
-        targets = push_groups.setdefault(steam_id, [])
-        already = group_id in targets
-        if not already:
-            targets.append(group_id)
-            if persist:
-                self._batch.save(self._plugin._save_push_groups)
-        self._remember_notify_session(group_id, notify_session)
-        if already:
+        if not self._link_route(group_id, steam_id, notify_session, persist=persist):
             return GroupMutationResult(False, "本群已在该SteamID的推送组中。")
         return GroupMutationResult(True, f"本群已加入SteamID {steam_id} 的联动推送组。")
 

@@ -87,6 +87,13 @@ class PersistenceMixin:
         # 分群加载各群的状态数据
         legacy_start_play_times = {}
         legacy_pending_quit = {}
+        name = "playing_sessions.json"
+        sessions = self._load_plain_json(name, default=None)
+        pending_pairs = getattr(self, "_shell_pending", set())
+        retry = {}
+        for sid, gid in pending_pairs:
+            if sid in self.group_steam_ids.get(gid, ()):
+                retry.setdefault(gid, set()).add(sid)
         legacy_ok = True
         for gid in self.group_steam_ids:
             for key, table, kind in (
@@ -98,37 +105,41 @@ class PersistenceMixin:
                 value = self._load_plain_json(f"group_{gid}_{key}.json", kind=kind, default=table.get(gid))
                 if value is not None:
                     table[gid] = value
+            if sessions is not None and gid not in retry:
+                continue
+            if f"group_{gid}_states.json" in self._storage_errors:
+                legacy_ok = False
             for key, table in (("start_play_times", legacy_start_play_times), ("pending_quit", legacy_pending_quit)):
                 try:
                     with open(self._get_group_data_path(gid, key), "rb") as stream:
-                        table[gid] = _object(stream.read())
+                        values = _object(stream.read())
+                        allowed = retry[gid] if sessions is not None else set(self.group_steam_ids[gid])
+                        table[gid] = {sid: v for sid, v in values.items() if sid in allowed}
                 except FileNotFoundError:
                     continue
                 except (ValueError, OSError, RecursionError):
                     legacy_ok = False
                     logger.warning("旧会话文件加载失败，请检查后重载：%s", key)
-        name = "playing_sessions.json"
-        sessions = self._load_plain_json(name, default=None)
-        has_session_store = sessions is not None or name in self._storage_errors
-        if sessions is not None:
+        # Existing sessions win. Only freshly imported primary pairs may hydrate on later boots.
+        if name not in self._storage_errors:
             try:
-                self.session_service.load(sessions)
-            except (TypeError, ValueError, AttributeError, KeyError, OverflowError):
+                if sessions is not None:
+                    self.session_service.load(sessions)
+                if sessions is None or retry:
+                    if not legacy_ok or "steam_groups.json" in self._storage_errors:
+                        raise ValueError
+                    before = self.session_service.dump()
+                    try:
+                        self.session_service.hydrate_from_legacy(
+                            pending_all=legacy_pending_quit, start_all=legacy_start_play_times,
+                            last_all=self.group_last_states)
+                        save_monitor_json(self, name, self.session_service.dump())
+                    except Exception:
+                        self.session_service.load(before)
+                        raise
+            except (TypeError, ValueError, AttributeError, KeyError, OverflowError, OSError):
                 self._storage_errors.add(name)
-                logger.warning("会话数据不完整，已保护原文件。")
-        elif not legacy_ok or "steam_groups.json" in self._storage_errors:
-            self._storage_errors.add(name)
-            has_session_store = True
-        # 旧 pending_quit/start_play_times 只允许在首次升级时迁移一次。
-        # playing_sessions.json 一旦存在就是唯一数据源，否则旧文件中的 notified=false
-        # 会在每次重启时把已结算会话重新复活并重复发送结束卡。
-        if not has_session_store:
-            self.session_service.hydrate_from_legacy(
-                pending_all=legacy_pending_quit,
-                start_all=legacy_start_play_times,
-                last_all=self.group_last_states,
-            )
-            save_monitor_json(self, "playing_sessions.json", self.session_service.dump())
+                logger.warning("会话恢复未完成，已保护原文件，请检查会话、旧时间数据及目录权限后重载。")
         # 在线起始时间（presence）：离线推送"本次在线"时长的数据源，跨重启保持计时
         online_since = self._load_plain_json("presence_online_since.json")
         self._presence_online_since = (

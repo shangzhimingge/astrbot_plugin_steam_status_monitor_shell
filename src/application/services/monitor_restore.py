@@ -347,7 +347,7 @@ class RestoreConfirmations(ConfirmationTickets):
             raise MonitorBackupError("监控关系没有变化，无需恢复。")
         limit = review.revision.limit
         self._store.verify_baseline(self._plugin, review.current)
-        saved = self._store.create(review.current, max_group_size=limit)
+        saved = self._store.create(review.current, max_group_size=limit, source="protection")
         # create 已在临时位置逐字节回读；这里再从正式标识加载，确认后续仍可独立使用。
         restored = self._store.load(saved["id"], max_group_size=limit)
         if saved["id"] == backup_id or restored["payload"] != review.current:

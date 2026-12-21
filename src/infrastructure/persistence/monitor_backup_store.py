@@ -23,6 +23,8 @@ from .monitor_write import _JOURNAL, _atomic_write, save_monitor_json
 
 _ID = re.compile(r"[0-9a-f]{32}")
 _FILENAME = "snapshot.json"
+_ORIGIN = ".source.json"
+_SOURCES = {"manual", "imported", "protection", "automatic"}
 _UNSAFE = "监控备份位置异常，请检查目录、链接和文件类型。"
 _READ_ERROR = "读取监控备份失败，请检查备份是否存在及读取权限。"
 _WRITE_ERROR = "保存监控备份失败，请检查目录权限和磁盘空间。"
@@ -160,10 +162,12 @@ class MonitorBackupStore:
             if current[field] != target[field]:
                 save_monitor_json(plugin, name, value)
 
-    def create(self, payload, *, max_group_size: int) -> dict:
-        return self._publish(payload, max_group_size, secrets.token_hex(16))
+    def create(self, payload, *, max_group_size: int, source="manual") -> dict:
+        if source not in _SOURCES - {"automatic"}:
+            raise MonitorBackupError(_UNSAFE)
+        return self._publish(payload, max_group_size, secrets.token_hex(16), source)
 
-    def _publish(self, payload, max_group_size, backup_id):
+    def _publish(self, payload, max_group_size, backup_id, source):
         """写入、回读并核对原始字节和 v1 内容，最后才向列表发布。"""
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         raw = encode_backup(payload, created_at=stamp, max_group_size=max_group_size)
@@ -181,6 +185,12 @@ class MonitorBackupStore:
                 _check_entry(stage)
                 _atomic_write(stage / _FILENAME, raw)
                 body = _read(stage, max_group_size, expected=raw)
+                # Local provenance is not imported from user-supplied v1 snapshot data.
+                origin = {"id": backup_id, "source": source, "digest": body["sha256"]}
+                with (stage / _ORIGIN).open("xb") as stream:
+                    stream.write(json.dumps(origin).encode())
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 _check_entry(self._root)
                 _require_absent(target, "监控备份标识冲突，原备份已保留。")
                 # 同一父目录内发布整个非空目录，既有快照不会被文件替换覆盖。
@@ -201,7 +211,20 @@ class MonitorBackupStore:
         except OSError:
             raise MonitorBackupError(_READ_ERROR) from None
 
-    def list_backups(self, *, max_group_size: int) -> list:
+    @staticmethod
+    def _origin(folder, body):
+        path = folder / _ORIGIN
+        try:
+            info = _check_entry(path, directory=False)
+        except FileNotFoundError:
+            return "legacy"
+        meta = decode_monitor_object(_read_bytes(path, info))
+        if (meta.get("id") != folder.name or meta.get("digest") != body["sha256"]
+                or not isinstance(meta.get("source"), str) or meta["source"] not in _SOURCES):
+            raise MonitorBackupError(_UNSAFE)
+        return meta["source"]
+
+    def list_backups(self, *, max_group_size: int, details=False) -> list:
         """单份损坏不隐藏其他可用备份；只展示标识、时间、版本和计数。"""
         summaries = []
         try:
@@ -214,11 +237,15 @@ class MonitorBackupStore:
                 if not _ID.fullmatch(entry.name):
                     continue
                 try:
-                    body = _read(entry, max_group_size)
+                    body = _read(entry, MAX_BACKUP_BYTES if details else max_group_size)
+                    item = _summary(entry.name, body)
+                    if details:
+                        item["source"] = self._origin(entry, body)
+                        if max(map(len, body["payload"]["groups"].values()), default=0) > max_group_size:
+                            item.update(valid=False, reason="capacity")
                 except (OSError, MonitorBackupError):
-                    summaries.append({"id": entry.name, "valid": False})
-                else:
-                    summaries.append(_summary(entry.name, body))
+                    item = {"id": entry.name, "valid": False}
+                summaries.append(item)
         except OSError:
             raise MonitorBackupError(_READ_ERROR) from None
         return sorted(summaries, key=lambda item: (item.get("created_at", ""), item["id"]), reverse=True)
@@ -253,12 +280,21 @@ class MonitorBackupStore:
             except FileNotFoundError:
                 pass  # preceding attempt stopped before rename
             else:
-                self.load(pending, max_group_size=plugin.max_group_size)
+                body = self.load(pending, max_group_size=plugin.max_group_size)
+                if self._origin(self._root / pending, body) != "automatic":
+                    raise MonitorBackupError(_UNSAFE)
                 ids.insert(0, pending)
                 index["day"] = index["pending_day"]
             index.pop("pending_day", None)
             persist()
-        if index.get("day") != day:
+        if index.get("day") == day:
+            if not ids:
+                raise MonitorBackupError(_UNSAFE)
+            body = self.load(ids[0], max_group_size=plugin.max_group_size)
+            # Older unmarked snapshots remain readable but are never deletion candidates.
+            if self._origin(self._root / ids[0], body) not in ("legacy", "automatic"):
+                raise MonitorBackupError(_UNSAFE)
+        else:
             from ...application.services.monitor_backup import project_monitor_payload
 
             current = project_monitor_payload(plugin)
@@ -267,13 +303,14 @@ class MonitorBackupStore:
             _require_absent(self._root / ident, _UNSAFE)
             index.update(pending=ident, pending_day=day)
             persist()
-            self._publish(current, plugin.max_group_size, ident)
+            self._publish(current, plugin.max_group_size, ident, "automatic")
             ids.insert(0, ident)
             index = {"day": day, "ids": ids}
             persist()
 
+        latest = self.load(ids[0], max_group_size=plugin.max_group_size)["created_at"]
         if len(ids) <= keep:
-            return
+            return latest
         _check_entry(self._root)
         for ident in ids[keep:]:
             folder = self._root / ident
@@ -282,12 +319,24 @@ class MonitorBackupStore:
             except FileNotFoundError:
                 continue
             file = folder / _FILENAME
-            entries = list(folder.iterdir())
-            if entries:
-                if entries != [file]:
+            marker = folder / _ORIGIN
+            entries = set(folder.iterdir())
+            if file in entries:
+                if marker not in entries:
+                    continue
+                if entries != {file, marker}:
                     raise MonitorBackupError(_UNSAFE)
-                _check_entry(file, directory=False)
+                body = _read(folder, MAX_BACKUP_BYTES)
+                if self._origin(folder, body) != "automatic":
+                    continue
                 file.unlink()
+            if marker in entries:
+                # Interrupted deletion: still require a matching automatic marker.
+                meta = decode_monitor_object(_read_bytes(marker, _check_entry(marker, directory=False)))
+                if meta.get("source") != "automatic" or meta.get("id") != ident:
+                    continue
+                marker.unlink()
             folder.rmdir()
         index["ids"] = ids[:keep]
         persist()
+        return latest

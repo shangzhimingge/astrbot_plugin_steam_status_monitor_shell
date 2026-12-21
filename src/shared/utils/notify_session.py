@@ -65,3 +65,15 @@ def build_group_notify_session(platform_id: str, group_id) -> str:
     if gid.isdigit():
         return f"{platform_id}:GroupMessage:0_{gid}"
     return f"{platform_id}:GroupMessage:{gid}"
+
+
+def accepts_binding(plugin, gid, session):
+    """No implicit account changes; OneBot's message prefix may vary on the same account."""
+    if not session:
+        return True
+    pid = bound_group_platform(session, gid)
+    current = (getattr(plugin, "notify_sessions", None) or {}).get(gid)
+    return bool(pid and (not current or pid == bound_group_platform(current, gid)))
+
+
+BINDING_CONFLICT = "群聊与投递账号不匹配，请核对原绑定和当前机器人账号。"

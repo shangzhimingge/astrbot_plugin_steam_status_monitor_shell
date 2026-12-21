@@ -107,24 +107,26 @@ def build_dashboard_stats(plugin, today, last_update):
     }
 
 
-def build_groups(plugin):
+def build_groups(plugin, *, compact=False):
     view = MonitorGroups(plugin)
     display_names = _build_display_names(plugin, view)
-    result = {}
+    result, profiles = {}, {}
     for group_id, members in view.members.items():
         players = []
         for sid, pushed in members.items():
-            state = view.states.get(sid, {})
-            players.append({
-                "sid": sid,
-                "name": display_names.get(sid, sid),
-                "gameid": state.get("gameid", ""),
-                "game": state.get("gameextrainfo", ""),
-                "personastate": state.get("personastate", 0),
-                "is_push_group": pushed,
-                "steam_name": state.get("name") or state.get("personaname") or "",
-            })
+            if sid not in profiles:
+                state = view.states.get(sid, {})
+                profiles[sid] = {
+                    "sid": sid, "name": display_names.get(sid, sid),
+                    "gameid": state.get("gameid", ""),
+                    "game": state.get("gameextrainfo", ""),
+                    "personastate": state.get("personastate", 0),
+                    "steam_name": state.get("name") or state.get("personaname") or "",
+                }
+            players.append([sid, pushed] if compact else dict(profiles[sid], is_push_group=pushed))
         result[group_id] = players
+    if compact:
+        return {"format": "groups-v1", "groups": result, "players": profiles}
     return result
 
 

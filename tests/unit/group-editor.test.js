@@ -2915,3 +2915,43 @@ test("paged group/route search retains selection and candidate index across page
   assert.ok(!p.box(ids[300]).disabled);
   assert.deepEqual(p.posts, []);
 });
+
+test("compact snapshots share repeated profiles without merging primary and push",async()=>{
+  const p=await page();
+  const wire={format:"groups-v1",players:{[x]:{sid:x,name:"A"}},groups:{
+    A:[[x,false]],B:[[x,true]],C:[[x,true]],D:[],
+  }};
+  const rows=p.ui.expandGroupSnapshot(wire);
+  assert.equal(rows.B[0],rows.C[0]);
+  assert.equal(rows.A[0].is_push_group,false);
+  assert.equal(rows.B[0].is_push_group,true);
+  assert.equal(rows.D.length,0);
+  assert.throws(()=>p.ui.expandGroupSnapshot({...wire,players:{}}),/不完整/);
+  assert.equal(p.ui.expandGroupSnapshot({groups}),groups);
+});
+
+test("maintenance verification never replays the confirmation ticket",async()=>{
+  const p=await page();
+  p.server.save=()=>({matches:false});
+  assert.equal(await p.ui.verifyMaintenance({kind:"settings",raw:"data",confirmed:true,token:"old"}),false);
+  assert.deepEqual(p.posts,[{endpoint:"groups/maintenance",payload:{kind:"settings",raw:"data",verify_only:true}}]);
+  p.server.save=()=>({ok:true});
+  await assert.rejects(p.ui.verifyMaintenance({kind:"repair"}),/未确认/);
+  assert.match(p.ui.batchResult({kind:"maintenance",label:"修复"},{count:1,
+    protection:".before-repair-"+"a".repeat(32)+".json"}),/原始副本/);
+});
+
+test("paged subscriptions select every matching page",async()=>{
+  const p=await page(),all=Array.from({length:301},(_,i)=>String(1000+i));
+  p.server.push={rank_push_all:false,rank_push_groups:[],all_groups:all};
+  await p.ui.navigateTo("push");
+  assert.equal(p.get("push-group-list").innerHTML.match(/checkbox/g).length,150);
+  p.get("push-next").onclick();
+  assert.match(p.get("push-page").textContent,/2 \/ 3/);
+  p.input("push-search","1");
+  assert.match(p.get("push-page").textContent,/1 \/ 3/);
+  p.server.save=()=>{p.server.push.rank_push_groups=all;return {ok:true}};
+  await p.confirm("push-enable");
+  assert.deepEqual(p.posts,[{endpoint:"push/groups/add",payload:{group_ids:all}}]);
+  assert.deepEqual(p.errors,[]);
+});
