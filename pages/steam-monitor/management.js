@@ -174,6 +174,35 @@ async function renderPush(){
 }
 
 // Only rows on screen are windowed. Batch actions always receive the entire filtered list.
+// Display order only: never sort the selection Map, draft or succession list.
+const groupCollator=new Intl.Collator("zh-CN",{numeric:true,sensitivity:"base"});
+function orderedDirectory(directory,groups,mode){
+  const compare=groupCollator.compare;
+  function priority(g){
+    const monitored=Boolean(groups[g.id]?.length);
+    if(mode==="active")return Number(!monitored);
+    if(mode==="new")return Number(monitored);
+    return 0;
+  }
+  return directory.slice().sort((a,b)=>
+    Number(!!a.conflict)-Number(!!b.conflict)||priority(a)-priority(b)||
+    (mode==="id"?0:compare(a.name||a.id,b.name||b.id))||
+    compare(a.id,b.id)||compare(a.platform||"",b.platform||""));
+}
+
+// Stable partition: a complete ID or exact name should not hide on a later page.
+function searchMatches(rows,query,fields){
+  const term=query.trim().toLowerCase();
+  if(!term)return rows;
+  const exact=[],partial=[];
+  for(const row of rows){
+    const values=fields(row).map(value=>String(value??"").toLowerCase());
+    if(values.includes(term))exact.push(row);
+    else if(values.some(value=>value.includes(term)))partial.push(row);
+  }
+  return exact.concat(partial);
+}
+
 function listPager(prefix){
   return `<div id="${prefix}-pager" class="relation-tools" hidden>
   <button id="${prefix}-prev" class="btn btn-sm">上一页</button><span id="${prefix}-page"></span>

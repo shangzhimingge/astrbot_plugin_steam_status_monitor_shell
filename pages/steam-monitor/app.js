@@ -621,88 +621,119 @@ async function readGroupSnapshot(){
   for(const b of bindings.bindings){
     if(b.steamid)binds[b.steamid]={qq:b.qq,nickname:b.nickname};
   }
-  return {groups,binds,gids:Object.keys(groups),players:monitorPlayerIndex(groups),revision:data.graph_revision};
+  const gids=Object.keys(groups).sort((a,b)=>Number(!groups[a].length)-Number(!groups[b].length)||groupCollator.compare(a,b));
+  const players=monitorPlayerIndex(groups);
+  const orderedPlayers=[...players.values()].sort((a,b)=>
+    groupCollator.compare(a.steam||a.name,b.steam||b.name)||groupCollator.compare(a.sid,b.sid));
+  return {groups,binds,gids,players,orderedPlayers,revision:data.graph_revision};
 }
 
 async function renderGroups(restored=[],restorePlayers=[],filters={}){
-  let {groups,binds,gids,players,revision}=await readGroupSnapshot();
+  let {groups,binds,gids,players,orderedPlayers,revision}=await readGroupSnapshot();
   const prefs=GroupDraft.notifications;
   const c=document.getElementById("content");
-  c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">群聊管理</h2><div class="flex gap-8"><span id="monitor-group-count" style="color:var(--text-muted)">${gids.length}个监控群</span><button class="btn btn-sm" onclick="refreshGroupNames()">🔄 刷新群列表</button><button class="btn btn-primary btn-sm" onclick="addGroup()">手动添加空监控组</button></div></div>
-    <section class="card mb-20" id="group-filters">
+  c.innerHTML=`<div class="relation-tools mb-20 group-heading">
+      <h2 class="page-title">群聊管理</h2>
+      <span id="monitor-group-count">${gids.length}个监控群</span>
+      <nav class="group-jumps" aria-label="群聊管理快速定位">
+        <button id="jump-players">找玩家</button>
+        <button id="jump-bind">账号绑定</button>
+        <button id="jump-notify">通知偏好</button>
+        <button id="jump-maintain">维护与备份</button>
+        <button id="jump-import">高级导入</button>
+        <button id="jump-draft" hidden>查看待提交</button>
+      </nav>
+    </div>
+    <section class="card mb-20" id="group-filters" aria-labelledby="add-title">
       <div class="relation-tools">
-        <h3 class="card-title">筛选监控范围</h3>
-        <button class="btn btn-sm" id="all-monitors">查看全部监控玩家</button>
-        <button class="btn btn-sm" id="repair-plan">预览可修复项</button>
-        <button class="btn btn-sm" id="monitor-history">近期变更</button>
-        <button class="btn btn-sm" id="health-check" aria-controls="health-status health-report">监控健康检查</button>
+        <h3 class="card-title" id="add-title">添加监控</h3>
+        <button class="btn btn-sm" onclick="refreshGroupNames()">刷新群列表</button>
       </div>
-      <pre class="form-help" hidden id="history-output"></pre>
-      <p class="form-help" id="health-status" role="status"></p>
-      <details id="health-report" class="mt-8" hidden>
-        <summary>检查明细</summary>
-        <ul id="health-items" aria-label="监控健康检查明细"></ul>
-      </details>
-      <details id="backup-panel" class="mt-8">
-        <summary>监控备份</summary>
-        <p class="form-help">仅备份全部已提交的主群、分发关系、群投递会话、监控与成就开关、监控玩家绑定和备注。不含草稿、配置、密钥、游戏进度或历史记录。</p>
-        <div class="relation-tools mt-8">
-          <button class="btn btn-primary btn-sm" id="backup-create" aria-describedby="backup-guard" disabled>创建备份</button>
-          <button class="btn btn-sm" id="backup-refresh">刷新备份列表</button>
-          <button class="btn btn-sm" id="export-settings">导出配置</button>
-          <select class="form-input" style="max-width:14em" id="upload-kind">
-            <option value="upload">导入监控快照文件</option>
-            <option value="settings">恢复常规配置</option>
-            <option value="delivery">恢复通知及榜单订阅</option>
-          </select>
-          <input type="file" id="backup-file" accept=".json,application/json" aria-label="备份文件">
-          <button class="btn btn-sm" id="backup-upload">读取文件</button>
-          <span id="backup-guard" class="form-help"></span>
-        </div>
-        <p class="form-help">配置文件与监控快照分开。配置仅含常用轮询、通知及榜单设置，不含密钥。请先导出保留本机配置；仅导入可信文件。上传监控快照不会直接恢复。</p>
-        <p class="form-help" id="backup-status" role="status"></p>
-        <ul id="backup-items" aria-label="监控备份列表"></ul>
+      <p class="group-intro">选择收通知的群，填入玩家，点「暂存添加」。核对后再提交，暂存不会立即生效。</p>
+      <details class="group-help" id="first-use">
+        <summary>第一次用？看一个多群监控的例子</summary>
+        <p>例如，让 A 群和 B 群都收到小明的游戏通知。依次勾选 A、B，打开小明的 Steam 个人资料页，复制页面链接粘贴到「输入玩家」，再暂存并确认。</p>
+        <p><b>主群</b>负责查询玩家状态。新玩家按勾选顺序优先分给有空位的群，例如 A 群。<b>分发群</b>（例如 B 群）接收同一份状态变化，不会重复查询。已监控的玩家保留原主群。</p>
+        <p>要按输入移除监控？只选要移除的群，填写玩家后点「按输入暂存移除」。若移除最后一个群，提交后将停止监控并清理绑定。</p>
+        <p>只想给已有玩家增加收通知的群？点页面顶部「找玩家」，勾选玩家后直接选择分发群，不必再填 SteamID。</p>
       </details>
       <div class="settings-grid">
         <div>
-          <label class="form-label" for="group-search">群聊 · 不选时显示全部玩家</label>
-          <input type="search" class="form-input" id="group-search" placeholder="搜索群名或群号" autocomplete="off">
+          <label class="form-label" for="group-search"><span class="group-step">1</span>选择目标群（可多选）</label>
+          <input type="search" class="form-input" id="group-search" aria-describedby="group-note" placeholder="搜索群名或群号" autocomplete="off">
           <div class="relation-tools mt-8">
-            <button class="btn btn-sm" id="select-matches">全选搜索结果</button>
-            <button class="btn btn-sm" id="clear-groups">清空已选</button>
+            <select class="form-input" id="group-sort" aria-label="群聊排序">
+              <option value="active">已监控优先</option>
+              <option value="new">未监控优先</option>
+              <option value="name">按群名</option>
+              <option value="id">按群号</option>
+            </select>
+            <button class="btn btn-sm" id="select-matches">全选匹配群</button>
+            <button class="btn btn-sm" id="clear-groups">清空选群</button>
           </div>
           ${listPager("joined")}
           <div id="joined-groups" class="mt-8" role="group" aria-label="匹配的群聊"></div>
           <div id="selected-groups" class="relation-tools mt-8"></div>
+          <p id="group-note" class="form-help">勾选的群也会筛选下方玩家。搜索保留已选群；清空选群不会删除监控。</p>
           <p class="form-help" role="status" id="joined-status">正在获取机器人群列表…</p>
         </div>
-        <div>
-          <label class="form-label" for="monitor-search">玩家</label>
-          <input class="form-input" type="search" id="monitor-search" placeholder="搜索 Steam 昵称、SteamID 或备注">
-          <label class="form-label mt-8" for="monitor-coverage">监控范围</label>
-          <select class="form-input" id="monitor-coverage" disabled>
-            <option value="any">任一所选群监控</option>
-            <option value="common">所有所选群共同监控</option>
-            <option value="partial">仅部分所选群监控</option>
-          </select>
-          <label class="form-label mt-8" for="monitor-role">所选群的监控角色</label>
-          <select class="form-input" id="monitor-role" disabled>
-            <option value="all">全部关系（主监控或分发）</option>
-            <option value="primary">仅主监控群</option>
-            <option value="push">仅分发群</option>
-          </select>
-          <p class="form-help" id="role-help"></p>
-        </div>
+        <details id="quick-input" open>
+          <summary><span class="group-step">2</span>输入玩家</summary>
+          <label class="relation-tools mt-8">输入格式
+            <select id="quick-mode" class="form-input">
+              <option value="ids">普通添加 · 可输入多位玩家</option>
+              <option value="lines">逐行导入 · 可附带账号和备注</option>
+            </select>
+          </label>
+          <label for="quick-ids" class="form-label">SteamID、好友码或主页链接</label>
+          <textarea class="form-input" id="quick-ids" rows="3" placeholder="粘贴 SteamID、好友码或 Steam 主页链接" aria-describedby="quick-help quick-target"></textarea>
+          <p class="form-help" id="quick-help"></p>
+          <p id="quick-target" role="status" class="form-help"></p>
+          <div class="relation-tools mt-8">
+            <button class="btn btn-primary" id="add-monitors">暂存添加</button>
+            <button class="btn btn-danger" id="delete-monitors">按输入暂存移除</button>
+          </div>
+          <details id="manual-target"><summary>找不到群？手动指定群号或完整会话</summary>
+            <p id="manual-help" class="form-help">先确认机器人已入群，再刷新群列表。也可以在这里填一个目标，输入后会清空上方选群。多个机器人加入同号群时，请填写完整会话。</p>
+            <input class="form-input" id="quick-group" aria-label="手动指定目标群" aria-describedby="manual-help" list="monitor-targets" placeholder="群号 / 平台:GroupMessage:会话ID">
+            <datalist id="monitor-targets">${gids.map(g=>`<option value="${escapeAttr(g)}"></option>`).join("")}</datalist>
+          </details>
+        </details>
       </div>
     </section>
     <section class="card mb-20" id="monitored-panel">
       <div class="relation-tools">
-        <h3 class="card-title">玩家关系</h3>
+        <h3 class="card-title">管理已监控玩家</h3>
+        <strong id="monitor-scope"></strong>
+        <button class="btn btn-sm" id="all-monitors">查看全部监控玩家</button>
       </div>
+      <details class="group-help" id="scope-guide">
+        <summary>如何找出漏加的玩家？主群和分发群有什么区别？</summary>
+        <p>每位玩家只有一个主群负责查询，其他接收通知的群是分发群。勾选 A、B 两群后，「共同监控」指两群都有的玩家，「仅部分」指只加了一群的玩家。两种角色都算覆盖。</p>
+        <p>想补齐漏加的玩家？选「仅部分所选群监控」，勾选玩家，再点「补齐所选群」。想只看由 A 群查询的玩家？只选 A 群，将群聊角色设为「仅主监控群」。</p>
+        <p>搜索不会清空勾选，批量操作也包含被搜索隐藏的玩家。「查看全部监控玩家」会清除上方选群和玩家搜索。</p>
+      </details>
+      <div class="player-filters">
+          <div><label class="form-label" for="monitor-search">查找玩家</label>
+          <input class="form-input" type="search" id="monitor-search" placeholder="搜索 Steam 昵称、SteamID 或备注"></div>
+          <div><label class="form-label" for="monitor-coverage">群聊覆盖范围</label>
+          <select class="form-input" id="monitor-coverage" aria-describedby="role-help" disabled>
+            <option value="any">任一所选群监控</option>
+            <option value="common">所有所选群共同监控</option>
+            <option value="partial">仅部分所选群监控</option>
+          </select></div>
+          <div><label class="form-label" for="monitor-role">群聊角色</label>
+          <select class="form-input" id="monitor-role" aria-describedby="role-help" disabled>
+            <option value="all">全部关系（主监控或分发）</option>
+            <option value="primary">仅主监控群</option>
+            <option value="push">仅分发群</option>
+          </select></div>
+      </div>
+      <p class="form-help" id="role-help"></p>
       <div class="settings-grid">
         <div>
-          <strong id="monitor-scope"></strong>
           <p id="player-count" role="status"></p>
+          <p id="hidden-selection" class="group-intro" hidden>批量操作也会修改搜索隐藏的已选玩家。只想改搜索结果？请先清空勾选，再全选匹配玩家。</p>
           <div class="relation-tools mt-8">
             <button class="btn btn-sm" id="check-players">全选匹配玩家</button>
             <button class="btn btn-sm" id="clear-players">清空勾选</button>
@@ -716,18 +747,27 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
             <button class="btn btn-sm" id="edit-selection">结束单人编辑</button>
           </div>
           <p id="edit-hint" class="form-help"></p>
+          <details class="group-help" id="edit-guide">
+            <summary>分发、补齐、切换主群和移除分别做什么？</summary>
+            <p><b>分发：</b>勾选群让它接收通知，取消则移除分发。半选表示部分玩家已有分发，点击可补齐。主群受保护，不参与分发勾选。</p>
+            <p><b>补齐：</b>「所选群」只指页面上方勾选的群；「匹配群」指下方搜索结果的所有页，留空时可能是全部群。数字表示待新增的玩家与群的关系数。</p>
+            <p><b>设为主群：</b>改由该群查询状态，缺少的关系自动添加。原主群默认继续接收通知，取消保留则移除原主群。取消指定主群可恢复自动选择。</p>
+            <p><b>移除：</b>有选群时按群和角色移除。移除主群后由剩余分发群接管；没有剩余群会停止监控并清理绑定。未选群时，停止监控会影响这些玩家的所有群。</p>
+          </details>
           <div id="route-panel" hidden>
             <div class="relation-tools mt-8">
               <button class="btn btn-sm" id="fill-missing">补齐所选群</button>
-              <button class="btn btn-sm btn-danger" id="remove-players"></button>
+              <button class="btn btn-sm btn-danger" aria-describedby="stop-impact" id="remove-players"></button>
             </div>
+            <p id="stop-impact" class="form-help" hidden>未选群。停止监控会移除这些玩家在所有群的监控并清理绑定。只想移除某个群？先在页面上方选群。</p>
             <label class="relation-tools mt-8" id="keep-policy">
-              <input type="checkbox" id="keep-old" checked> 切主时保留原主群作为分发
+              <input type="checkbox" id="keep-old" checked> 更换主群后，原主群继续接收通知
             </label>
             <div class="relation-tools mt-8">
               <input type="search" class="form-input" id="route-search" aria-label="搜索目标群" placeholder="搜索目标群名或群号">
-              <button class="btn btn-sm" id="fill-matches">补齐匹配群</button>
+              <button class="btn btn-sm" id="fill-matches" aria-describedby="route-impact">补齐匹配群</button>
             </div>
+            <p id="route-impact" class="form-help"></p>
             ${listPager("routes")}
           <div id="route-list" role="group" aria-label="分发与主监控群"></div>
             <button class="btn btn-sm mt-8" id="automatic">取消指定主群</button>
@@ -735,43 +775,41 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         </div>
       </div>
     </section>
-    <div class="card mb-20">
-      <details id="quick-input">
-        <summary>输入玩家 · 添加、批量导入或移除</summary>
-        <p class="form-help">使用筛选区勾选的群聊，或手动指定一个目标。输入操作单独成批，核对后才会提交。</p>
-        <details id="manual-target"><summary>手动指定群号或完整会话</summary>
-          <input class="form-input" id="quick-group" list="monitor-targets" placeholder="群号 / 平台:GroupMessage:会话ID">
-          <datalist id="monitor-targets">${gids.map(g=>`<option value="${escapeAttr(g)}"></option>`).join("")}</datalist>
-        </details>
-        <label class="relation-tools mt-8">输入格式
-          <select id="quick-mode" class="form-input">
-            <option value="ids">玩家列表 · 空格、逗号、分号或换行分隔</option>
-            <option value="lines">逐行导入 · 玩家 [QQ 或用户 OpenID] [备注]</option>
-          </select>
-        </label>
-        <label for="quick-ids" class="form-label">SteamID、好友码或主页链接</label>
-        <textarea class="form-input" id="quick-ids" rows="4" aria-describedby="quick-help"></textarea>
-        <p class="form-help" id="quick-help"></p>
-        <div class="relation-tools mt-8">
-          <button class="btn btn-primary" id="add-monitors">暂存添加</button>
-          <button class="btn btn-danger" id="delete-monitors">暂存移除</button>
-        </div>
-      </details>
-    </div>
-    <details class="card mb-20" id="advanced-import">
-      <summary>高级导入 · 监控映射</summary>
-      <p class="form-help">这是配置中的增量导入清单，不是实时监控列表。删行只移出清单，不会停止监控。要重新导入已处理的行，请先删行并保存，再添加。</p>
-      <label class="form-label" for="cfg-mapping">每行 SteamID64|群号 或 SteamID64|平台:GroupMessage:会话ID</label>
-      <textarea id="cfg-mapping" class="form-input" rows="5" spellcheck="false" disabled></textarea>
-      <div class="relation-tools mt-8">
-        <button class="btn btn-primary" id="mapping-stage" disabled>暂存映射变更</button>
-        <button class="btn btn-sm" id="mapping-reload">重新读取映射</button>
-        <span role="status" id="mapping-status"></span>
+    <section class="card mb-20" id="draft-panel" aria-label="监控关系待提交">
+      <div class="relation-tools">
+        <strong id="draft-count" role="status"></strong>
+        <button class="btn btn-sm" id="draft-undo">撤销上次操作</button>
+        <button class="btn btn-sm" id="draft-clear">清空草稿</button>
+        <button class="btn btn-primary" id="draft-submit">核对并提交</button>
       </div>
+      <p id="draft-notice" class="group-intro" hidden></p>
+      <details class="mt-8" id="draft-review">
+        <summary id="draft-summary">查看变更明细</summary>
+        <div id="draft-items"></div>
+      </details>
+      <div class="relation-tools">
+        <span id="draft-status" role="status"></span>
+        <button class="btn btn-sm" id="draft-read" hidden>重新读取关系</button>
+      </div>
+      <div id="quick-result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+    </section>
+    <div class="relation-tools mb-16">
+      <h3 class="card-title" id="bind-title">群详情与账号绑定</h3>
+      <button class="btn btn-sm" onclick="addGroup()">手动添加空监控组</button>
+    </div>
+    <p class="group-intro mb-16">点群名查看已保存的玩家，不会改变上方选群。绑定可将 Steam 玩家关联到 QQ 或用户 OpenID；点绑定账号或备注可修改备注，点 × 解绑。</p>
+    <details class="group-help mb-16">
+      <summary>哪些操作立即保存？删除群会让机器人退群吗？</summary>
+      <p>添加空监控组只建立群记录，不添加玩家。建空组、绑定、修改备注和解绑在各自弹窗确认后直接保存，不进入草稿。</p>
+      <p>「添加或导入」只预填目标群。「暂存移除」只针对该群的一位玩家。「删除群」会预览整个群受影响的玩家，提交后清理该群的监控和投递设置，不会让机器人退群。</p>
     </details>
+    <div class="groups-layout"><div class="card">${listPager("detail-groups")}<div id="group-list"></div></div><div class="card" id="group-detail">
+      <div id="group-detail-header"></div>${listPager("detail-players")}
+      <div id="group-detail-body"><div class="empty-state">暂无监控群，请先在上方添加监控</div></div>
+    </div></div>
     <details class="card mb-20" id="notify-panel">
       <summary>通知偏好 · 按接收群设置</summary>
-      <p class="form-help">玩家设置优先于接收群，群默认继承全局设置。仅控制本群播报，不改变监控、结算或榜单订阅。</p>
+      <p class="form-help">先选实际接收消息的群，点「读取偏好」，再决定修改全群还是某位玩家。这里只控制播报，不会停止监控或时长记录。</p>
       <div class="relation-tools mt-8">
         <label for="notify-target">接收群</label>
         <input class="form-input" id="notify-target" list="monitor-targets" placeholder="选择或输入群号 / 群 OpenID" autocomplete="off">
@@ -779,6 +817,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       </div>
       <p class="form-help" role="status" id="notify-status"></p>
       <div id="notify-editor" hidden>
+        <p class="form-help">先看玩家设置，再看群设置，最后看全局设置。「恢复继承」会移除当前范围的自定义设置；静默时段内不播报。</p>
         <label class="form-label" for="notify-scope">编辑范围</label>
         <select class="form-input" id="notify-scope"></select>
         <div class="settings-grid mt-8">
@@ -798,27 +837,53 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         </div>
       </div>
     </details>
-    <section class="card mb-20" id="draft-panel" aria-label="监控关系待提交">
+    <section class="card mb-20" id="group-maintenance">
       <div class="relation-tools">
-        <strong id="draft-count" role="status"></strong>
-        <button class="btn btn-sm" id="draft-undo">撤销上次操作</button>
-        <button class="btn btn-sm" id="draft-clear">清空草稿</button>
-        <button class="btn btn-primary" id="draft-submit">核对并提交</button>
+        <h3 class="card-title">监控维护</h3>
+        <button class="btn btn-sm" id="health-check" aria-controls="health-status health-report">监控健康检查</button>
+        <button class="btn btn-sm" id="repair-plan">预览可修复项</button>
+        <button class="btn btn-sm" id="monitor-history">近期变更</button>
       </div>
-      <details class="mt-8" id="draft-review">
-        <summary id="draft-summary">查看变更明细</summary>
-        <div id="draft-items"></div>
+      <p class="group-intro">收不到通知？先做「监控健康检查」，只检查已保存的数据。点「预览可修复项」查看建议，确认提交后才会修改。「近期变更」可查本次运行的操作和自动备份状态。</p>
+      <pre class="form-help" hidden id="history-output"></pre>
+      <p class="form-help" id="health-status" role="status"></p>
+      <details id="health-report" class="mt-8" hidden>
+        <summary>检查明细</summary>
+        <ul id="health-items" aria-label="监控健康检查明细"></ul>
       </details>
-      <div class="relation-tools">
-        <span id="draft-status" role="status"></span>
-        <button class="btn btn-sm" id="draft-read" hidden>重新读取关系</button>
-      </div>
-      <div id="quick-result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+      <details id="backup-panel" class="mt-8">
+        <summary>监控备份、恢复与配置导出</summary>
+        <p class="form-help">大批量修改前先「创建备份」。要回到旧状态，在备份列表里预览差异。恢复会替换全部监控关系，不限于上方选群。</p>
+        <p class="form-help">仅备份全部已提交的主群、分发关系、群投递会话、监控与成就开关、监控玩家绑定和备注。不含草稿、配置、密钥、游戏进度或历史记录。</p>
+        <div class="relation-tools mt-8">
+          <button class="btn btn-primary btn-sm" id="backup-create" aria-describedby="backup-guard" disabled>创建备份</button>
+          <button class="btn btn-sm" id="backup-refresh">刷新备份列表</button>
+          <button class="btn btn-sm" id="export-settings">导出配置</button>
+          <select class="form-input" style="max-width:14em" id="upload-kind">
+            <option value="upload">导入监控快照文件</option>
+            <option value="settings">恢复常规配置</option>
+            <option value="delivery">恢复通知及榜单订阅</option>
+          </select>
+          <input type="file" id="backup-file" accept=".json,application/json" aria-label="备份文件">
+          <button class="btn btn-sm" id="backup-upload">读取文件</button>
+          <span id="backup-guard" class="form-help"></span>
+        </div>
+        <p class="form-help">「导出配置」保存常用轮询、通知及榜单设置，不含密钥。恢复前先导出当前配置，再选择恢复类型和对应的可信 JSON 文件，点「读取文件」预览。上传不会直接恢复。</p>
+        <p class="form-help" id="backup-status" role="status"></p>
+        <ul id="backup-items" aria-label="监控备份列表"></ul>
+      </details>
     </section>
-    <div class="groups-layout"><div class="card">${listPager("detail-groups")}<div id="group-list"></div></div><div class="card" id="group-detail">
-      <div id="group-detail-header"></div>${listPager("detail-players")}
-      <div id="group-detail-body"><div class="empty-state">选择一个群</div></div>
-    </div></div>
+    <details class="card mb-20" id="advanced-import">
+      <summary>高级导入 · 监控映射</summary>
+      <p class="form-help">仅在已有「玩家与群的对应清单」时使用。普通添加请用页面第一项。这是配置中的增量导入清单，不是实时监控列表。删行只移出清单，不会停止监控。要重新导入已处理的行，请先删行并保存，再添加。</p>
+      <label class="form-label" for="cfg-mapping">每行 SteamID64|群号 或 SteamID64|平台:GroupMessage:会话ID</label>
+      <textarea id="cfg-mapping" class="form-input" placeholder="格式示例：76561198000000001|123456789" rows="5" spellcheck="false" disabled></textarea>
+      <div class="relation-tools mt-8">
+        <button class="btn btn-primary" id="mapping-stage" disabled>暂存映射变更</button>
+        <button class="btn btn-sm" id="mapping-reload">重新读取映射</button>
+        <span role="status" id="mapping-status"></span>
+      </div>
+    </details>
     <div class="modal-overlay" id="bind-modal"><div class="modal" style="max-width:360px"><div class="modal-title">绑定账号</div>
       <div class="form-group"><label class="form-label">QQ号 / 用户 OpenID</label><input id="bind-qq" class="form-input"></div>
       <div class="form-group"><label class="form-label">备注名（可选）</label><input id="bind-nick" class="form-input"></div>
@@ -907,6 +972,24 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const roleFilter=document.getElementById("monitor-role");
   const coverageFilter=document.getElementById("monitor-coverage");
   const byId=id=>document.getElementById(id);
+  // Local navigation only. Opening a section must never stage a change.
+  for(const [link,target] of Object.entries({
+    players:"monitored-panel",bind:"bind-title",notify:"notify-panel",
+    maintain:"group-maintenance",import:"advanced-import",draft:"draft-panel",
+  })){
+    byId("jump-"+link).onclick=()=>{
+      const area=byId(target);
+      if(area.inert){
+        toast("请先处理待提交的内容，再编辑其他项目。","error");
+        return;
+      }
+      if(area.tagName==="DETAILS")area.open=true;
+      const heading=area.tagName==="DETAILS"?area.querySelector("summary"):area;
+      if(heading===area)heading.tabIndex=-1;
+      heading.focus({preventScroll:true});
+      area.scrollIntoView({block:"start"});
+    };
+  }
   const detailGroups=listWindow(byId,"detail-groups",list,renderList);
   const detailPlayers=listWindow(byId,"detail-players",detailBody,()=>renderDetail(sel),24);
   const routeSearch=byId("route-search"), routeList=byId("route-list");
@@ -1307,7 +1390,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   backupPanel.ontoggle=()=>{if(backupPanel.open)return loadBackups()};
   backupRefresh.onclick=()=>loadBackups();
   backupCreate.onclick=()=>loadBackups(true);
-  inputIds.oninput=syncBackupControls;
+  inputIds.oninput=()=>{syncBackupControls();updateQuickGuide()};
 
   // Display only the public schema. A malformed diff is not an empty restore.
   function restoreDetails(report){
@@ -1506,7 +1589,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       if(next===groupDraft)return;
       if(!hasDraft())draftRevision=revision;
       groupDraft=next;
-      if(!groupCommit.readRequired)groupCommit.message="";
+      if(!groupCommit.readRequired)groupCommit.message=groupCommit.result="";
       policyOverride=undefined;
     }catch(error){
       toast(error.message,"error");
@@ -1551,10 +1634,25 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     };
     const body=element("span");
     const primary=element("span"), routes=element("span");
+    const more=p.routes.size>3?element("button","","route-expand"):null;
+    let expanded=false;
     row.refreshNames=()=>{
       primary.textContent="主群："+(p.primary?groupLabel(p.primary):"未知");
-      routes.textContent="分发："+(Array.from(p.routes,groupLabel).join("、")||"无");
+      const collapsed=more&&!expanded;
+      if(more){
+        more.textContent=collapsed?"查看全部 "+p.routes.size+" 个分发群":"收起分发群";
+        more.setAttribute("aria-expanded",String(expanded));
+      }
+      const visible=collapsed?[...p.routes].slice(0,2):p.routes;
+      routes.textContent="分发："+(Array.from(visible,groupLabel).join("、")||"无")+(collapsed?" 等 "+p.routes.size+" 个群":"");
     };
+    // Keep the expander outside the checkbox label so reading the list never selects a player.
+    if(more){
+      more.onclick=()=>{
+        expanded=!expanded;
+        row.refreshNames();
+      };
+    }
     row.refreshNames();
     body.append(element("strong",playerLabel(p)),primary,routes);
     if(selected.size>1){
@@ -1578,6 +1676,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const inspect=element("button","诊断","btn btn-sm");
     inspect.onclick=()=>inspectPlayer(p,inspect);
     row.append(label,edit,inspect);
+    if(more)row.append(more);
     return row;
   }
 
@@ -1612,9 +1711,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     }
     byId("role-help").textContent=(selected.size>1?
       "主群和分发均计入覆盖范围，任一所选群符合角色即可。":
-      "选择两个以上群聊可筛选共同或部分监控。")+"切换范围只重置勾选，保留待提交变更。";
+      selected.size?"再选一个群，可查看共同监控或仅部分群监控的玩家。":
+      "先在上方选群才能按角色筛选，选两个以上的群才能比较覆盖范围。")+"切换范围会清空玩家勾选，草稿仍保留。";
     byId("monitor-scope").textContent=selected.size?"所选 "+selected.size+" 个群的玩家":"全部监控玩家";
-    scopedPlayers=[...players.values()].filter(p=>{
+    scopedPlayers=orderedPlayers.filter(p=>{
       if(!selected.size)return true;
       const {primary,push,count}=monitorCoverage(p,selected);
       if(!count || (coverage==="common"&&count!==selected.size) ||
@@ -1639,9 +1739,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   let showRoutes=()=>{};
   const routeWindow=listWindow(byId,"routes",routeList,()=>showRoutes());
   function filterPlayers(){
-    const query=playerSearch.value.trim().toLowerCase();
-    matching=query?scopedPlayers.filter(p=>[p.sid,p.name,p.steam,binds[p.sid]?.nickname]
-      .some(value=>String(value||"").toLowerCase().includes(query))):scopedPlayers;
+    matching=searchMatches(scopedPlayers,playerSearch.value,p=>[p.sid,p.name,p.steam,binds[p.sid]?.nickname]);
     const nextRows=new Map();
     for(const p of playerWindow.rows(matching)){
       nextRows.set(p.sid,playerRows.get(p.sid)||playerRow(p));
@@ -1650,7 +1748,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     playerRows=nextRows;
     renderPlayerCount();
     playerList.replaceChildren(...playerRows.values());
-    if(!matching.length)playerList.textContent=scopedPlayers.length?"没有匹配的玩家":"当前范围暂无玩家";
+    if(!matching.length)playerList.textContent=scopedPlayers.length?"没有匹配的玩家":
+      players.size?"当前筛选范围暂无玩家，可调整范围或查看全部。":"还没有监控玩家，在上方添加监控后会显示在这里。";
     playerList.scrollTop=scroll;
   }
 
@@ -1660,6 +1759,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       const filtered=new Set(matching.map(p=>p.sid));
       for(const sid of checked)if(!filtered.has(sid))hidden++;
     }
+    byId("hidden-selection").hidden=!hidden;
     byId("player-count").textContent="匹配 "+matching.length+" / "+scopedPlayers.length+" · 已选 "+checked.size+
       (hidden?"（搜索隐藏 "+hidden+"）":"");
   }
@@ -1684,9 +1784,11 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       stage(affected.map(sid=>({sid,type:add?"add":"unshare",group})));
     };
     const body=element("span");
+    const state=group.blocked?"同号群已绑定或选用其他平台":
+      !eligible?"主群不参与分发勾选":ids.length===1?(active?"已勾选分发":"未勾选分发"):
+      "分发 "+active+"/"+eligible+(locked?" · 主群保护 "+locked+" 人":"");
     body.append(element("strong",[group.name||"未命名群",id,group.platform].filter(Boolean).join(" · ")),
-      element("span","分发 "+active+"/"+eligible+(locked?" · 主群保护 "+locked+" 人":"")+
-        (group.blocked?" · 同号会话冲突":group.offline?" · 目录外，仅可操作已有关系":"")));
+      element("span",state+(group.offline?" · 不在群列表中，仅可调整已有关系":"")));
     label.append(box,body);
     row.append(label);
     if(!fallback&&!group.blocked&&item?.edited.size){
@@ -1732,8 +1834,9 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     byId("edit-scope").textContent=focusSid?"单独编辑 · "+playerLabel(players.get(focusSid)):
       !ids.length?"编辑关系":(fallback?"待增删玩家":"已勾选玩家")+" · "+ids.length+" 人";
     byId("route-panel").hidden=!ids.length;
-    byId("edit-hint").textContent=!ids.length?"勾选玩家进行批量编辑，或在玩家旁选择单独编辑。":
-      fallback?"未勾选玩家，可统一为待增删玩家切主。":"勾选分发群，半选时点击补齐，再点移除。切主自动补齐缺失关系。";
+    byId("edit-hint").textContent=!ids.length?"勾选多位玩家一起修改，或点「单独编辑」只改一人。点「诊断」可查看最近查询和通知是否开启。":
+      fallback?"当前未勾选玩家。设为主群会应用于所有待增删玩家。":
+      "勾选群来分发通知，取消勾选移除分发。半选表示只有部分玩家已添加。修改会进入草稿，提交后生效。";
     if(!ids.length){showRoutes=()=>{};return}
     const policies=ids.map(sid=>pending.get(sid)?.keepOld??!pending.get(sid)?.removed.includes(players.get(sid).primary));
     keepOld.checked=policyOverride??policies.every(Boolean);
@@ -1754,7 +1857,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const remove=byId("remove-players");
     const role=roleFilter.value;
     remove.hidden=fallback;
-    remove.textContent=!selected.size?"停止编辑对象在所有群的监控":
+    byId("stop-impact").hidden=fallback||!!selected.size;
+    remove.textContent=!selected.size?"暂存停止监控（全部群）":
       {primary:"移除所选主群",push:"移除所选分发",all:"从所选群移除"}[role];
     remove.onclick=()=>{
       if(!selected.size)return stage(ids.map(sid=>({sid,type:"stop"})));
@@ -1783,6 +1887,9 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     for(const [id,item] of index){
       if(item.existing&&!listed.has(id))groups.push({id,name:groupNames[id],offline:true});
     }
+    // Pin groups already in scope, but do not jump after toggling a draft checkbox.
+    const priority=g=>selected.has(g.id)?0:index.get(g.id)?.existing?1:2;
+    groups.sort((a,b)=>priority(a)-priority(b));
     const fill=(button,targets)=>{
       const incomplete=[];
       let count=0;
@@ -1811,13 +1918,15 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     fillSelected.hidden=fallback||!selected.size;
     fillSelected.textContent="补齐所选群 ("+count+")";
     showRoutes=()=>{
-      const query=routeSearch.value.trim().toLowerCase();
-      const matches=groups.filter(g=>[g.id,g.name].some(v=>String(v||"").toLowerCase().includes(query)));
-      fill(byId("fill-matches"),matches.filter(g=>!g.offline&&!g.blocked&&
+      const matches=searchMatches(groups,routeSearch.value,g=>[g.id,g.name]);
+      const missing=fill(byId("fill-matches"),matches.filter(g=>!g.offline&&!g.blocked&&
         (platformCounts.get(g.id)===1||selected.has(g.id))));
+      byId("route-impact").textContent=fallback||!matches.length?"":
+        missing?(routeSearch.value.trim()?"范围：全部匹配页":"未输入搜索词，范围是全部可选群")+"。点「补齐匹配群」将暂存 "+missing+" 条新分发关系。":
+        "当前结果没有可补齐的分发关系。";
       const scroll=routeList.scrollTop;
       routeList.replaceChildren(...routeWindow.rows(matches).map(group=>routeRow(group,ids,fallback,index.get(group.id))));
-      if(!matches.length)routeList.textContent="没有匹配的群聊";
+      if(!matches.length)routeList.textContent=groups.length?"没有匹配的群聊，请检查搜索词。":"请先刷新群列表，确认机器人已入群。";
       routeList.scrollTop=scroll;
     };
     showRoutes();
@@ -1906,10 +2015,24 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       byId("draft-summary").textContent="查看变更明细 · "+impact;
       byId("draft-items").replaceChildren(...rows.map(reviewRow));
     }
+    const fixed=!!groupBatch?.input;
+    updateQuickGuide();
+    byId("jump-draft").hidden=!hasDraft()&&!readRequired;
+    byId("jump-draft").textContent=readRequired?"核对保存结果":"查看待提交";
+    // Keep the single review panel next to the form that owns this batch.
+    const review=byId("draft-panel");
+    const anchor=fixed?byId("group-filters"):notifying?notifyPanel:
+      groupBatch?.kind==="mapping"?byId("advanced-import"):
+      restoring||groupBatch?.kind==="maintenance"?byId("group-maintenance"):panel;
+    if((fixed||hasDraft())&&review.previousElementSibling!==anchor)anchor.after?.(review);
+    review.hidden=!hasDraft()&&!groupDraft.history.length&&!message&&!groupCommit.result&&!readRequired&&!busy;
     byId("draft-review").hidden=!hasDraft();
-    byId("draft-undo").textContent=restoring?"取消恢复预览":"撤销上次操作";
+    byId("draft-notice").hidden=!hasDraft()||!!readRequired;
+    byId("draft-notice").textContent=fixed?"第 3 步 · 核对目标群和玩家，再提交。返回修改会保留原输入。":
+      "尚未生效。请核对明细后提交，刷新或关闭页面会丢失草稿。";
+    byId("draft-undo").textContent=restoring?"取消恢复预览":fixed?"返回修改":"撤销上次操作";
     byId("draft-undo").disabled=busy||(!groupBatch&&!groupDraft.history.length);
-    byId("draft-clear").hidden=restoring;
+    byId("draft-clear").hidden=restoring||fixed;
     byId("draft-clear").disabled=busy||!hasDraft();
     byId("draft-submit").textContent=restoring?"核对并恢复":"核对并提交";
     byId("draft-submit").disabled=busy||!!readRequired||!hasDraft()||!!notifying?.stale;
@@ -1919,7 +2042,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     byId("quick-result").textContent=groupCommit.result;
     const restorePending=restoring||!!groupCommit.restoreCheck;
     panel.inert=busy||!!groupBatch||readRequired==="saved"||restorePending||!!groupCommit.notificationCheck;
-    byId("quick-input").inert=busy||restorePending||!!groupBatch?.input;
+    byId("quick-input").inert=byId("group-filters").inert=busy||restorePending||fixed;
     byId("advanced-import").inert=busy||restorePending||groupBatch?.kind==="mapping"||groupCommit.mappingCheck!==null;
     byId("draft-read").textContent=groupCommit.notificationCheck?"重新读取通知偏好":groupCommit.restoreCheck?"重新读取关系和备份":
       groupCommit.mappingCheck!==null?"重新读取映射和关系":"重新读取关系";
@@ -1948,7 +2071,9 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
           return;
         }
       }
-      ({groups,binds,gids,players,revision}=snapshot);
+      ({groups,binds,gids,players,orderedPlayers,revision}=snapshot);
+      pickerRows.clear();
+      updateGroupOrder();
       byId("monitor-group-count").textContent=gids.length+"个监控群";
       restorePlayers=[...checked];
       scopeKey="";
@@ -2162,6 +2287,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   byId("draft-undo").onclick=()=>{
     if(groupCommit.busy||!panel.isConnected)return;
     if(groupBatch?.kind==="restore")return draftAction("clear");
+    const resumeInput=!!groupBatch?.input;
     if(!groupCommit.readRequired)groupCommit.message="";
     if(notificationBatch()){
       discardPreferences(groupBatch,true);
@@ -2171,6 +2297,11 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     else groupDraft=GroupDraft.undo(groupDraft);
     policyOverride=undefined;
     renderPlayers();
+    if(resumeInput){
+      byId("draft-review").open=false;
+      byId("quick-input").open=true;
+      inputIds.focus();
+    }
   };
   byId("edit-selection").onclick=()=>setEditFocus("");
   byId("check-players").onclick=()=>{
@@ -2210,22 +2341,35 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   }
   function groupOption(g){
     const row=document.createElement("label");
-    row.className="flex gap-8";
-    row.style.cssText="padding:6px 0;align-items:center;cursor:pointer";
+    row.className="group-choice";
     const box=document.createElement("input");
     box.type="checkbox";
     box.value=g.session;
     box.checked=selected.get(g.id)?.session===g.session;
     box.disabled=g.conflict||(selected.has(g.id)&&!box.checked);
-    box.onchange=()=>{choose(g,box.checked);renderGroupScope()};
-    row.append(box,[g.name||"未命名群",g.id,g.platform].join(" · ")+(box.disabled?"（其他平台已绑定或已选）":""));
+    box.onchange=()=>{
+      const focused=document.activeElement===box;
+      choose(g,box.checked);
+      renderGroupScope();
+      if(focused)pickerRows.get(g)?.querySelector("input")?.focus({preventScroll:true});
+    };
+    const count=platformCounts.get(g.id)===1?groups[g.id]?.length||0:0;
+    const badge=box.disabled?"其他平台已绑定或已选":platformCounts.get(g.id)>1?"请核对平台":count?"已监控 "+count+" 人":"未监控";
+    row.append(box,element("span",[g.name&&g.name!==g.id?g.name:"",g.id,g.platform].filter(Boolean).join(" · ")),
+      element("span",badge,count&&!box.disabled?"group-total active":"group-total"));
     return row;
   }
   // 搜索只改变群列表，不改变监控范围。按目录项而非群号复用可见行，区分同号平台。
-  let pickerRows=new Map();
+  let pickerRows=new Map(), orderedGroups=[];
+  const sortGroups=byId("group-sort");
+  function updateGroupOrder(){
+    orderedGroups=orderedDirectory(directory,groups,sortGroups.value||"active");
+    groupWindow.reset();
+    filterGroups();
+  }
+  sortGroups.onchange=updateGroupOrder;
   function filterGroups(){
-    const query=search.value.trim().toLowerCase();
-    const matches=directory.filter(g=>g.id.includes(query)||g.name.toLowerCase().includes(query));
+    const matches=searchMatches(orderedGroups,search.value,g=>[g.id,g.name]);
     const scroll=picker.scrollTop;
     const nextRows=new Map();
     for(const g of groupWindow.rows(matches))nextRows.set(g,pickerRows.get(g)||groupOption(g));
@@ -2234,6 +2378,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     picker.scrollTop=scroll;
     status.textContent=directory.length?"已选 "+selected.size+" 个群 · 匹配 "+matches.length+" / "+directory.length+notice:
       notice||"未发现已加入的群，可刷新或手动指定目标。";
+    if(matches.some(g=>platformCounts.get(g.id)>1))status.textContent+=" · 同号群请核对机器人平台后单独勾选";
+    if(!matches.length&&directory.length)picker.textContent="没有匹配的群，请检查群名或群号。";
+    byId("select-matches").disabled=!matches.some(g=>!g.conflict&&!selected.has(g.id)&&platformCounts.get(g.id)===1);
+    byId("clear-groups").disabled=!selected.size;
     document.getElementById("select-matches").onclick=()=>{
       for(const g of matches)if(!g.conflict&&!selected.has(g.id)&&platformCounts.get(g.id)===1)choose(g,true);
       renderGroupScope();
@@ -2247,6 +2395,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       const chip=document.createElement("button");
       chip.type="button";chip.className="btn btn-sm";
       chip.textContent=(g.name||"群")+" · "+g.id+" ×";
+      chip.setAttribute("aria-label","取消选择 "+(g.name||"群")+" "+g.id+"，不删除监控");
       chip.onclick=()=>{choose(g,false);renderGroupScope()};
       return chip;
     }));
@@ -2350,11 +2499,40 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       request:{path:"/api/settings/update",payload:{steam_group_mapping:rows}}});
   };
 
+  function inputEntries(){
+    return inputMode.value==="lines"?inputIds.value.split(/\r?\n/).filter(s=>s.trim()&&!s.trimStart().startsWith("#")):
+      [...new Set(inputIds.value.split(/[\s,，;；]+/).filter(Boolean))];
+  }
+
+  function updateQuickGuide(){
+    const note=byId("quick-target");
+    if(groupCommit.readRequired){
+      note.textContent="上次操作的结果待核对。请先重新读取，不要重复提交。";
+      return;
+    }
+    if(hasDraft()){
+      note.textContent=groupBatch?.input?"已暂存，目标已锁定。需要调整请点「返回修改」。":
+        "已有草稿，请先查看待提交内容，提交或撤销后再添加。";
+      return;
+    }
+    const manualId=manual.value.trim();
+    const first=selected.values().next().value;
+    const count=inputEntries().length;
+    const target=manualId?"手动目标："+manualId:first?"目标："+(first.name&&first.name!==first.id?
+      first.name+" ("+first.id+")":first.id)+(selected.size>1?" 等 "+selected.size+" 个群":""):"";
+    const amount=count+" "+(inputMode.value==="lines"?"行待导入":"项输入");
+    note.textContent=!target?(count?amount+"，还差目标群。请勾选群聊或手动指定。":"先勾选目标群，也可以手动指定。"):
+      !count?target+" · "+(inputIds.value.trim()?"没有可用的玩家输入。":"接下来请填写玩家。"):
+      target+" · "+amount+"。点「暂存添加」预览，已监控的关系会跳过。";
+  }
+
   function updateInputHelp(){
     byId("quick-help").textContent=inputMode.value==="lines"?
-      "每行一位玩家，空格分隔；账号和备注选填，# 开头的行忽略。新增关系时写入绑定，重复玩家以第一条为准。":
-      "仅填写玩家，多个用空格、逗号、分号或换行分隔。需要绑定账号和备注时请选择逐行导入。";
+      "每行一位玩家，可用空格追加 QQ 或 OpenID 和备注。# 开头的行忽略，重复玩家以首行为准。":
+      "多位玩家用空格、逗号、分号或换行分隔。要同时绑定账号，请选逐行导入。";
+    inputIds.placeholder=inputMode.value==="lines"?"示例：76561198000000001 123456789 小明":"粘贴 SteamID、好友码或 Steam 主页链接";
     byId("delete-monitors").hidden=inputMode.value==="lines";
+    updateQuickGuide();
   }
   inputMode.onchange=updateInputHelp;
   updateInputHelp();
@@ -2371,18 +2549,24 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       group_ids.push(manual.value.trim());
     }
     // Keep original row positions for the API's line-numbered error messages.
-    const ids=rows?inputIds.value.split(/\r?\n/).filter(s=>s.trim()&&!s.trimStart().startsWith("#")):
-      [...new Set(inputIds.value.split(/[\s,，;；]+/).filter(Boolean))];
-    if(!group_ids.length||!ids.length){toast("请选择目标群并填写玩家。","error");return}
+    const ids=inputEntries();
+    if(!group_ids.length){
+      if(!directory.length)byId("manual-target").open=true;
+      (directory.length?search:manual).focus();
+      toast("请选择目标群，或手动输入群号。","error");
+      return;
+    }
+    if(!ids.length){inputIds.focus();toast("请填写 SteamID、好友码或主页链接。","error");return}
     const text=rows?inputIds.value:ids.join("\n");
     const label=remove?"按输入移除":rows?"逐行导入":"添加监控";
-    const lines=["目标群（按顺序）："+group_ids.join("、"),
+    const names=Array.from(selected.values(),g=>g.name?g.name+"（"+g.session+"）":g.session);
+    const lines=["目标群（按顺序）："+(names.length?names:group_ids).join("、"),
       remove?"删除主监控后由剩余分发群接管；无剩余群时停止监控并清理对应绑定。":
         "按容量和现有监控分配主群与分发，已有关系跳过。"+(rows?"请核对每行的绑定账号与备注。":""),
       (rows?"有效输入行":"玩家")+" "+ids.length+"：\n"+text];
     const request=remove?{path:"/api/groups/delete-batch",payload:{group_ids,steamids:ids}}:
       {path:"/api/groups/import-batch",payload:{group_ids,text}};
-    queueBatch({kind:remove?"remove":"import",label,input,targets:selectedTargets,lines,request});
+    queueBatch({kind:remove?"remove":"import",label,input,targets:selectedTargets,lines,request},"");
   }
   byId("add-monitors").onclick=()=>stageInput(false);
   byId("delete-monitors").onclick=()=>stageInput(true);
@@ -2432,7 +2616,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       if(!list.isConnected||version!==current)return;
       const previousNames=groupNames;
       const namesOnly=scopeKey&&!restored.length&&!selected.size&&!pending.size&&!groupBatch;
-      directory=(r.joined_groups||[]).sort((a,b)=>a.name.localeCompare(b.name,"zh-CN"));
+      directory=orderedDirectory(r.joined_groups||[],groups,"name");
       groupNames=Object.assign(Object.create(null),r.group_names||{});
       for(const session of restored){
         const g=directory.find(x=>x.session===session&&!x.conflict);
@@ -2452,6 +2636,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         if(previousNames[gid]!==groupNames[gid])label.innerHTML=listLabel(gid);
       }
       if(sel&&previousNames[sel]!==groupNames[sel])renderDetailHeader(sel);
+      orderedGroups=orderedDirectory(directory,groups,sortGroups.value||"active");
       if(namesOnly){
         pickerRows.clear();
         filterGroups();
