@@ -2685,6 +2685,58 @@ test("G8: group detail prefills the one input and single removal merges into rel
   assert.equal(p.get("quick-ids").value, y);
 });
 
+test("directory: active or new first, natural ID and name, exact search and pinned click order", async () => {
+  const p=await page();
+  const named=(id,name)=>({...group(id),name});
+  p.server.groups={"20":[{sid:x,steam_name:"Team10"}],"9":[{sid:y,steam_name:"Team2"}],"4":[]};
+  p.server.directory=[named("20","Team10"),named("9","Team2"),named("2","Team1"),
+    named("4","Team3"),{...named("1","Team0"),conflict:true}];
+  await p.render();
+  const list=()=>p.get("joined-groups").children.map(row=>row.children[0].value.split("_").at(-1));
+  const before=p.reads.slice();
+  assert.deepEqual(list(),["9","20","2","4","1"]);
+  assert.deepEqual(p.visible(),[y,x]);
+  p.pick("20");
+  p.select("group-sort","new");
+  assert.deepEqual(list(),["2","4","9","20","1"]);
+  p.pick("2");
+  p.select("group-sort","name");
+  assert.deepEqual(list(),["2","9","4","20","1"]);
+  p.select("group-sort","id");
+  assert.deepEqual(list(),["2","4","9","20","1"]);
+  p.select("group-sort","active");
+  p.input("group-search","2");
+  assert.deepEqual(list(),["2","9","20"]);
+  assert.match(p.get("quick-target").textContent,/Team10.*2 个群/);
+  p.input("quick-ids",x);
+  p.get("add-monitors").onclick();
+  assert.match(p.get("draft-items").children[0].textContent,/Team10.*0_20.*Team1.*0_2/);
+  assert.equal(p.get("draft-clear").hidden,true);
+  p.get("draft-undo").onclick();
+  assert.equal(p.get("quick-ids").value,x);
+  assert.equal(p.get("group-filters").inert,false);
+  assert.deepEqual(p.reads,before);
+  assert.deepEqual(p.posts,[]);
+});
+
+test("exact player nickname and group ID outrank partial matches without clearing selections", async () => {
+  const p=await page();
+  p.server.groups={A:[{sid:x,steam_name:"A-Beta"}],B:[{sid:y,steam_name:"Beta"}]};
+  p.server.directory=[group("A"),group("B"),{...group("C"),name:"A2"}];
+  await p.render();
+  p.check(x);
+  p.input("monitor-search","beta");
+  assert.deepEqual(p.visible(),[y,x]);
+  assert.equal(p.player(x).selectionBox.checked,true);
+  p.input("route-search","A");
+  assert.equal(p.get("route-list").children[0],p.route("A"));
+  p.input("route-search","");
+  p.pick("B");
+  p.check(y);
+  assert.equal(p.get("route-list").children[0],p.route("B"));
+  assert.deepEqual(p.posts,[]);
+});
+
 test("G8: staged multi-group import pins order, de-duplicates and sends one confirmed write", async () => {
   const p = await page();
   p.pick("E");
@@ -2692,7 +2744,7 @@ test("G8: staged multi-group import pins order, de-duplicates and sends one conf
   p.get("quick-ids").value = x + "，" + y + "; " + x + "\n" + y;
   p.get("add-monitors").onclick();
   assert.match(p.get("draft-count").textContent, /添加监控.*1 批/);
-  assert.match(p.get("draft-items").children[0].textContent, /0_E、bot:GroupMessage:0_D[\s\S]*玩家 2/);
+  assert.match(p.get("draft-items").children[0].textContent, /群E（bot:GroupMessage:0_E）、群D（bot:GroupMessage:0_D）[\s\S]*玩家 2/);
   p.get("clear-groups").onclick();
   p.pick("C");
   p.ui.stageGroupRemoval("B", x);
