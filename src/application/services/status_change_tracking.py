@@ -75,6 +75,8 @@ class StatusChangeTrackingMixin:
             if interval_min >= 1 and interval_min in list(self.smart_poll_intervals)[1:]:
                 next_time = ((now // 60) // interval_min + 1) * interval_min * 60
             next_poll[sid] = next_time
+            self.__dict__.setdefault("_player_poll", {}).setdefault(sid, {}).update(
+                interval=poll_interval, schedule=poll_level_str)
             # presence 跟踪必须在 next_poll 写入之后：防抖待定要钳制复查轮询，
             # 放在前面会被上面的自然调度值覆盖。
             self._track_presence(group_id, sid, previous, status, events, player_name, now, skip_push, next_poll)

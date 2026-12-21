@@ -310,6 +310,11 @@
     "hint": "逗号分隔 gameid，如 4315770,431960",
     "default": ""
   },
+  "daily_monitor_backups": {
+    "description": "每日自动监控关系快照保留份数（0 关闭，1–30；不清理手动及恢复保护备份）",
+    "type": "int",
+    "default": 0
+  },
   "rank_push_hour": {
     "description": "每日排行榜推送时间-小时（24小时制）",
     "type": "int",

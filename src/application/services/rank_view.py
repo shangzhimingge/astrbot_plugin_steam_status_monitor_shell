@@ -14,6 +14,23 @@ from ...shared.utils.notify_session import (
 )
 
 
+def update_rank_push(plugin, *, add=(), remove=(), global_scope=None):
+    old_groups = plugin.rank_push_groups
+    old_scope = getattr(plugin, "rank_push_all", False)
+    removed = set(remove)
+    plugin.rank_push_groups = list(dict.fromkeys(
+        gid for gid in [*old_groups, *add] if gid not in removed
+    ))
+    if global_scope is not None:
+        plugin.rank_push_all = global_scope
+    try:
+        if plugin._save_rank_push_groups() is False:
+            raise OSError
+    except Exception as exc:
+        plugin.rank_push_groups, plugin.rank_push_all = old_groups, old_scope
+        raise OSError("订阅保存失败，请检查插件数据目录权限及可用空间。") from exc
+
+
 def parse_rank_period(period: str = "") -> Tuple[int, str]:
     period = (period or "").strip().lower()
     if period == "week":
@@ -170,16 +187,18 @@ class RankViewService:
             parts = raw.split()
             target = parts[1] if len(parts) >= 2 else (group_id or "default")
             if target in plugin.rank_push_groups:
-                plugin.rank_push_groups.remove(target)
-                plugin._save_rank_push_groups()
+                try:
+                    update_rank_push(plugin, remove=[target])
+                except OSError as exc:
+                    return RankPushConfigResult(str(exc))
                 return RankPushConfigResult(f"已关闭群 {target} 的每日排行榜推送。")
             return RankPushConfigResult(f"群 {target} 未在推送列表中。")
         if not is_valid_group_id(group_id):
             return RankPushConfigResult("请在群聊中开启排行榜推送。")
-        plugin.rank_push_all = action == "all"
-        if group_id not in plugin.rank_push_groups:
-            plugin.rank_push_groups.append(group_id)
-        plugin._save_rank_push_groups()
+        try:
+            update_rank_push(plugin, add=[group_id], global_scope=action == "all")
+        except OSError as exc:
+            return RankPushConfigResult(str(exc))
         if plugin.rank_push_all:
             return RankPushConfigResult("已开启每日排行榜自动推送（全局排行）")
         return RankPushConfigResult("已开启本群每日排行榜自动推送。")

@@ -192,3 +192,38 @@ class MonitorBackupStore:
         except OSError:
             raise MonitorBackupError(_READ_ERROR) from None
         return sorted(summaries, key=lambda item: (item.get("created_at", ""), item["id"]), reverse=True)
+
+    def daily(self, plugin, day, keep):
+        """Rotate only IDs recorded by this scheduler. Manual/protection snapshots stay intact."""
+        _check_entry(self._data)
+        manifest = self._data / ".daily-monitor.json"
+        try:
+            _check_entry(manifest, directory=False)
+            index = decode_monitor_object(manifest.read_bytes())
+        except FileNotFoundError:
+            index = {"ids": []}
+        if index.get("day") == day:
+            return
+        ids = index["ids"]
+        if not isinstance(ids, list) or not all(isinstance(i, str) and _ID.fullmatch(i) for i in ids):
+            raise MonitorBackupError(_UNSAFE)
+        from ...application.services.monitor_backup import project_monitor_payload
+        import json
+
+        current = project_monitor_payload(plugin)
+        self.verify_baseline(plugin, current)
+        item = self.create(current, max_group_size=plugin.max_group_size)
+        ids = [item["id"], *ids]
+        _atomic_write(manifest, json.dumps({"day": day, "ids": ids[:keep]}).encode())
+        _check_entry(self._root)
+        for ident in ids[keep:]:
+            folder = self._root / ident
+            try:
+                _check_entry(folder)
+                file = folder / _FILENAME
+                _check_entry(file, directory=False)
+                if list(folder.iterdir()) == [file]:
+                    file.unlink()
+                    folder.rmdir()
+            except FileNotFoundError:
+                continue

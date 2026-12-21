@@ -204,3 +204,19 @@ async def test_real_loop_accounts_for_slow_fetch_and_post_poll_wait(monitor, env
     assert snapshot["next_poll_at"] == 720
     p.session_service.tick_due.assert_awaited_once_with(600)
     assert p._flush_pending_end_notifications.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_single_manual_uses_global_gate_and_live_stats(monitor, env):
+    monitor.group_steam_ids["main"].append("other")
+    env.get.return_value = ok("private-sid")
+    reason, _ = await monitor.manual_poll(steam_id="missing")
+    assert reason == "empty" and monitor.manual_poll_wait() == 0
+    reason, report = await monitor.manual_poll(steam_id="private-sid")
+    assert reason == "accepted" and report["requested"] == 1
+    assert "other" not in monitor._player_poll
+    stat = monitor._player_poll["private-sid"]
+    assert stat["success"] == env.now and stat["interval"] == 120 and not stat["failures"]
+    assert (await monitor.manual_poll())[0] == "waiting"
+    key = monitor.stats()[0]
+    assert key["success_percent"] == 100 and key["average_ms"] >= 0 and key["last_success_at"]

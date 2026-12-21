@@ -518,14 +518,16 @@ class PersistenceMixin:
 
     def _load_rank_push_groups(self):
         """加载开启了每日排行榜推送的群列表及 rank_push_all 标志"""
+        self._last_rank_push_date = None
         path = os.path.join(self.data_dir, "rank_push_groups.json")
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
                 if isinstance(raw, dict):
+                    self._last_rank_push_date = raw.get("last_date")
                     self.rank_push_groups = raw.get("groups", [])
-                    self.rank_push_all = raw.get("all", False)
+                    self.rank_push_all = raw.get("all", False) is True
                 elif isinstance(raw, list):
                     # 兼容旧格式（纯列表）
                     self.rank_push_groups = raw
@@ -533,6 +535,11 @@ class PersistenceMixin:
                 else:
                     self.rank_push_groups = []
                     self.rank_push_all = False
+                if not isinstance(self.rank_push_groups, list):
+                    raise ValueError("订阅列表格式异常")
+                self.rank_push_groups = list(dict.fromkeys(
+                    str(gid).strip() for gid in self.rank_push_groups if is_valid_group_id(gid)
+                ))
             except Exception as e:
                 logger.warning(f"加载 rank_push_groups.json 失败: {e}")
                 self.rank_push_groups = []
@@ -543,9 +550,7 @@ class PersistenceMixin:
 
     def _save_rank_push_groups(self):
         """保存开启了每日排行榜推送的群列表及 rank_push_all 标志"""
-        path = os.path.join(self.data_dir, "rank_push_groups.json")
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump({"groups": self.rank_push_groups, "all": getattr(self, 'rank_push_all', False)}, f, ensure_ascii=False)
-        except Exception as e:
-            logger.warning(f"保存 rank_push_groups.json 失败: {e}")
+        save_monitor_json(self, "rank_push_groups.json", {
+            "groups": self.rank_push_groups, "all": getattr(self, "rank_push_all", False),
+            "last_date": getattr(self, "_last_rank_push_date", None),
+        })

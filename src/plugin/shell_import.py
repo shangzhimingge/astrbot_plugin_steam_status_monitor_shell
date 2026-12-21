@@ -77,7 +77,8 @@ def prepare(config, directory):
         before = dict(config)
         config.update(updates)
         try:
-            config.save_config()
+            if config.save_config() is False:
+                raise OSError("Shell 配置迁移未保存")
         except Exception:
             config.clear()
             config.update(before)
@@ -160,6 +161,9 @@ def import_rows(plugin, legacy=()):
                     sid, gid, session = mapping(row)
                 except ValueError as exc:
                     logger.warning(f"[Shell] 跳过无效映射：{exc}")
+                    continue
+                if session and plugin.notify_sessions.get(gid, session) != session:
+                    logger.warning(f"[Shell] 群 {gid} 会话冲突，保留原会话；请核对映射后重载")
                     continue
                 result = plugin.monitor_admin.add_player(gid, sid)
                 if not result.changed and result.message not in ("already exists", "already push group"):

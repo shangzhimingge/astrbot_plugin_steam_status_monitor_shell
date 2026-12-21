@@ -260,3 +260,11 @@ test("promote an already staged manual destination by ID without a duplicate add
   assert.deepEqual(build(draft).payload.preferred, {[x]: D.id});
   assert.throws(() => request(draft, players, [joined(D.id, "other")]), /会话已变化/);
 });
+
+
+test("undo retains at most 50 steps including reversible route edits",()=>{
+  let state=create();
+  for(let i=0;i<120;i++)state=batch(state,action(x,i%2?"remove":"add",D));
+  assert.equal(state.history.length,50);
+  assert.equal(details(undo(state))[0].added[0].id,D.id);
+});

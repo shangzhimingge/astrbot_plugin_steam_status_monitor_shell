@@ -203,3 +203,15 @@ async def test_late_success_does_not_release_cooldown_and_probe_is_exclusive(env
     assert await client.fetch_player_status("5")
     assert client.stats()[0]["health"] == "healthy"
     assert env.get.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_summary_and_owned_games_follow_shared_rotation_and_cooldown(env):
+    env.get.side_effect = [ok("1"), limited(60), ok("2")]
+    assert (await env.client.fetch_player_summary("1"))["steamid"] == "1"
+    with pytest.raises(steam.OwnedGamesRateLimited):
+        await env.client.fetch_owned_games("1")
+    assert env.get.await_args.kwargs["params"]["key"] == "second-secret"
+    assert env.client.stats()[1]["health"] == "cooling"
+    assert (await env.client.fetch_player_summary("2"))["steamid"] == "2"
+    assert env.client.stats()[0]["successes"] == 2

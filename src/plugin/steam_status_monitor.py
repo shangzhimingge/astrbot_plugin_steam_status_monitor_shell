@@ -156,6 +156,7 @@ class SteamStatusMonitorV3(
         self._load_play_records()
         self._load_session_records()
         self._load_rank_push_groups()
+        self._rank_loop_task = asyncio.create_task(self.daily_rank_loop())
         # QQ-SteamID 绑定数据
         self._bind_data = {}  # {qq: {sid, nickname}}
         self._load_bind_data()
@@ -176,6 +177,8 @@ class SteamStatusMonitorV3(
         pending = []
         for t in (
             getattr(self, '_poll_loop_task', None),
+            getattr(self, '_rank_loop_task', None),
+            getattr(self, '_rank_delivery_task', None),
             getattr(self, '_init_poll_task', None),
             getattr(self, '_manual_poll_task', None),
             getattr(self, '_font_pack_task', None),

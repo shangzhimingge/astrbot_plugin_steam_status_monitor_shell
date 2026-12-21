@@ -6,7 +6,7 @@ from ..infrastructure.clients.itad import ITADClient
 from ..infrastructure.clients.status_keys import sync_status_keys
 from ..shared.logging import logger, register_sensitive_values
 from ..shared.network import configure_tls
-from ..shared.paths import CONFIG_PATH
+from ..shared.paths import CONFIG_PATH, PROJECT_ROOT
 
 
 RANK_PUSH_LIMITS = {"rank_push_hour": 23, "rank_push_minute": 59}
@@ -196,6 +196,117 @@ _OWNED_INT_KEYS = {
 _TRUE_WORDS = {"1", "true", "on", "yes", "开启", "启用"}
 
 
+# WebUI 保存时做范围校验的整数配置：key -> (最小值, 最大值)
+SETTINGS_SCHEMA = json.loads((PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+
+WEB_INT_RANGES = {
+    "owned_games_auto_compact_threshold": (1, 20),
+    "owned_games_compact_page_size": (1, 20),
+    "owned_games_compact_max_pages": (1, 10),
+    "owned_games_compact_cover_concurrency": (1, 8),
+    "owned_games_max_per_notify": (1, 20),
+}
+
+
+def validated_patch(data, *, legacy=False):
+    skip_keys = {"steam_api_key", "sgdb_api_key", "itad_api_key", "qq_official_secret"}
+    for field in ("steam_api_base", "steam_store_base", "sgdb_api_base"):
+        base = str(data.get(field) or "").strip()
+        if base and not base.startswith(("http://", "https://")):
+            raise ValueError(f"{field} 必须以 http:// 或 https:// 开头")
+    # 校验完整补丁后再保存，任何字段错误都不应污染其他配置。
+    validated = rank_push_patch(data)
+    for key, value in data.items():
+        if key == "owned_games_notify_style":
+            style = str(value or "").strip().lower()
+            if style not in ("auto", "detailed", "compact"):
+                raise ValueError("owned_games_notify_style 只能是 auto、detailed 或 compact")
+            validated[key] = style
+        elif key == "daily_monitor_backups":
+            if type(value) is not int or not 0 <= value <= 30:
+                raise ValueError("自动快照保留数量应为 0–30 的整数")
+        elif key in WEB_INT_RANGES:
+            low, high = WEB_INT_RANGES[key]
+            try:
+                if type(value) not in (str, int):
+                    raise ValueError
+                number = int(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"{key} 必须是整数")
+            if number < low or number > high:
+                raise ValueError(f"{key} 取值范围为 {low}-{high}")
+            validated[key] = number
+    updates = {}
+    for key, value in data.items():
+        if legacy and key not in SETTINGS_SCHEMA:
+            updates[key] = value
+            continue
+        if key not in SETTINGS_SCHEMA or (key.startswith("qq_") and not legacy):
+            raise ValueError("未知设置或需要使用 QQ 专用配置页")
+        field = SETTINGS_SCHEMA[key]
+        value = validated.get(key, value)
+        if key in skip_keys and str(value).startswith("******"):
+            continue
+        if field["type"] == "int":
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{key} 应为非负整数")
+            if key in ("retry_times", "max_group_size", "owned_games_poll_interval") and not value:
+                raise ValueError(f"{key} 应大于零")
+        if field["type"] == "bool" and not isinstance(value, bool):
+            raise ValueError(f"{key} 应为布尔值")
+        if field["type"] == "string" and not isinstance(value, str):
+            raise ValueError(f"{key} 应为字符串")
+        if "options" in field and value not in field["options"]:
+            raise ValueError(f"{key} 不在可选范围")
+        if key.endswith("_base"):
+            value = value.strip().rstrip("/")
+        if key == "smart_poll_intervals":
+            parts = [x.strip() for x in value.split(",")]
+            if len(parts) not in ((3, 6) if legacy else (6,)) or not all(x.isdecimal() and int(x) > 0 for x in parts):
+                raise ValueError("智能轮询间隔需要六个正整数")
+            value = ",".join(parts)
+        updates[key] = value
+    return updates
+
+
+def publish_patch(p, updates):
+    if "ssl_ca_file" in updates:
+        try:
+            configure_tls(updates["ssl_ca_file"])
+        except (OSError, ValueError) as exc:
+            raise ValueError(str(exc)) from exc
+    try:
+        save_settings_patch(p, updates)
+    except ConfigSaveError:
+        if "ssl_ca_file" in updates:
+            configure_tls(p.config.get("ssl_ca_file"))
+        raise
+    if "smart_poll_intervals" in updates:
+        p.smart_poll_intervals = list(map(int, updates["smart_poll_intervals"].split(",")))
+    for field, fallback in (("steam_api_base", "https://api.steampowered.com"),
+                            ("steam_store_base", "https://store.steampowered.com"),
+                            ("sgdb_api_base", "https://www.steamgriddb.com")):
+        if field in updates:
+            setattr(p, field.upper(), updates[field] or fallback)
+    if "ssl_ca_file" in updates:
+        p.SSL_CA_FILE = updates["ssl_ca_file"]
+    if "enable_proxy" in updates or "proxy_url" in updates:
+        p.ENABLE_PROXY = p.config.get("enable_proxy", False)
+        p.PROXY_URL = p.config.get("proxy_url", "")
+        p.proxy = (p.PROXY_URL or None) if p.ENABLE_PROXY else None
+    if hasattr(p, "achievement_monitor") and hasattr(p, "STEAM_API_BASE"):
+        p.achievement_monitor.proxy = p.proxy
+        p.achievement_monitor.steam_api_base = p.STEAM_API_BASE
+    sync_keys(p)
+    for key, attr in (("fixed_poll_interval", "fixed_poll_interval"), ("retry_times", "RETRY_TIMES"), ("max_group_size", "max_group_size"),
+                      ("detailed_poll_log", "detailed_poll_log")):
+        if key in updates:
+            setattr(p, attr, p.config[key])
+    for name in ("poll_interval_mid_sec", "poll_interval_long_sec", "max_achievement_notifications"):
+        if name in updates:
+            setattr(p, name, updates[name])
+
+
 def apply_hot_update(plugin, key, value):
     """/steam set 热更新：改 config 并同步已暴露的运行时属性。"""
     if key in RANK_PUSH_LIMITS:
@@ -212,45 +323,25 @@ def apply_hot_update(plugin, key, value):
     if key == "poll_alert_session":
         return False, "请在宿主插件配置中设置轮询提醒私聊会话"
     old = plugin.config.get(key)
-    if key in OWNED_GAMES_HOT_KEYS:
-        # 游戏库新入库相关配置：老配置尚未合并新键时也允许热更新；
-        # 服务每轮直接读取 plugin.config，改后无需重启即可生效。
-        if key in _OWNED_BOOL_KEYS:
-            value = str(value).strip().lower() in _TRUE_WORDS
-        elif key in _OWNED_INT_KEYS:
-            try:
-                value = int(str(value).strip())
-            except Exception:
-                return False, "类型错误，应为整数"
-        else:
-            value = str(value).strip()
-    elif key == "smart_poll_intervals":
-        value_list = parse_smart_poll_intervals(value)
-        value = ",".join(str(x) for x in value_list)
-        plugin.smart_poll_intervals = value_list
-    elif isinstance(old, int):
-        try:
-            value = int(value)
-        except Exception:
-            return False, "类型错误，应为整数"
-    elif isinstance(old, float):
-        try:
+    try:
+        field_type = SETTINGS_SCHEMA.get(key, {}).get("type")
+        if key in _OWNED_BOOL_KEYS or field_type == "bool" or isinstance(old, bool):
+            word = str(value).strip().lower()
+            if word not in _TRUE_WORDS | {"0", "false", "off", "no", "关闭", "禁用"}:
+                return False, "类型错误，应为布尔值"
+            value = word in _TRUE_WORDS
+        elif key in _OWNED_INT_KEYS or field_type == "int" or isinstance(old, int):
+            value = int(str(value).strip())
+        elif isinstance(old, float):
             value = float(value)
-        except Exception:
-            return False, "类型错误，应为浮点数"
-    elif isinstance(old, list):
-        value = [int(x.strip()) for x in value.split(",") if x.strip()]
-    plugin.config[key] = value
-    sync_keys(plugin)
-    plugin.STEAM_IDS = plugin.config.get("steam_ids", [])
-    plugin.RETRY_TIMES = plugin.config.get("retry_times", 3)
-    plugin.GROUP_ID = plugin.config.get("notify_group_id", None)
-    plugin.fixed_poll_interval = plugin.config.get("fixed_poll_interval", 0)
-    plugin.smart_poll_intervals = parse_smart_poll_intervals(
-        plugin.config.get("smart_poll_intervals", "1,3,5,10,20,30")
-    )
-    if hasattr(plugin.config, "save_config"):
-        plugin.config.save_config()
+        elif isinstance(old, list):
+            value = [int(x.strip()) for x in value.split(",") if x.strip()]
+    except (ValueError, TypeError):
+        return False, "类型错误，请检查数值格式"
+    try:
+        publish_patch(plugin, validated_patch({key: value}, legacy=True))
+    except (ConfigSaveError, ValueError) as exc:
+        return False, str(exc)
     if key.endswith(("_key", "_secret")):
         return True, f"已更新 {key}"
     return True, f"已设置 {key} = {value}"

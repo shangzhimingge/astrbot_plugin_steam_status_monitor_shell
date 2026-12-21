@@ -1,7 +1,7 @@
 import asyncio
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import ceil
 from time import monotonic
 
@@ -143,7 +143,7 @@ class PollingTrackingMixin:
     def manual_poll_wait(self):
         return max(0, ceil(getattr(self, "_manual_poll_after", 0) - monotonic()))
 
-    async def manual_poll(self):
+    async def manual_poll(self, *, steam_id=None):
         """只允许当前运行中的主监控目标；拒绝并发请求，不排队补发。"""
         startup = getattr(self, "_init_poll_task", None)
         if getattr(self, "_poll_stopping", False) or (startup is not None and not startup.done()):
@@ -158,19 +158,25 @@ class PollingTrackingMixin:
             if available_index(self) is None:
                 return unavailable_reason(self), None
             targets = self._due_players(None)
+            if steam_id is not None:
+                targets = {gid: [steam_id] for gid, ids in targets.items() if steam_id in ids}
+                if len(targets) != 1:
+                    return "empty", None
             if not targets:
                 return "empty", None
             # 跨管理员共享额度。失败或取消也不退还；子任务由请求等待，卸载时可单独取消。
             self._manual_poll_after = monotonic() + MANUAL_POLL_INTERVAL
+            self._manual_poll_single = steam_id is not None
             self._manual_poll_task = asyncio.create_task(self._run_shared_poll(targets, "manual"))
             try:
                 return "accepted", await self._manual_poll_task
             finally:
                 self._manual_poll_task = None
+                self._manual_poll_single = False
 
     async def _run_scheduled_poll(self, group_sids=None):
         # 手动轮询覆盖全部运行目标，并负责到期结算；不积压整分钟的旧快照。
-        if getattr(self, "_manual_poll_task", None) is not None:
+        if getattr(self, "_manual_poll_task", None) is not None and not getattr(self, "_manual_poll_single", False):
             return None
         async with self._poll_gate:
             if group_sids is None:
@@ -207,6 +213,16 @@ class PollingTrackingMixin:
                 results = await asyncio.gather(*tasks, return_exceptions=True)
                 lines = []
                 for sid, msg in zip(sids, results):
+                    if sid in getattr(self, "group_steam_ids", {}).get(gid, ()):
+                        history = self.__dict__.setdefault("_player_poll", {})
+                        entry = history.setdefault(sid, {})
+                        entry["attempt"] = int(time.time())
+                        if isinstance(msg, BaseException) or not global_status_map.get(sid):
+                            entry["failures"] = entry.get("failures", 0) + 1
+                            entry["reason"] = ("processing" if isinstance(msg, BaseException) else
+                                               ", ".join(sorted(current.reasons)) or "missing_players")
+                        else:
+                            entry.update(success=entry["attempt"], failures=0, reason="")
                     if isinstance(msg, BaseException):
                         current.processing_errors += 1
                         continue
@@ -290,25 +306,59 @@ class PollingTrackingMixin:
         ).allows(now_dt)
 
     def _schedule_daily_rank(self, now_dt):
-        if (now_dt.hour, now_dt.minute) != (
-            getattr(self, "rank_push_hour", 8), getattr(self, "rank_push_minute", 30)
-        ):
+        due = now_dt.replace(hour=getattr(self, "rank_push_hour", 8),
+                             minute=getattr(self, "rank_push_minute", 30), second=0, microsecond=0)
+        if due > now_dt:
+            due -= timedelta(days=1)
+        if now_dt - due >= timedelta(minutes=5):
             return
         ranking = getattr(self, "ranking_service", None)
         if ranking is None or not getattr(self, "rank_push_groups", None):
             return
-        date_key = ranking.day_key(-1, now=now_dt)
+        date_key = ranking.day_key(-1, now=due)
+        if due.hour != now_dt.hour and ranking.day_key(-1, now=now_dt) != date_key:
+            return  # 不跨榜单换日边界补发
         if not date_key or self._last_rank_push_date == date_key:
             return
 
         # 按同一个 04:00 换日时钟先占位，全静默或部分失败均不补发。
+        previous = self._last_rank_push_date
         self._last_rank_push_date = date_key
-        targets = self.rank_view.scheduled_targets(now_dt)
+        try:
+            if hasattr(self, "_save_rank_push_groups"):
+                if self._save_rank_push_groups() is False:
+                    raise OSError("rank schedule persistence failed")
+        except OSError:
+            self._last_rank_push_date = previous
+            raise
+        targets = self.rank_view.scheduled_targets(due)
+        if due.hour != now_dt.hour:
+            current = self.rank_view.scheduled_targets(now_dt)
+            targets = {k: v for k, v in targets.items() if current.get(k) == v}
         if not targets:
             logger.info(f"[排行榜] 无可投递的订阅群，跳过自动推送 date={date_key}")
             return
         logger.info(f"[排行榜] 开始每日自动推送 date={date_key} 目标数={len(targets)}")
-        asyncio.create_task(self.rank_view.push_daily(scheduled_targets=targets))
+        self._rank_delivery_task = asyncio.create_task(self.rank_view.push_daily(scheduled_targets=targets))
+
+    async def daily_rank_loop(self):
+        """Independent of slow Steam requests. Cancellation propagates on unload."""
+        while True:
+            try:
+                now = datetime.now()
+                self._schedule_daily_rank(now)
+                keep = self.config.get("daily_monitor_backups", 0)
+                day = now.date().isoformat()
+                if type(keep) is int and 1 <= keep <= 30 and getattr(self, "_backup_day", None) != day:
+                    from ...infrastructure.persistence.monitor_backup_store import MonitorBackupStore
+                    self._backup_day = day
+                    try:
+                        MonitorBackupStore(self.data_dir).daily(self, day, keep)
+                    except Exception:
+                        logger.warning("[监控备份] 自动快照失败，请检查监控健康、目录权限和磁盘空间")
+            except Exception:
+                logger.error("[排行榜] 调度失败，请检查推送配置及文件权限")
+            await asyncio.sleep(60 - time.time() % 60)
 
     async def global_poll_and_log_loop(self):
         '''全局定时并发查询所有群Steam状态，按动态间隔判断是否需要查询，40秒统一输出日志'''
@@ -318,9 +368,6 @@ class PollingTrackingMixin:
                 now = time.time()
                 next_minute = (int(now) // 60 + 1) * 60
                 await asyncio.sleep(max(0, next_minute - now))
-                # 每日排行榜自动推送（以凌晨4:00为一天分界，推送时间可在配置中设定）
-                # 注意：此检查必须放在 continue 之前，否则当没有玩家需要轮询时会跳过排行榜推送
-                self._schedule_daily_rank(datetime.now())
                 # 节流保存：本轮有脏数据且超过间隔则落盘，避免每次 check_status_change 都写盘
                 if getattr(self, '_data_dirty', False) and (time.time() - getattr(self, '_last_save_time', 0)) >= getattr(self, '_save_interval', 300):
                     try:

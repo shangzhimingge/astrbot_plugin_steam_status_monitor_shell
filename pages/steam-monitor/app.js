@@ -454,6 +454,10 @@ function monitorCoverage(player,selected){
 }
 
 const healthLabels=new Map([
+  ["successor","可手动切主 · 单人候选，提交时重新核对容量"],
+  ["stale_subscription","仅剩榜单订阅 · 请到每日推送核对"],
+  ["stale_poll","轮询超期 15 分钟或连续失败 3 次"],
+  ["keys_unavailable","没有可用 Key · 请查看轮询诊断"],
   ["invalid_session","推送会话缺失、失效或与群不符"],
   ["left_group","已退群 · 绑定账号的完整群目录中没有此群"],
   ["directory_unknown","群目录未知 · 未取得完整目录，尚未确认入群状态"],
@@ -618,8 +622,11 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       <div class="relation-tools">
         <h3 class="card-title">筛选监控范围</h3>
         <button class="btn btn-sm" id="all-monitors">查看全部监控玩家</button>
+        <button class="btn btn-sm" id="repair-plan">预览可修复项</button>
+        <button class="btn btn-sm" id="monitor-history">近期变更</button>
         <button class="btn btn-sm" id="health-check" aria-controls="health-status health-report">监控健康检查</button>
       </div>
+      <pre class="form-help" hidden id="history-output"></pre>
       <p class="form-help" id="health-status" role="status"></p>
       <details id="health-report" class="mt-8" hidden>
         <summary>检查明细</summary>
@@ -631,8 +638,17 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         <div class="relation-tools mt-8">
           <button class="btn btn-primary btn-sm" id="backup-create" aria-describedby="backup-guard" disabled>创建备份</button>
           <button class="btn btn-sm" id="backup-refresh">刷新备份列表</button>
+          <button class="btn btn-sm" id="export-settings">导出配置</button>
+          <select class="form-input" style="max-width:14em" id="upload-kind">
+            <option value="upload">导入监控快照文件</option>
+            <option value="settings">恢复常规配置</option>
+            <option value="delivery">恢复通知及榜单订阅</option>
+          </select>
+          <input type="file" id="backup-file" accept=".json,application/json" aria-label="备份文件">
+          <button class="btn btn-sm" id="backup-upload">读取文件</button>
           <span id="backup-guard" class="form-help"></span>
         </div>
+        <p class="form-help">配置文件与监控快照分开。配置仅含常用轮询、通知及榜单设置，不含密钥。请先导出保留本机配置；仅导入可信文件。上传监控快照不会直接恢复。</p>
         <p class="form-help" id="backup-status" role="status"></p>
         <ul id="backup-items" aria-label="监控备份列表"></ul>
       </details>
@@ -678,6 +694,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
           <div class="relation-tools mt-8">
             <button class="btn btn-sm" id="check-players">全选匹配玩家</button>
             <button class="btn btn-sm" id="clear-players">清空勾选</button>
+          </div>
+          <div id="monitor-pager" class="relation-tools" hidden>
+            <button id="monitor-prev" class="btn btn-sm">上一页</button><span id="monitor-page"></span>
+            <button id="monitor-next" class="btn btn-sm">下一页</button>
           </div>
           <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
         </div>
@@ -1090,6 +1110,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const {code,group_id:gid,steamid:sid,size,limit}=issue;
     const labels=[];
     if(gid)labels.push("群 "+groupLabel(gid));
+    if(code==="successor"&&issue.target)labels.push("建议主群 "+groupLabel(issue.target));
     if(sid){
       const steam=players.get(sid)?.steam;
       labels.push("玩家 "+(steam?steam+" ("+sid+")":sid));
@@ -1097,6 +1118,27 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     if(code==="capacity_full"||code==="capacity_exceeded")labels.push("主监控 "+size+" / "+limit);
     row.append(element("strong",healthLabels.get(code)||"未识别的检查项"));
     if(labels.length)row.append(element("span",labels.join(" · ")));
+    if(code==="successor"&&sid&&players.get(sid)?.routes.has(issue.target)){
+      const suggest=element("button","暂存切主","btn btn-sm");
+      suggest.onclick=()=>stage([{sid,type:"promote",group:issue.target,keepOld:true}]);
+      row.append(suggest);
+    }
+    if(sid&&players.has(sid)){
+      const locate=element("button","定位玩家","btn btn-sm");
+      locate.onclick=()=>{
+        if(groupCommit.busy)return;
+        selected.clear();
+        playerSearch.value=sid;
+        renderGroupScope();
+        setEditFocus(sid);
+        playerList.scrollIntoView({block:"nearest"});
+      };
+      row.append(locate);
+    }else if(gid&&gids.includes(gid)){
+      const detail=element("button","查看群详情","btn btn-sm");
+      detail.onclick=()=>{window.selG(gid);detailHeader.scrollIntoView({block:"nearest"})};
+      row.append(detail);
+    }
     return row;
   }
 
@@ -1106,7 +1148,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     healthButton.disabled=true;
     clearHealth("正在检查全部已保存的监控关系，不含草稿…");
     try{
-      const result=await API.get("/api/groups/health");
+      const result=await API.get("/api/groups/health?suggest=1");
       if(!panel.isConnected||current!==healthVersion)return;
       const count=n=>Number.isSafeInteger(n)&&n>=0;
       if(!result||result.error||result.ok===false||result.status==="error"||
@@ -1118,7 +1160,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       healthStatus.textContent=scope+" · "+(issues.length?issues.length+" 项需要关注":
         result.group_count?"未发现异常":"暂无监控关系");
       if(issues.length){
-        for(const issue of issues)healthItems.append(healthRow(issue));
+        for(const issue of [...issues,...(result.suggestions||[])])healthItems.append(healthRow(issue));
         healthReport.hidden=false;
         healthReport.open=true;
         healthItems.scrollTop=0;
@@ -1174,9 +1216,15 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     button.setAttribute("aria-label","预览恢复备份 "+shortId);
     button.onclick=()=>previewRestore(item,button);
     previewButtons.add(button);
-    row.append(button);
+    const download=element("button","下载","btn btn-sm");
+    download.onclick=()=>downloadFile({kind:"download",id:item.id},"monitor-"+item.id);
+    row.append(download,button);
     return row;
   }
+
+  const {downloadFile,inspectPlayer}=bindMaintenance({
+    byId,panel,queueBatch,renderDraft,playerLabel,groupLabel,prefs
+  });
 
   async function readBackupList(){
     const result=await API.get(backupPath);
@@ -1439,13 +1487,20 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
        groupCommit.restoreCheck||groupCommit.notificationCheck)return;
     if(groupBatch){toast("请先提交或撤销当前独立批次。","error");return}
     try{
-      groupDraft=GroupDraft.apply(groupDraft,players,actions);
+      const next=GroupDraft.apply(groupDraft,players,actions);
+      if(next===groupDraft)return;
+      groupDraft=next;
       if(!groupCommit.readRequired)groupCommit.message="";
       policyOverride=undefined;
     }catch(error){
       toast(error.message,"error");
     }
-    renderPlayers();
+    // GroupDraft only clones touched entries; retain unaffected visible nodes.
+    for(const {sid} of actions)playerRows.delete(sid);
+    pending=new Map(GroupDraft.details(groupDraft).map(item=>[item.sid,item]));
+    filterPlayers();
+    renderDraft();
+    renderEditor();
   }
 
   function summary(item){
@@ -1504,7 +1559,9 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       setEditFocus(focusSid===p.sid?"":p.sid);
       if(focusSid)byId("relation-editor").scrollIntoView({block:"nearest"});
     };
-    row.append(label,edit);
+    const inspect=element("button","诊断","btn btn-sm");
+    inspect.onclick=()=>inspectPlayer(p,inspect);
+    row.append(label,edit,inspect);
     return row;
   }
 
@@ -1532,6 +1589,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const role=roleFilter.value, coverage=coverageFilter.value;
     const key=JSON.stringify([role,coverage,...targets().sort()]);
     if(scopeKey!==key){
+      playerPage=0;
       checked.clear();
       focusSid="";
       scopeKey=key;
@@ -1560,12 +1618,22 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     renderEditor();
   }
 
+  const pageSize=150;
+  let playerPage=0;
+  byId("monitor-prev").onclick=()=>{playerPage--;playerList.scrollTop=0;filterPlayers()};
+  byId("monitor-next").onclick=()=>{playerPage++;playerList.scrollTop=0;filterPlayers()};
   function filterPlayers(){
     const query=playerSearch.value.trim().toLowerCase();
     matching=query?scopedPlayers.filter(p=>[p.sid,p.name,p.steam,binds[p.sid]?.nickname]
       .some(value=>String(value||"").toLowerCase().includes(query))):scopedPlayers;
     const nextRows=new Map();
-    for(const p of matching){
+    const pages=Math.max(1,Math.ceil(matching.length/pageSize));
+    playerPage=Math.max(0,Math.min(pages-1,playerPage));
+    byId("monitor-pager").hidden=pages===1;
+    byId("monitor-prev").disabled=!playerPage;
+    byId("monitor-next").disabled=playerPage+1>=pages;
+    byId("monitor-page").textContent=(playerPage+1)+" / "+pages+" · 全选覆盖所有匹配页";
+    for(const p of matching.slice(playerPage*pageSize,(playerPage+1)*pageSize)){
       nextRows.set(p.sid,playerRows.get(p.sid)||playerRow(p));
     }
     const scroll=playerList.scrollTop;
@@ -1579,7 +1647,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   function renderPlayerCount(){
     let hidden=0;
     if(matching.length!==scopedPlayers.length){
-      for(const sid of checked)if(!playerRows.has(sid))hidden++;
+      const filtered=new Set(matching.map(p=>p.sid));
+      for(const sid of checked)if(!filtered.has(sid))hidden++;
     }
     byId("player-count").textContent="匹配 "+matching.length+" / "+scopedPlayers.length+" · 已选 "+checked.size+
       (hidden?"（搜索隐藏 "+hidden+"）":"");
@@ -2118,10 +2187,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   };
   byId("edit-selection").onclick=()=>setEditFocus("");
   byId("check-players").onclick=()=>{
-    for(const [sid,row] of playerRows){
-      if(checked.has(sid))continue;
+    for(const {sid} of matching){
       checked.add(sid);
-      row.selectionBox.checked=true;
+      const row=playerRows.get(sid);
+      if(row)row.selectionBox.checked=true;
     }
     selectionChanged();
   };
@@ -2135,6 +2204,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   };
   routeSearch.oninput=()=>{routeList.scrollTop=0;renderEditor()};
   playerSearch.oninput=()=>{
+    playerPage=0;
     playerList.scrollTop=0;
     if(!scopeKey)return renderPlayers();
     filterPlayers();
@@ -2419,6 +2489,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
 }
 
 function batchResult(batch,r){
+  if(batch.kind==="maintenance")return batch.label+"：已提交 "+r.count+" 项。";
   if(batch.kind==="mapping")return r.warning||"已保存增量导入清单，移出清单的行不会删除现有监控。";
   const lines=[];
   if(batch.kind==="import"){
@@ -2501,48 +2572,6 @@ window.editBindNick=(sid,qq,oldNick)=>independentGroupAction(async()=>{
 },()=>toast("已更新"));
 
 // ====== Push & Settings ======
-async function renderPush(){
-  const d=await API.get("/api/push/settings");const c=document.getElementById("content");
-  c.innerHTML=`<h2 class="page-title">每日推送设置</h2>
-    <div class="card mb-20">
-      <div class="card-title">排行榜推送时间</div>
-      <div class="flex gap-8" style="align-items:center">
-        <input id="push-hour" aria-label="排行榜推送小时" class="form-input" type="number" min="0" max="23" step="1" value="${escapeAttr(d.rank_push_hour)}" style="width:80px"><span>时</span>
-        <input id="push-min" aria-label="排行榜推送分钟" class="form-input" type="number" min="0" max="59" step="1" value="${escapeAttr(d.rank_push_minute)}" style="width:80px"><span>分</span>
-        <button class="btn btn-primary" onclick="updPush()">保存</button>
-      </div>
-    </div>
-    <div class="card mb-20"><div class="card-title">榜单内容范围</div><select id="push-rank-scope" class="form-input" onchange="setRankScope(this.value)" style="max-width:360px"><option value="group" ${d.rank_push_all?"":"selected"}>每个群独立统计本群玩家</option><option value="global" ${d.rank_push_all?"selected":""}>所有目标群共享全局榜单</option></select><p class="permission-help" style="margin-top:8px">默认使用分群榜单；只有显式选择全局模式时，目标群才会收到同一张总榜。</p></div>
-    <div class="card"><div class="card-title">接收每日榜单的群聊</div><div id="push-group-list"></div></div>`;
-  const allG=d.all_groups||[],pushG=d.rank_push_groups||[];
-  document.getElementById("push-group-list").innerHTML=allG.map(gid=>`<div class="form-group" style="margin-bottom:8px"><label class="flex gap-8" style="align-items:center;cursor:pointer"><label class="toggle"><input type="checkbox" ${pushG.includes(gid)?"checked":""} onchange="togGroup(${jsArg(gid)},this.checked)"><span class="slider"></span></label><span>群${escapeHtml(gid)}</span></label></div>`).join("");
-  const hour=document.getElementById("push-hour"),minute=document.getElementById("push-min");
-  let savingTime=false;
-  window.updPush=async()=>{
-    if(savingTime)return;
-    const h=hour.valueAsNumber,m=minute.valueAsNumber;
-    if(!Number.isInteger(h)||!Number.isInteger(m)||!hour.checkValidity()||!minute.checkValidity()){
-      toast("小时应为 0–23 的整数，分钟应为 0–59 的整数","error");return;
-    }
-    const patch={};
-    if(h!==d.rank_push_hour)patch.rank_push_hour=h;
-    if(m!==d.rank_push_minute)patch.rank_push_minute=m;
-    if(!Object.keys(patch).length){toast("没有改动");return}
-    savingTime=true;
-    try{
-      const result=await API.post("/api/push/update",patch);
-      if(!result.ok)throw new Error(result.error||"推送时间保存失败");
-      d.rank_push_hour=result.rank_push_hour??h;
-      d.rank_push_minute=result.rank_push_minute??m;
-      if(hour.valueAsNumber===h)hour.value=d.rank_push_hour;
-      if(minute.valueAsNumber===m)minute.value=d.rank_push_minute;
-      toast("已更新");
-    }catch(error){toast(error.message,"error")}
-    finally{savingTime=false}
-  };
-  window.togGroup=async(gid,on)=>{await API.post(on?"/api/push/groups/add":"/api/push/groups/remove",{group_id:gid})};
-  window.setRankScope=async scope=>{await API.post("/api/push/rank-scope",{scope});toast(scope==="group"?"已切换为每群独立榜单":"已切换为共享全局榜单")};
-}
 // ====== Command Permissions ======
 async function loadPermissionSettings(){
   const body=document.getElementById("permission-settings-body");if(!body)return;
@@ -2591,8 +2620,8 @@ const SL={
   owned_games_include_free:"游戏库包含免费游戏",
   owned_games_daily_budget:"游戏库每日API预算",
   owned_games_grace_days:"游戏库抖动抑制窗口（天）",
-enable_failure_blacklist:"成就连续失败自动拉黑",steam_api_key:"Steam Web API 密钥（多个逗号分隔，留空保留）",sgdb_api_key:"SteamGridDB API密钥",steam_api_base:"Steam Web API代理地址",steam_store_base:"Steam商店代理地址",sgdb_api_base:"SteamGridDB代理地址",fixed_poll_interval:"固定轮询间隔(秒)",smart_poll_intervals:"智能轮询间隔(分)",retry_times:"API重试次数",max_group_size:"单群最大监控人数",detailed_poll_log:"详细轮询日志",enable_achievement_poll:"成就轮询推送",enable_steam_style:"列表新版渲染风格",enable_game_start_notify:"游戏开始通知",enable_game_end_notify:"游戏结束通知",enable_network_fluctuation_notify:"网络波动通知",enable_user_online_notify:"用户上线通知",enable_user_offline_notify:"用户下线通知",notify_send_image:"通知发送图片",notify_send_text:"通知发送文本",notify_quiet_hours:"静默时段(起始,结束)",game_filter_mode:"游戏过滤模式",game_filter_ids:"游戏过滤游戏ID",enable_proxy:"启用网络代理",proxy_url:"代理链接",cache_avatar_hours:"头像缓存时间(小时)",cache_avatar_frame_hours:"头像框缓存时间(小时)",enable_owned_games_notify:"游戏库新入库播报",owned_games_notify_style:"新入库播报样式",owned_games_auto_compact_threshold:"自动切换合并图的款数阈值",owned_games_compact_page_size:"简洁图片每页游戏数",owned_games_compact_max_pages:"简洁模式单轮最多页数",owned_games_compact_cover_concurrency:"简洁图片封面并发数",owned_games_max_per_notify:"单轮最多渲染卡片数(详细模式)",owned_games_ignore_appids:"游戏库忽略的AppID"};
-const SO=["itad_api_key","itad_api_base","price_currency","price_region","price_compare_regions","font_download_enabled","font_pack_url","font_download_timeout_sec","ssl_ca_file","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_include_free","owned_games_daily_budget","owned_games_grace_days","enable_failure_blacklist","steam_api_key","sgdb_api_key","steam_api_base","steam_store_base","sgdb_api_base","fixed_poll_interval","smart_poll_intervals","retry_times","max_group_size","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","enable_achievement_poll","enable_steam_style","notify_send_text","notify_send_image","notify_quiet_hours","detailed_poll_log","game_filter_mode","game_filter_ids","enable_proxy","proxy_url","cache_avatar_hours","cache_avatar_frame_hours","enable_owned_games_notify","owned_games_notify_style","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify","owned_games_ignore_appids"];
+enable_failure_blacklist:"成就连续失败自动拉黑",steam_api_key:"Steam Web API 密钥（多个逗号分隔，留空保留）",sgdb_api_key:"SteamGridDB API密钥",steam_api_base:"Steam Web API代理地址",steam_store_base:"Steam商店代理地址",sgdb_api_base:"SteamGridDB代理地址",fixed_poll_interval:"固定轮询间隔(秒)",smart_poll_intervals:"智能轮询间隔(分)",retry_times:"API重试次数",max_group_size:"单群最大监控人数",daily_monitor_backups:"每日自动快照保留份数（0 关闭，最多 30）",detailed_poll_log:"详细轮询日志",enable_achievement_poll:"成就轮询推送",enable_steam_style:"列表新版渲染风格",enable_game_start_notify:"游戏开始通知",enable_game_end_notify:"游戏结束通知",enable_network_fluctuation_notify:"网络波动通知",enable_user_online_notify:"用户上线通知",enable_user_offline_notify:"用户下线通知",notify_send_image:"通知发送图片",notify_send_text:"通知发送文本",notify_quiet_hours:"静默时段(起始,结束)",game_filter_mode:"游戏过滤模式",game_filter_ids:"游戏过滤游戏ID",enable_proxy:"启用网络代理",proxy_url:"代理链接",cache_avatar_hours:"头像缓存时间(小时)",cache_avatar_frame_hours:"头像框缓存时间(小时)",enable_owned_games_notify:"游戏库新入库播报",owned_games_notify_style:"新入库播报样式",owned_games_auto_compact_threshold:"自动切换合并图的款数阈值",owned_games_compact_page_size:"简洁图片每页游戏数",owned_games_compact_max_pages:"简洁模式单轮最多页数",owned_games_compact_cover_concurrency:"简洁图片封面并发数",owned_games_max_per_notify:"单轮最多渲染卡片数(详细模式)",owned_games_ignore_appids:"游戏库忽略的AppID"};
+const SO=["daily_monitor_backups","itad_api_key","itad_api_base","price_currency","price_region","price_compare_regions","font_download_enabled","font_pack_url","font_download_timeout_sec","ssl_ca_file","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_include_free","owned_games_daily_budget","owned_games_grace_days","enable_failure_blacklist","steam_api_key","sgdb_api_key","steam_api_base","steam_store_base","sgdb_api_base","fixed_poll_interval","smart_poll_intervals","retry_times","max_group_size","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","enable_achievement_poll","enable_steam_style","notify_send_text","notify_send_image","notify_quiet_hours","detailed_poll_log","game_filter_mode","game_filter_ids","enable_proxy","proxy_url","cache_avatar_hours","cache_avatar_frame_hours","enable_owned_games_notify","owned_games_notify_style","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify","owned_games_ignore_appids"];
 const BK=["enable_proxy","font_download_enabled","owned_games_include_free","enable_failure_blacklist","detailed_poll_log","enable_achievement_poll","enable_steam_style","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","notify_send_image","notify_send_text","enable_owned_games_notify"];
 const SELV={
   price_currency:["CNY", "JPY", "USD", "EUR", "GBP", "KRW", "RUB", "UAH", "TRY", "PLN", "BRL", "INR", "HKD", "TWD"].map(v=>({v,t:v})),
@@ -2647,7 +2676,7 @@ window.saveQQOfficial=async()=>{
   try{const result=await API.post("/api/qq-official/settings",payload);if(result.ok){toast("QQ 官方机器人配置已保存");await renderQQOfficial()}else toast(result.error||"保存失败","error")}catch(error){toast(error.message||"保存失败","error")}
 };
 window.resetQQOfficial=async()=>{if(!await pageConfirm("确认恢复 QQ 官方机器人默认配置？AppID、密钥和面板 ID 将被清空。"))return;try{const result=await API.post("/api/qq-official/settings/reset",{});if(result.ok){toast("已恢复默认配置");await renderQQOfficial()}else toast(result.error||"重置失败","error")}catch(error){toast(error.message||"重置失败","error")}};
-const IK=["font_download_timeout_sec","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_daily_budget","owned_games_grace_days","fixed_poll_interval","retry_times","max_group_size","cache_avatar_hours","cache_avatar_frame_hours","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify"];
+const IK=["daily_monitor_backups","font_download_timeout_sec","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_daily_budget","owned_games_grace_days","fixed_poll_interval","retry_times","max_group_size","cache_avatar_hours","cache_avatar_frame_hours","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify"];
 const SEK=["itad_api_key","steam_api_key","sgdb_api_key"];
 async function renderSettings(){
   const data=await API.get("/api/settings");const c=document.getElementById("content");
@@ -2751,6 +2780,7 @@ async function renderTest(){
     </section>
     <section class="card key-panel" aria-labelledby="key-title">
       <div class="flex-between"><h3 id="key-title" class="card-title">Steam API Key 状态</h3>
+        <button id="key-batch" class="btn btn-sm">依次检测可用 Key</button>
         <button id="key-refresh" class="btn btn-sm">刷新状态</button></div>
       <p>按当前配置顺序编号，仅统计本次运行的状态查询和检测。刷新不发送 Steam 请求。</p>
       <p>每次只检测一个 Key，同一 Key 间隔至少 60 秒，全池间隔至少 5 秒。综合测试也会检测首个 Key。</p>
@@ -2775,6 +2805,7 @@ async function renderTest(){
     clearTimeout(timer);
     if(!list.isConnected)return;
     refresh.disabled=busy;
+    get("key-batch").disabled=busy||!report?.probe_enabled||!rows.length||report.probe_busy;
     for(const button of combined)button.disabled=busy||!!report?.probe_busy;
     const elapsed=Math.floor((performance.now()-received)/1000);
     const wait=Math.max(0,Math.ceil((pollReadyAt-performance.now())/1000));
@@ -2862,7 +2893,10 @@ async function renderTest(){
       health.className="key-health "+row.health;
       stats.textContent="请求 "+row.requests+" · 成功 "+row.successes+" · 失败 "+row.failures+
         " · 限流 "+row.rate_limits+" · 在途 "+row.in_flight+" · 取消 "+row.cancelled+
-        " · 连续失败 "+row.consecutive_failures+(row.last_error?" · "+keyResults[row.last_error]:"");
+        " · 连续失败 "+row.consecutive_failures+(row.last_error?" · "+keyResults[row.last_error]:"")+
+        " · 成功率 "+(Number.isFinite(row.success_percent)?row.success_percent+"%":"—")+
+        " · 平均 "+(Number.isFinite(row.average_ms)?row.average_ms+" ms":"—")+
+        " · 最近成功 "+(Number.isFinite(row.last_success_at)?new Date(row.last_success_at*1000).toLocaleString():"—");
       button.className="btn btn-sm btn-primary";
       button.setAttribute("aria-label","检测 Key #"+row.number);
       button.onclick=()=>{
@@ -2945,6 +2979,20 @@ async function renderTest(){
       updateControls();
     }
   }
+  get("key-batch").onclick=()=>runTest(async()=>{
+    const revision=report.revision;
+    const ids=rows.filter(x=>!x.row.in_flight&&x.row.cooldown_seconds===0).map(x=>x.row.number);
+    for(const number of ids){
+      if(!list.isConnected||report?.revision!==revision)break;
+      const row=report.keys.find(k=>k.number===number);
+      const delay=row.probe_wait_seconds*1000-(performance.now()-received);
+      if(row.in_flight||row.cooldown_seconds||delay>5500)continue;
+      if(delay>0)await new Promise(resolve=>setTimeout(resolve,delay+100));
+      if(!list.isConnected||report?.revision!==revision)break;
+      await probe(number);
+    }
+    if(list.isConnected)notice.textContent+=" 批次结束，冷却中或忙碌项跳过。";
+  },"正在按序检测，每次至少间隔 5 秒…");
   for(const button of combined)button.onclick=()=>runTest(combinedTest,"正在进行综合测试…");
   pollRun.onclick=()=>{if(!pollRun.disabled)return runTest(manualPoll);};
   async function reload(includePoll){

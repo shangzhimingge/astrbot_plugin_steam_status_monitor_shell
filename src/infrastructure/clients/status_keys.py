@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from math import ceil
 from secrets import token_hex
-from time import monotonic
+from time import monotonic, time
 
 
 PROBE_INTERVAL = 5
@@ -11,6 +11,8 @@ KEY_PROBE_INTERVAL = 60
 
 @dataclass
 class StatusKeyState:
+    elapsed_ms: float = 0
+    last_success_at: int = 0
     requests: int = 0
     successes: int = 0
     failures: int = 0
@@ -30,12 +32,17 @@ class StatusKeyState:
         return now >= self.cooldown_until and not (self.cooldown_until and self.in_flight)
 
     def succeed(self, failures_at_start):
+        self.last_success_at = int(time())
         self.successes += 1
         # 并发的旧请求晚到时，不解除另一个请求刚触发的冷却。
-        if self.failures == failures_at_start:
+        if self.failures == failures_at_start and self.cooldown_until <= monotonic():
             self.streak = 0
             self.last_error = ""
             self.cooldown_until = 0
+
+    def cool(self, cooldown):
+        if cooldown:
+            self.cooldown_until = max(self.cooldown_until, monotonic() + max(1, cooldown))
 
     def fail(self, reason, cooldown):
         self.failures += 1
@@ -43,10 +50,10 @@ class StatusKeyState:
         self.last_error = reason
         if reason == "rate_limited":
             self.rate_limits += 1
-        if cooldown:
-            self.cooldown_until = max(self.cooldown_until, monotonic() + cooldown)
+        self.cool(cooldown)
 
     def snapshot(self, number, now):
+        complete = self.successes + self.failures
         remaining = max(0, ceil(self.cooldown_until - now))
         if remaining:
             health = "cooling"
@@ -55,6 +62,9 @@ class StatusKeyState:
         else:
             health = "healthy" if self.successes else "unknown"
         return {
+            "success_percent": round(self.successes * 100 / complete, 1) if complete else None,
+            "average_ms": round(self.elapsed_ms / complete) if complete else None,
+            "last_success_at": self.last_success_at or None,
             "number": number, "health": health, "cooldown_seconds": remaining,
             "requests": self.requests, "successes": self.successes, "failures": self.failures,
             "rate_limits": self.rate_limits, "cancelled": self.cancelled, "in_flight": self.in_flight,
@@ -91,6 +101,13 @@ def available_index(owner):
         if states[index] is not probing and states[index].available(now):
             return index
     return None
+
+
+def take_index(owner):
+    index = available_index(owner)
+    if index is not None:
+        owner.steam_key_cursor = (index + 1) % len(owner.steam_api_keys)
+    return index
 
 
 def unavailable_reason(owner):

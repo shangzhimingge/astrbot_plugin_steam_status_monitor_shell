@@ -2836,3 +2836,55 @@ test("G7: binding modal and note changes work after explicitly clearing a draft"
   ]);
   assert.deepEqual(p.errors, []);
 });
+
+
+test("maintenance preview uses the existing draft confirmation and consumes one ticket", async()=>{
+  const p=await page();
+  p.server.save=()=>p.posts.length===1?{token:"ticket",lines:["duplicate A"]}:{ok:true,count:1};
+  await p.get("repair-plan").onclick();
+  assert.deepEqual(p.posts,[{endpoint:"groups/maintenance",payload:{kind:"repair"}}]);
+  assert.match(restoreLines(p),/duplicate A/);
+  await p.confirm();
+  assert.deepEqual(p.posts[1].payload,{kind:"repair",token:"ticket",confirmed:true});
+  assert.equal(p.unload(),false);
+});
+
+test("1000 players: bounded rows, cross-page selection, search and full selection",async()=>{
+  const p=await page();
+  p.server.groups={A:Array.from({length:1000},(_,i)=>({sid:String(BigInt(x)+BigInt(i)),steam_name:"Name-"+i}))};
+  await p.render();
+  assert.equal(p.visible().length,150);
+  p.check(x);
+  p.get("monitor-next").onclick();
+  assert.ok(!p.player(x));
+  p.check(p.visible()[1]);
+  p.get("monitor-prev").onclick();
+  assert.ok(p.player(x).selectionBox.checked);
+  p.get("check-players").onclick();
+  assert.match(p.get("player-count").textContent,/已选 1000/);
+  p.input("monitor-search","Name-999");
+  assert.equal(p.visible().length,1);
+  assert.match(p.get("player-count").textContent,/隐藏 999/);
+  assert.equal(p.posts.length,0);
+});
+
+test("rank settings search and remove orphan subscriptions in one verified write",async()=>{
+  const p=await page();
+  p.server.push={rank_push_all:false,rank_push_groups:["A","B","C"],all_groups:["A","B","C"],orphan_groups:["C"]};
+  p.server.readDirectory=()=>({group_names:{A:"One",B:"Two",C:"Two more"}});
+  await p.ui.navigateTo("push");
+  p.input("push-search","Two");
+  assert.match(p.get("push-group-list").innerHTML,/仅剩订阅/);
+  p.server.save=()=>{p.server.push.rank_push_groups=["A"];return {ok:true}};
+  await p.confirm("push-disable");
+  assert.deepEqual(p.posts,[{endpoint:"push/groups/remove",payload:{group_ids:["B","C"]}}]);
+  assert.deepEqual(p.errors,[]);
+});
+
+test("batch probes reuse single-key endpoint and skip cooling keys",async()=>{
+  const report=keyReport({keys:[keyRow(1),keyRow(2,{cooldown_seconds:40,health:"cooling"})]});
+  const p=await keyPage(report);
+  p.server.save=()=>({...report,ok:true,result:"ok",number:1});
+  await p.get("key-batch").onclick();
+  assert.deepEqual(p.posts,[{endpoint:"test/steam/keys",payload:{number:1,revision:keyRevision}}]);
+});

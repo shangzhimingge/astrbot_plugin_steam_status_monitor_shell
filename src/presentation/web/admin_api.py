@@ -29,10 +29,13 @@ from ...domain.ranking.push_scopes import build_rank_push_scopes
 from ...infrastructure.clients.status_keys import probe_status_key, status_key_report
 from ...infrastructure.persistence.monitor_backup_store import MonitorBackupStore
 from ...infrastructure.persistence.monitor_write import MonitorWriteError, monitor_batch
-from ...plugin.runtime_config import ConfigSaveError, rank_push_patch, save_settings_patch, sync_keys
-from ...shared.network import configure_tls, httpx_client_kwargs
+from ...plugin.runtime_config import (
+    ConfigSaveError, rank_push_patch, save_settings_patch, validated_patch, publish_patch,
+    SETTINGS_SCHEMA as SETTINGS_SCHEMA, WEB_INT_RANGES as WEB_INT_RANGES,  # legacy imports
+)
+from ...shared.network import httpx_client_kwargs
 from ...shared.logging import logger
-from ...shared.paths import PROJECT_ROOT
+from ...application.services.rank_view import update_rank_push
 from ...shared.utils.notify_session import is_valid_group_id
 from .group_names import promotion_membership
 from .statistics import (
@@ -57,18 +60,6 @@ except ImportError:
     render_rank_image = None
 
 PLUGIN_NAME = "steam_status_monitor_V3"
-
-# WebUI 保存时做范围校验的整数配置：key -> (最小值, 最大值)
-SETTINGS_SCHEMA = json.loads((PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
-
-WEB_INT_RANGES = {
-    "owned_games_auto_compact_threshold": (1, 20),
-    "owned_games_compact_page_size": (1, 20),
-    "owned_games_compact_max_pages": (1, 10),
-    "owned_games_compact_cover_concurrency": (1, 8),
-    "owned_games_max_per_notify": (1, 20),
-}
-
 
 def _get_player_display_name(p, sid, *, primary_state=None):
     """获取玩家显示名：绑定备注 > Steam昵称 > SteamID"""
@@ -219,9 +210,7 @@ def _resume_web_groups(plugin):
     if not getattr(plugin, "API_KEY", None) or not hasattr(plugin, "running_groups"):
         return
     plugin._auto_fill_notify_sessions()
-    for gid in plugin.notify_sessions:
-        if plugin.group_steam_ids.get(gid) and plugin.group_monitor_enabled.get(gid, True):
-            plugin.running_groups.add(gid)
+    plugin.running_groups.update(MonitorAdminService(plugin).pollable_groups(plugin.notify_sessions))
 
 
 class WebAdminAPI:
@@ -232,6 +221,7 @@ class WebAdminAPI:
         self.admin = admin_service or MonitorAdminService(plugin_instance)
         self._response_cache = AsyncTTLCache()
         self._restore_confirmations = None
+        self._maintenance_tickets = {}
 
     async def _cached_response(self, key, ttl, builder):
         payload = await self._response_cache.get_or_create(
@@ -257,6 +247,8 @@ class WebAdminAPI:
         # Plugin-local endpoints. The Page bridge adds the plugin prefix.
         r("GET", "/dashboard/stats", self._api_dashboard_stats)
         r("GET", "/poll/diagnostics", self._api_poll_diagnostics)
+        r("GET", "/poll/player", self._api_player_poll)
+        r("POST", "/poll/player", self._api_player_refresh)
         r("POST", "/poll/refresh", self._api_poll_refresh)
         r("GET", "/dashboard/rank-image", self._api_dashboard_rank_image)
         r("GET", "/gantt/data", self._api_gantt_data)
@@ -266,6 +258,7 @@ class WebAdminAPI:
         r("GET", "/groups", self._api_groups_list)
         r("GET", "/groups/names", self._api_groups_names)
         r("GET", "/groups/health", self._api_groups_health)
+        r("POST", "/groups/maintenance", self._api_maintenance)
         r("GET", "/groups/notifications", self._api_notification_preferences)
         r("POST", "/groups/notifications", self._api_save_notification_preferences)
         r("GET", "/groups/backups", self._api_groups_backups)
@@ -777,6 +770,17 @@ class WebAdminAPI:
         )
         return json_response(directory)
 
+    @_dashboard_api("操作异常，请回读核对状态，勿重复提交。")
+    async def _api_maintenance(self, request, *, headers):
+        from .maintenance import maintenance
+        try:
+            result = await maintenance(self, request.username, await request.json())
+        except (ValueError, KeyError, AttributeError, TypeError):
+            return error_response("数据无效、快照不兼容或预览已过期，请刷新并重新预览。", status_code=409, headers=headers)
+        except (OSError, ConfigSaveError):
+            return error_response("保存失败，请检查目录权限和磁盘空间后回读核对。", status_code=500, headers=headers)
+        return json_response(result, headers=headers)
+
     async def _api_groups_health(self, request):
         headers = {"Cache-Control": "no-store"}
         username = getattr(request, "username", None)
@@ -786,6 +790,39 @@ class WebAdminAPI:
             # Refresh membership per check; the names cache is not proof of membership.
             membership = await promotion_membership(self.plugin)
             report = build_monitor_health(self.plugin, membership)
+            members = MonitorGroups(self.plugin).members
+            suggest = getattr(request, "query", {}).get("suggest") == "1"
+            suggestions = []
+            for issue in report["issues"] if suggest else ():
+                if issue["code"] != "disabled":
+                    continue
+                gid = issue["group_id"]
+                for sid in self.plugin.group_steam_ids.get(gid, ()):
+                    try:
+                        candidate = self.admin.plan_successors(
+                            {}, {sid: [gid]}, {}, self.plugin.notify_sessions, membership=membership
+                        ).get(sid)
+                    except ValueError:
+                        continue
+                    if candidate:
+                        suggestions.append({"code": "successor", "group_id": gid,
+                                            "steamid": sid, "target": candidate})
+            if suggestions:
+                report["suggestions"] = suggestions
+            for gid in getattr(self.plugin, "rank_push_groups", ()):
+                if gid not in members:
+                    report["issues"].append({"code": "stale_subscription", "group_id": gid})
+            now = datetime.now().timestamp()
+            for gid in getattr(self.plugin, "running_groups", ()):
+                for sid in self.plugin.group_steam_ids.get(gid, ()):
+                    due = self.plugin.next_poll_time.get(gid, {}).get(sid)
+                    stat = getattr(self.plugin, "_player_poll", {}).get(sid, {})
+                    if (due and due < now - 900) or stat.get("failures", 0) >= 3:
+                        report["issues"].append({"code": "stale_poll", "group_id": gid, "steamid": sid})
+            if hasattr(self.plugin, "steam_api_keys"):
+                from ...infrastructure.clients.status_keys import available_index, unavailable_reason
+                if available_index(self.plugin) is None and unavailable_reason(self.plugin) != "key_busy":
+                    report["issues"].append({"code": "keys_unavailable"})
             return json_response(report, headers=headers)
         except Exception:
             # Do not pass raw directory or plugin data errors to safe_api.
@@ -1522,12 +1559,15 @@ class WebAdminAPI:
 
     async def _api_push_settings(self, request):
         p = self.plugin
+        members = list(MonitorGroups(p).members)
+        subscriptions = getattr(p, "rank_push_groups", [])
         return json_response({
             "rank_push_hour": getattr(p, "rank_push_hour", 8),
             "rank_push_minute": getattr(p, "rank_push_minute", 30),
             "rank_push_groups": getattr(p, "rank_push_groups", []),
             "rank_push_all": getattr(p, "rank_push_all", False),
-            "all_groups": list(MonitorGroups(p).members),
+            "all_groups": list(dict.fromkeys(members + subscriptions)),
+            "orphan_groups": sorted(set(subscriptions) - set(members)),
         })
 
     async def _api_push_update(self, request):
@@ -1552,28 +1592,24 @@ class WebAdminAPI:
         })
 
     async def _api_push_group_add(self, request):
-        p = self.plugin
-        try:
-            data = await request.json()
-        except Exception:
-            return json_response({"error": "invalid JSON"}, status_code=400)
-        gid = str(data.get("group_id", ""))
-        if gid and gid not in (getattr(p, "rank_push_groups", []) or []):
-            getattr(p, "rank_push_groups").append(gid)
-        p._save_rank_push_groups()
-        return json_response({"ok": True})
+        return await self._update_subscriptions(request, True)
 
     async def _api_push_group_remove(self, request):
-        p = self.plugin
+        return await self._update_subscriptions(request, False)
+
+    async def _update_subscriptions(self, request, enabled):
         try:
             data = await request.json()
-        except Exception:
-            return json_response({"error": "invalid JSON"}, status_code=400)
-        gid = str(data.get("group_id", ""))
-        groups = getattr(p, "rank_push_groups", []) or []
-        if gid in groups:
-            groups.remove(gid)
-        p._save_rank_push_groups()
+            gids = data.get("group_ids", [data.get("group_id")])
+            if not isinstance(gids, list) or not gids or not all(
+                    isinstance(gid, str) and is_valid_group_id(gid) for gid in gids):
+                raise ValueError
+        except (AttributeError, ValueError, TypeError):
+            return error_response("请选择有效的群聊", status_code=400)
+        try:
+            update_rank_push(self.plugin, add=gids if enabled else (), remove=() if enabled else gids)
+        except OSError as exc:
+            return _monitor_error(str(exc), status_code=500)
         return json_response({"ok": True})
 
     async def _api_push_rank_scope(self, request):
@@ -1588,8 +1624,10 @@ class WebAdminAPI:
                 {"error": "scope must be group or global"},
                 status_code=400,
             )
-        p.rank_push_all = scope == "global"
-        p._save_rank_push_groups()
+        try:
+            update_rank_push(p, global_scope=scope == "global")
+        except OSError as exc:
+            return _monitor_error(str(exc), status_code=500)
         return json_response({
             "ok": True,
             "rank_push_all": p.rank_push_all,
@@ -1601,6 +1639,7 @@ class WebAdminAPI:
     async def _api_settings_get(self, request):
         p = self.plugin
         config = dict(p.config)
+        config.setdefault("daily_monitor_backups", 0)
         for key in ("steam_api_key", "sgdb_api_key", "itad_api_key", "qq_official_secret"):
             if config.get(key):
                 config[key] = "******"
@@ -1617,7 +1656,6 @@ class WebAdminAPI:
         except Exception:
             return json_response({"error": "invalid JSON"}, status_code=400)
         from ...plugin.shell_import import mapping, import_rows, keys
-        skip_keys = {"steam_api_key", "sgdb_api_key", "itad_api_key", "qq_official_secret"}
         if not isinstance(data, dict):
             return error_response("需要配置对象", status_code=400)
         if "poll_alert_session" in data:
@@ -1626,103 +1664,24 @@ class WebAdminAPI:
             entries = data["steam_group_mapping"]
             if not isinstance(entries, list) or not all(isinstance(v, str) for v in entries):
                 return error_response("监控映射应为字符串列表", status_code=400)
+            sessions = dict(getattr(p, "notify_sessions", {}))
             for index, row in enumerate(entries, 1):
                 try:
-                    mapping(row)
+                    _, gid, session = mapping(row)
+                    if session and sessions.setdefault(gid, session) != session:
+                        return _monitor_error(f"第{index}行群 {gid} 会话冲突，请核对平台后重试。")
                 except ValueError as exc:
                     return error_response(f"第{index}行：{exc}", status_code=400)
         if "enable_failure_blacklist" in data and not isinstance(data["enable_failure_blacklist"], bool):
             return error_response("黑名单开关应为布尔值", status_code=400)
         if "steam_api_key" in data:
             data["steam_api_key"] = ",".join(keys(data["steam_api_key"]))
-        for field in ("steam_api_base", "steam_store_base", "sgdb_api_base"):
-            base = str(data.get(field) or "").strip()
-            if base and not base.startswith(("http://", "https://")):
-                return error_response(f"{field} 必须以 http:// 或 https:// 开头", status_code=400)
-        # 校验完整补丁后再保存，任何字段错误都不应污染其他配置。
         try:
-            validated = rank_push_patch(data)
+            publish_patch(p, validated_patch(data))
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
-        for key, value in data.items():
-            if key == "owned_games_notify_style":
-                style = str(value or "").strip().lower()
-                if style not in ("auto", "detailed", "compact"):
-                    return error_response(
-                        "owned_games_notify_style 只能是 auto、detailed 或 compact",
-                        status_code=400,
-                    )
-                validated[key] = style
-            elif key in WEB_INT_RANGES:
-                low, high = WEB_INT_RANGES[key]
-                try:
-                    number = int(value)
-                except (TypeError, ValueError):
-                    return error_response(f"{key} 必须是整数", status_code=400)
-                if number < low or number > high:
-                    return error_response(
-                        f"{key} 取值范围为 {low}-{high}", status_code=400
-                    )
-                validated[key] = number
-        updates = {}
-        for key, value in data.items():
-            if key not in SETTINGS_SCHEMA or key.startswith("qq_"):
-                return error_response("未知设置或需要使用 QQ 专用配置页", status_code=400)
-            field = SETTINGS_SCHEMA[key]
-            value = validated.get(key, value)
-            if key in skip_keys and str(value).startswith("******"):
-                continue
-            if field["type"] == "int":
-                if type(value) is not int or value < 0:
-                    return error_response(f"{key} 应为非负整数", status_code=400)
-                if key in ("retry_times", "max_group_size", "owned_games_poll_interval") and not value:
-                    return error_response(f"{key} 应大于零", status_code=400)
-            if field["type"] == "bool" and not isinstance(value, bool):
-                return error_response(f"{key} 应为布尔值", status_code=400)
-            if field["type"] == "string" and not isinstance(value, str):
-                return error_response(f"{key} 应为字符串", status_code=400)
-            if "options" in field and value not in field["options"]:
-                return error_response(f"{key} 不在可选范围", status_code=400)
-            if key.endswith("_base"):
-                value = value.strip().rstrip("/")
-            if key == "smart_poll_intervals":
-                parts = [x.strip() for x in value.split(",")]
-                if len(parts) != 6 or not all(x.isdecimal() and int(x) > 0 for x in parts):
-                    return error_response("智能轮询间隔需要六个正整数", status_code=400)
-                value = ",".join(parts)
-            updates[key] = value
-        if "ssl_ca_file" in updates:
-            try:
-                configure_tls(updates["ssl_ca_file"])
-            except (OSError, ValueError) as exc:
-                return error_response(str(exc), status_code=400)
-        try:
-            save_settings_patch(p, updates)
         except ConfigSaveError as exc:
-            if "ssl_ca_file" in updates:
-                configure_tls(p.config.get("ssl_ca_file"))
             return error_response(str(exc), status_code=500)
-        if "smart_poll_intervals" in updates:
-            p.smart_poll_intervals = list(map(int, updates["smart_poll_intervals"].split(",")))
-        for field, fallback in (("steam_api_base", "https://api.steampowered.com"),
-                                ("steam_store_base", "https://store.steampowered.com"),
-                                ("sgdb_api_base", "https://www.steamgriddb.com")):
-            if field in updates:
-                setattr(p, field.upper(), updates[field] or fallback)
-        if "ssl_ca_file" in updates:
-            p.SSL_CA_FILE = updates["ssl_ca_file"]
-        if "enable_proxy" in updates or "proxy_url" in updates:
-            p.ENABLE_PROXY = p.config.get("enable_proxy", False)
-            p.PROXY_URL = p.config.get("proxy_url", "")
-            p.proxy = (p.PROXY_URL or None) if p.ENABLE_PROXY else None
-        if hasattr(p, "achievement_monitor"):
-            p.achievement_monitor.proxy = p.proxy
-            p.achievement_monitor.steam_api_base = p.STEAM_API_BASE
-        sync_keys(p)
-        for key, attr in (("fixed_poll_interval", "fixed_poll_interval"), ("retry_times", "RETRY_TIMES"), ("max_group_size", "max_group_size"),
-                          ("detailed_poll_log", "detailed_poll_log")):
-            if key in data:
-                setattr(p, attr, p.config[key])
         warning = ""
         if "steam_group_mapping" in data:
             if not import_rows(p):
@@ -1902,6 +1861,31 @@ class WebAdminAPI:
             logger.warning(f"[WebAdmin] 读取游戏封面失败 gameid={gameid}: {e}")
         return json_response({"gameid": gameid, "data_url": ""})
 
+    @_dashboard_api("玩家诊断读取失败，请刷新关系后重试。")
+    async def _api_player_poll(self, request, *, headers):
+        from ...domain.monitoring.notification_policy import resolve_notification_policy
+        p = self.plugin
+        sid = request.query.get("steamid")
+        owner = self.admin.primary_group_of(sid)
+        if not owner:
+            return error_response("玩家已不在监控列表。", status_code=404, headers=headers)
+        game = p.playing_sessions.get((owner, sid))
+        policies = {}
+        for gid in [owner, *p.push_groups.get(sid, ())]:
+            policies[gid] = {}
+            for kind in ("start", "end", "network", "online", "offline", "owned", "achievement"):
+                rule = resolve_notification_policy(p.config, recipient_group_id=gid, sid=sid, kind=kind,
+                                                   overrides=p.notification_overrides,
+                                                   group_achievement_enabled=p.group_achievement_enabled)
+                policies[gid][kind] = {"enabled": rule.enabled, "allowed": rule.allows(),
+                                       "source": rule.enabled_source, "quiet": rule.quiet_hours}
+        return json_response({
+            "primary": owner, "running": owner in p.running_groups,
+            "due": p.next_poll_time.get(owner, {}).get(sid), "policies": policies,
+            "game": game.state if game else None, "exit_deadline": game.exit_deadline if game else None,
+            "stats": getattr(p, "_player_poll", {}).get(sid, {}), "wait": p.manual_poll_wait(),
+        }, headers=headers)
+
     @_dashboard_api("读取轮询诊断失败，请稍后刷新页面。")
     async def _api_poll_diagnostics(self, request, *, headers):
         # 只读本地快照，不沿用统计缓存；手动冷却与 Key 退避是独立的限制。
@@ -1912,13 +1896,24 @@ class WebAdminAPI:
 
     @_dashboard_api("刷新结果待核实，请查看轮询记录，勿重复提交。")
     async def _api_poll_refresh(self, request, *, headers):
+        return await self._refresh_poll(request, headers, single=False)
+
+    @_dashboard_api("刷新结果待核实，请查看玩家诊断。")
+    async def _api_player_refresh(self, request, *, headers):
+        return await self._refresh_poll(request, headers, single=True)
+
+    async def _refresh_poll(self, request, headers, *, single):
         try:
             data = await request.json()
         except ValueError:
             data = None
-        if data != {}:
-            return error_response("刷新仅接受空 JSON 对象。", status_code=400, headers=headers)
-        reason, result = await self.plugin.manual_poll()
+        if not single and data == {}:
+            reason, result = await self.plugin.manual_poll()
+        elif (single and isinstance(data, dict) and data.keys() == {"steamid"} and isinstance(data["steamid"], str)
+              and len(data["steamid"]) == 17 and data["steamid"].isascii() and data["steamid"].isdigit()):
+            reason, result = await self.plugin.manual_poll(steam_id=data["steamid"])
+        else:
+            return error_response("请提供单个 SteamID64 或空 JSON 对象。", status_code=400, headers=headers)
         if reason != "accepted":
             status, message = {
                 "busy": (409, "正在初始化、轮询或停用，请稍后核对。"),

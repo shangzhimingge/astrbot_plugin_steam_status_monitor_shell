@@ -9,7 +9,7 @@ import time
 import httpx
 
 from ...infrastructure.clients.errors import ProviderError
-from ...infrastructure.clients.status_keys import available_index, status_keys, unavailable_reason
+from ...infrastructure.clients.status_keys import available_index, status_keys, take_index, unavailable_reason
 from ...shared.logging import format_exception, logger
 from ...shared.network import httpx_client_kwargs
 from ...shared.utils.price import store_region_candidates
@@ -193,10 +193,9 @@ def _status_backoff(response, delay):
 
 def _status_url(owner, ids, probe=None):
     if probe is None:
-        index = available_index(owner)
+        index = take_index(owner)
         if index is None:
             return None
-        owner.steam_key_cursor = (index + 1) % len(owner.steam_api_keys)
     else:
         index, revision = probe
         if revision != owner._status_key_revision or status_keys(owner)[index] is not owner._status_probe:
@@ -258,22 +257,10 @@ class SteamClientMixin:
         """获取 Steam 玩家原始摘要，由应用层负责字段本地化与展示。"""
         if not self.API_KEY:
             raise SteamClientError("未配置 Steam API Key")
-        url = (
-            f"{self.STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
-            f"?key={self.API_KEY}&steamids={steam_id}"
-        )
-        try:
-            async with httpx.AsyncClient(
-                timeout=15,
-                **httpx_client_kwargs(self.proxy),
-            ) as client:
-                response = await client.get(url)
-                response.raise_for_status()
-                players = response.json().get("response", {}).get("players", [])
-                return players[0] if players else None
-        except Exception as exc:
-            logger.warning(f"获取 Steam 玩家摘要失败: {format_exception(exc)} (SteamID: {steam_id})")
-            raise SteamClientError(f"Steam API 请求失败: {format_exception(exc)}") from exc
+        players = await self._fetch_status_players(steam_id, 1)
+        if players is None:
+            raise SteamClientError("Steam API 请求失败，请查看 Key 状态与冷却时间")
+        return players[0] if players else None
 
     async def _fetch_status_players(self, ids, attempts, *, probe=None, failure_reasons=None):
         """单查和每个批次共用同一尝试上限，换 Key 不补发额外请求。"""
@@ -291,7 +278,16 @@ class SteamClientMixin:
                     state, url = selected
                     failures_at_start = state.failures
                     state.requests += 1
-                    resp = await client.get(url)
+                    from time import perf_counter
+                    started = perf_counter()
+                    try:
+                        resp = await client.get(url)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        state.elapsed_ms += (perf_counter() - started) * 1000
+                        raise
+                    state.elapsed_ms += (perf_counter() - started) * 1000
                 reason, players = _status_response(resp)
                 if not reason:
                     state.succeed(failures_at_start)
@@ -377,7 +373,6 @@ class SteamClientMixin:
             raise SteamClientError("SteamID 格式无效")
         url = f"{self.STEAM_API_BASE}/IPlayerService/GetOwnedGames/v1/"
         params = {
-            "key": self.API_KEY,
             "steamid": sid,
             "include_appinfo": 1 if include_appinfo else 0,
             "include_played_free_games": 1 if include_played_free_games else 0,
@@ -388,8 +383,15 @@ class SteamClientMixin:
         for attempt in range(attempts):
             try:
                 async with httpx.AsyncClient(timeout=20, **httpx_client_kwargs(self.proxy)) as client:
-                    resp = await client.get(url, params=params)
-                if resp.status_code == 429:
+                    index = take_index(self)
+                    if index is None:
+                        raise OwnedGamesRateLimited("暂无可用 Key，请稍后重试")
+                    state = status_keys(self)[index]
+                    resp = await client.get(url, params={**params, "key": self.steam_api_keys[index]})
+                if _status_limited(resp) or resp.status_code in (401, 403):
+                    cooldown = 300 if resp.status_code in (401, 403) else _status_backoff(resp, 60)
+                    state.cool(max(1, cooldown))
+                if _status_limited(resp):
                     raise OwnedGamesRateLimited("Steam 游戏库接口请求受限（HTTP 429）")
                 if resp.status_code >= 500:
                     raise RuntimeError(f"HTTP {resp.status_code}")

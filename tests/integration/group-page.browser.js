@@ -87,7 +87,7 @@ async function chrome(t, scenario = null) {
   const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true});
   const call = (method, params) => send(method, params, sessionId);
   const resources = new Map();
-  for (const name of ["index.html", "style.css", "group-draft.js", "app.js"]) {
+  for (const name of ["index.html", "style.css", "group-draft.js", "management.js", "app.js"]) {
     const mime = name.endsWith(".html") ? "text/html" : name.endsWith(".css") ? "text/css" : "text/javascript";
     resources.set(origin + "/" + name, [mime, fs.readFileSync(path.join(root, name))]);
   }

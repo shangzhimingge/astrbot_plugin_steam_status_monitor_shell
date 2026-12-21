@@ -95,3 +95,57 @@ def build_monitor_health(plugin, membership):
             report("left_group", group_id=gid)
 
     return {"group_count": len(sizes), "player_count": len(players), "issues": issues}
+
+
+def repair_plan(plugin, directory):
+    """Only unambiguous repairs. Never infer a primary or rebind another account."""
+    groups, routes, sessions, lines = {}, {}, {}, []
+    owners = set()
+    known = set(plugin.group_steam_ids)
+    for gid, ids in plugin.group_steam_ids.items():
+        owners.update(ids)
+        unique = list(dict.fromkeys(ids))
+        if unique != ids:
+            groups[gid] = unique
+            lines.append(f"群 {gid} 去除 {len(ids)-len(unique)} 条重复主监控")
+    for sid, targets in plugin.push_groups.items():
+        cleaned = []
+        for gid in dict.fromkeys(targets):
+            if sid not in owners or sid in plugin.group_steam_ids.get(gid, ()):
+                continue
+            cleaned.append(gid)
+            known.add(gid)
+        if targets != cleaned:
+            routes[sid] = cleaned
+            lines.append(f"{sid} 分发：{', '.join(targets)} → {', '.join(cleaned) or '无'}")
+    candidates = {}
+    for group in directory["joined_groups"]:
+        if not group["conflict"]:
+            candidates.setdefault(group["id"], []).append(group["session"])
+    if directory["available_count"] == directory["platform_count"]:
+        for gid in sorted(known):
+            matches = candidates.get(gid, [])
+            if not plugin.notify_sessions.get(gid) and len(matches) == 1 and bound_group_platform(matches[0], gid):
+                sessions[gid] = matches[0]
+                lines.append(f"群 {gid} 补齐唯一可用会话（平台 {matches[0].split(':')[0]}）")
+    return {"groups": groups, "routes": routes, "sessions": sessions}, lines
+
+
+def apply_repairs(plugin, plan):
+    from ...infrastructure.persistence.monitor_write import monitor_batch
+
+    with monitor_batch(plugin) as batch:
+        if plan["groups"]:
+            plugin.group_steam_ids.update(plan["groups"])
+            batch.save(plugin._save_group_steam_ids)
+        if plan["routes"]:
+            for sid, targets in plan["routes"].items():
+                if targets:
+                    plugin.push_groups[sid] = targets
+                else:
+                    plugin.push_groups.pop(sid, None)
+            batch.save(plugin._save_push_groups)
+        if plan["sessions"]:
+            plugin.notify_sessions.update(plan["sessions"])
+            batch.save(plugin._save_notify_session)
+            plugin.running_groups.update(plugin.monitor_admin.pollable_groups(plan["sessions"]))

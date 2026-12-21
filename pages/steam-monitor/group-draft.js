@@ -175,7 +175,7 @@ const GroupDraft = (() => {
       if (preview.keepOld === null) next.keepOld = null;
       if (!old || JSON.stringify(detail(sid, old)) !== JSON.stringify(preview)) changed = true;
     }
-    return changed ? {rows, history: [...state.history, state.rows]} : state;
+    return changed ? {rows, history: [...state.history.slice(-49), state.rows]} : state;
   }
 
   function undo(state) {

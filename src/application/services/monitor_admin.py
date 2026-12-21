@@ -295,13 +295,35 @@ class MonitorAdminService:
                 gid, sessions.get(gid), sizes.get(gid, 0) + 1, membership
             )]
             eligible[sid] = sorted(choices, key=lambda gid: gid not in running)
-        # Give players with fewer choices first pick, preserving route order on ties.
+        # Reserve explicit choices. Find shortest augmenting paths through
+        # automatic assignments only, preserving running/route order on ties.
+        assigned = {}
         for sid in sorted(eligible, key=lambda key: len(eligible[key])):
-            target = next((g for g in eligible[sid] if sizes.get(g, 0) < self.max_group_size), None)
-            if not target:
+            queue = [sid]
+            parents = {}
+            for player in queue:
+                for gid in eligible[player]:
+                    if gid in parents:
+                        continue
+                    parents[gid] = player
+                    occupants = assigned.setdefault(gid, [])
+                    if sizes.get(gid, 0) + len(occupants) < self.max_group_size:
+                        break
+                    queue.extend(occupants)
+                else:
+                    continue
+                while True:
+                    player = parents[gid]
+                    assigned[gid].append(player)
+                    previous = plan.get(player)
+                    plan[player] = gid
+                    if previous is None:
+                        break
+                    assigned[previous].remove(player)
+                    gid = previous
+                break
+            else:
                 raise ValueError(f"{sid} 没有可晋升的主监控群，请检查监控开关、群容量、会话及入群状态")
-            sizes[target] = sizes.get(target, 0) + 1
-            plan[sid] = target
         return plan
 
     @monitor_mutation
@@ -454,20 +476,17 @@ class MonitorAdminService:
                 continue
             if not target_session and target not in routes.get(sid, ()):
                 raise ValueError("请从机器人已加入的群列表选择目标群")
-            service = getattr(plugin, "_session_service", None)
-            if service and service.is_busy(old, sid):
-                raise ValueError(f"{sid} 正在更新游戏状态，请稍后重试")
             changes[sid] = old
         if not changes:
             return changes
         sessions = getattr(plugin, "notify_sessions", {})
         if target_session and sessions.get(target) not in (None, "", target_session):
             raise ValueError("目标群已绑定其他会话")
-        error = self._promotion_error(
-            target, target_session or sessions.get(target), len(self.groups.get(target, ())) + len(changes), membership
+        self.plan_successors(
+            dict.fromkeys(changes, target), {sid: [] for sid in changes},
+            {target: {"add_only": set(changes)}} if target_session else {},
+            {**sessions, target: target_session or sessions.get(target)}, membership=membership,
         )
-        if error:
-            raise ValueError(error)
         if keep_old:
             for gid in set(changes.values()):
                 session = sessions.get(gid)
@@ -537,6 +556,7 @@ class MonitorAdminService:
         plugin.running_groups.update(active)
 
     def _discard_player_runtime(self, steam_id):
+        self._batch.after_commit.append(partial(getattr(self._plugin, "_player_poll", {}).pop, steam_id, None))
         self._plugin.session_service.discard_player(steam_id)
         self._clear_runtime_state(steam_id)
         self._batch.after_commit.append(partial(self._forget_owned_games, steam_id))
@@ -829,6 +849,7 @@ class MonitorAdminService:
             str(sid) for ids in self.groups.values() for sid in ids
         }
         for sid in removed_sids - remaining_sids:
+            self._batch.after_commit.append(partial(getattr(plugin, "_player_poll", {}).pop, sid, None))
             getattr(plugin, "_presence_online_since", {}).pop(sid, None)
             getattr(plugin, "_presence_pending_offline", {}).pop(sid, None)
             getattr(plugin, "_presence_settled_offline_at", {}).pop(sid, None)
@@ -858,6 +879,7 @@ class MonitorAdminService:
         getattr(plugin, "group_monitor_enabled", {}).clear()
         getattr(plugin, "group_achievement_enabled", {}).clear()
         self._batch.save(plugin._save_group_switches)
+        self._batch.after_commit.append(getattr(plugin, "_player_poll", {}).clear)
         plugin.next_poll_time.clear()
         plugin.group_last_states.clear()
         plugin.group_last_quit_times.clear()

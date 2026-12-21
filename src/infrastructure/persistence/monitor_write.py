@@ -21,7 +21,7 @@ _RECOVERY = "监控关系保存失败，存在未恢复的批次。请检查目�
 _JOURNAL = ".monitor-rollback.json"
 NOTIFICATION_OVERRIDES_FILE = "notification_overrides.json"
 _FILES = {
-    NOTIFICATION_OVERRIDES_FILE,
+    NOTIFICATION_OVERRIDES_FILE, "rank_push_groups.json",
     "steam_groups.json", "push_groups.json", "notify_sessions.json",
     "group_switches.json", "bind_data.json", "playing_sessions.json",
     "presence_online_since.json", "presence_pending_offline.json", ".shell_mapping.json",
@@ -137,7 +137,7 @@ def save_monitor_json(plugin, name, value):
 # Keep references held by the poller and SessionService valid on rollback.
 _RUNTIME = (
     "push_groups", "notify_sessions", "running_groups", "group_monitor_enabled",
-    "notification_overrides",
+    "notification_overrides", "rank_push_groups", "rank_push_all",
     "group_achievement_enabled", "_bind_data", "_session_meta", "_platform_id",
     "_presence_online_since", "_presence_pending_offline", "_presence_settled_offline_at",
     "achievement_snapshots", "achievement_fail_count", "achievement_poll_tasks",
@@ -212,6 +212,18 @@ def monitor_batch(plugin):
     finally:
         del plugin._monitor_batch
     failed = False
+    try:
+        labels = {"steam_groups.json": "主群", "push_groups.json": "分发",
+                  "notify_sessions.json": "投递会话", "group_switches.json": "群开关",
+                  "bind_data.json": "玩家绑定", NOTIFICATION_OVERRIDES_FILE: "通知偏好",
+                  "rank_push_groups.json": "榜单订阅", ".shell_mapping.json": "映射"}
+        changes = [label for name, label in labels.items() if name in batch.files]
+        if changes:
+            from time import time
+            history = getattr(plugin, "_monitor_history", ())
+            plugin._monitor_history = [{"at": int(time()), "action": "、".join(changes)}, *history[:49]]
+    except Exception:
+        logger.warning("近期变更记录不可用，监控保存已完成")
     for callback in batch.after_commit:
         try:
             callback()

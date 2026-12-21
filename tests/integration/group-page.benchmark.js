@@ -72,6 +72,8 @@ async function sample(size) {
   await measure("open", () => navigateTo("groups"), () =>
     byId("joined-status")?.textContent.includes(matches(size)) &&
     byId("player-count").textContent.includes(matches(size)));
+  if (byId("monitor-players").childElementCount !== Math.min(size,150))
+    throw Error("Player DOM exceeds page budget");
   await measure("candidates", () => byId("check-players").click(), () =>
     byId("player-count").textContent.includes(selected) && !!byId("route-list").firstElementChild);
   await measure("groups", () => search("group-search", "Team000"), () =>
@@ -97,7 +99,7 @@ test("offline group list baseline", {timeout: 90000}, async t => {
   await call("Emulation.setDeviceMetricsOverride", {
     width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false,
   });
-  for (const size of [100, 300]) {
+  for (const size of [100, 300, 1000]) {
     const run = () => evaluate("(" + sample.toString() + ")(" + size + ")");
     await run(); // warm up each size separately
     const runs = [];
