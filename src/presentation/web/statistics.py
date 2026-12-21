@@ -43,27 +43,30 @@ def _build_display_names(plugin, view):
     return names
 
 
+def player_groups(view):
+    groups = {}
+    for gid, members in view.members.items():
+        for sid in members:
+            groups.setdefault(str(sid), []).append(gid)
+    return groups
+
+
 def build_dashboard_stats(plugin, today, last_update):
     view = MonitorGroups(plugin)
     bind_data = getattr(plugin, "_bind_data", {}) or {}
-    today_records = (getattr(plugin, "play_records", {}) or {}).get(today, {})
+    tomorrow = (datetime.fromisoformat(today) + timedelta(days=1)).date().isoformat()
+    today_records = report_totals(report_entries(plugin, today, tomorrow))
     display_names = _build_display_names(plugin, view)
-
     game_totals = {}
     player_totals = {}
-    for sid, sid_data in list(today_records.items()):
-        total = 0
-        for gid, game_info in list(sid_data.items()):
-            minutes = game_info.get("minutes", 0) if isinstance(game_info, dict) else 0
-            name = game_info.get("name", gid) if isinstance(game_info, dict) else str(gid)
+    for sid, record in today_records.items():
+        player_totals[sid] = record["minutes"]
+        for gid, game in record["games"].items():
             aggregate = game_totals.setdefault(
-                gid, {"name": name, "minutes": 0, "player_count": 0}
+                gid, {"name": game["name"], "minutes": 0, "player_count": 0}
             )
-            aggregate["minutes"] += minutes
+            aggregate["minutes"] += game["minutes"]
             aggregate["player_count"] += 1
-            total += minutes
-        if total > 0:
-            player_totals[str(sid)] = total
 
     top_games = sorted(
         list(game_totals.values()), key=lambda item: -item["minutes"]
@@ -76,6 +79,7 @@ def build_dashboard_stats(plugin, today, last_update):
         key=lambda item: -item["minutes"],
     )[:10]
 
+    memberships = player_groups(view)
     online_count = 0
     players = []
     for sid, state in view.states.items():
@@ -84,6 +88,7 @@ def build_dashboard_stats(plugin, today, last_update):
         players.append({
             "sid": sid,
             "name": display_names.get(sid, sid),
+            "group_ids": memberships.get(sid, []),
             "gameid": state.get("gameid", ""),
             "game": state.get("gameextrainfo", ""),
             "personastate": state.get("personastate", 0),
@@ -104,6 +109,7 @@ def build_dashboard_stats(plugin, today, last_update):
         ],
         "players": players,
         "last_update": last_update,
+        "key_count": len(getattr(plugin, "steam_api_keys", None) or []),
     }
 
 
@@ -145,67 +151,58 @@ def build_player_search_index(plugin):
     ]
 
 
-def _build_heatmap_contributions(plugin, start_key, end_key, allowed_sids):
-    """按玩家和日期聚合时长，同日优先采用精确会话以避免重复计数。"""
-
-    contributions = {}
-    session_days = set()
-    session_records = getattr(plugin, "session_records", {}) or {}
-    for raw_sid, sessions in list(session_records.items()):
+def report_entries(plugin, start_key, end_key, allowed_sids=None):
+    """Half-open report days. Prefer sessions per player/day, never per entire period."""
+    covered = set()
+    for raw_sid, sessions in list((getattr(plugin, "session_records", None) or {}).items()):
         sid = str(raw_sid)
-        if sid not in allowed_sids:
+        if allowed_sids is not None and sid not in allowed_sids:
             continue
         for session in list(sessions):
-            date_key = session.get("date", "")
-            if not start_key <= date_key <= end_key:
+            day = session.get("date") if isinstance(session, dict) else None
+            if not isinstance(day, str) or not start_key <= day < end_key:
                 continue
-            minutes = max(0.0, round_minutes(session.get("duration_min", 0)))
+            minutes = round_minutes(session.get("duration_min"))
             if minutes <= 0:
                 continue
-            player_day = contributions.setdefault(date_key, {}).setdefault(
-                sid, {"minutes": 0, "games": {}}
-            )
-            player_day["minutes"] += minutes
-            game_id = str(session.get("gameid", ""))
-            game_name = session.get("game_name", game_id or "未知游戏")
-            game = player_day["games"].setdefault(
-                game_id, {"gameid": game_id, "name": game_name, "minutes": 0}
-            )
-            game["minutes"] += minutes
-            session_days.add((date_key, sid))
+            covered.add((day, sid))
+            gid = str(session.get("gameid", ""))
+            yield day, sid, gid, session.get("game_name") or gid, minutes, session
 
-    play_records = getattr(plugin, "play_records", {}) or {}
-    for date_key, day_records in list(play_records.items()):
-        if not start_key <= date_key <= end_key:
+    for day, records in list((getattr(plugin, "play_records", None) or {}).items()):
+        if not isinstance(day, str) or not start_key <= day < end_key:
             continue
-        for raw_sid, games in list(day_records.items()):
+        for raw_sid, games in list(records.items()):
             sid = str(raw_sid)
-            if sid not in allowed_sids or (date_key, sid) in session_days:
+            if (allowed_sids is not None and sid not in allowed_sids) or (day, sid) in covered:
                 continue
-            player_day = contributions.setdefault(date_key, {}).setdefault(
-                sid, {"minutes": 0, "games": {}}
-            )
-            for raw_game_id, game_info in list(games.items()):
-                if not isinstance(game_info, dict):
+            for raw_gid, info in list(games.items()):
+                if not isinstance(info, dict):
                     continue
-                minutes = max(0, int(game_info.get("minutes", 0) or 0))
-                if minutes <= 0:
-                    continue
-                game_id = str(raw_game_id)
-                game_name = game_info.get("name", game_id)
-                player_day["minutes"] += minutes
-                game = player_day["games"].setdefault(
-                    game_id, {"gameid": game_id, "name": game_name, "minutes": 0}
-                )
-                game["minutes"] += minutes
-    return contributions
+                minutes = round_minutes(info.get("minutes"))
+                if minutes > 0:
+                    yield day, sid, str(raw_gid), info.get("name") or str(raw_gid), minutes, {}
+
+
+def report_totals(entries):
+    totals = {}
+    for _, sid, gid, name, minutes, _session in entries:
+        player = totals.setdefault(sid, {"minutes": 0, "games": {}})
+        player["minutes"] += minutes
+        game = player["games"].setdefault(gid, {"gameid": gid, "name": name, "minutes": 0})
+        game["minutes"] += minutes
+    return totals
+
+
+def _build_heatmap_contributions(plugin, start_key, end_key, allowed_sids):
+    days = {}
+    for entry in report_entries(plugin, start_key, end_key, allowed_sids):
+        days.setdefault(entry[0], []).append(entry)
+    return {day: report_totals(entries) for day, entries in days.items()}
 
 
 def build_heatmap_data(plugin, period, now, group_id=None):
-    end_date = now.replace(hour=4, minute=0, second=0, microsecond=0)
-    if end_date <= now:
-        end_date += timedelta(days=1)
-    start_date = end_date - timedelta(days=period)
+    start_date, end_date = build_report_window(now, period, 0)
     start_key = start_date.strftime("%Y-%m-%d")
     end_key = end_date.strftime("%Y-%m-%d")
 
@@ -220,7 +217,7 @@ def build_heatmap_data(plugin, period, now, group_id=None):
     daily_contributors = {}
 
     day = start_date
-    while day <= end_date:
+    while day < end_date:
         date_key = day.strftime("%Y-%m-%d")
         day_players = []
         for sid, contribution in contributions.get(date_key, {}).items():

@@ -40,12 +40,16 @@ from ...shared.utils.notify_session import accepts_binding, bound_group_platform
 from .group_names import promotion_membership
 from .statistics import (
     MAX_PROFILE_DAYS,
+    _session_interval,
     build_active_profile,
     build_dashboard_stats,
     build_groups,
     build_heatmap_data,
     build_player_search_index,
     build_report_window,
+    player_groups,
+    report_entries,
+    report_totals,
     round_minutes,
 )
 from astrbot.core.star.command_management import (
@@ -212,6 +216,38 @@ def _monitor_error(message, status_code=409):
     )
 
 
+def apply_key_edits(plugin, data):
+    """Resolve one-based slots against the same key pool shown to the operator."""
+    from ...plugin.shell_import import keys
+
+    if "key_edits" not in data:
+        return data
+    edits = data["key_edits"]
+    if ("steam_api_key" in data or not isinstance(edits, dict)
+            or set(edits) != {"revision", "slots", "add"}):
+        raise ValueError("请重新读取密钥列表")
+    revision = edits["revision"]
+    pool = list(getattr(plugin, "steam_api_keys", []))
+    if (not revision or revision != getattr(plugin, "_status_key_revision", None)
+            or pool != keys(plugin.config.get("steam_api_key"))):
+        raise ValueError("密钥列表已变化，请重新读取后核对编号")
+    slots, extra = edits["slots"], edits["add"]
+    if not isinstance(slots, dict) or not isinstance(extra, str):
+        raise ValueError("密钥修改格式错误")
+    indices = {str(i + 1): i for i in range(len(pool))}
+    for number, value in slots.items():
+        if number not in indices or (value is not None and (
+                not isinstance(value, str) or keys(value) != [value])):
+            raise ValueError("请核对编号，每项仅可替换一个密钥")
+        pool[indices[number]] = value
+    updated = [k for k in pool if k] + keys(extra)
+    if not updated or any(k.startswith("******") for k in updated):
+        raise ValueError("请保留至少一个有效的 Steam Key")
+    if len(set(updated)) != len(updated):
+        raise ValueError("密钥重复，请核对修改")
+    return {**{k: v for k, v in data.items() if k != "key_edits"}, "steam_api_key": updated}
+
+
 class WebAdminAPI:
     """Backend API registered into AstrBot's authenticated Dashboard."""
 
@@ -349,7 +385,7 @@ class WebAdminAPI:
     async def _api_dashboard_stats(self, request):
         p = self.plugin
         ranking = getattr(p, "ranking_service", None)
-        today = ranking.day_key(0) if ranking is not None else datetime.now().strftime("%Y-%m-%d")
+        today = ranking.day_key(0) if ranking is not None else build_report_window(datetime.now(), 1, 0)[0].date().isoformat()
         last_update = datetime.now().strftime("%Y-%m-%d %H:%M")
         return await self._cached_response(
             ("dashboard", today),
@@ -384,33 +420,12 @@ class WebAdminAPI:
         end_key = range_end.strftime("%Y-%m-%d")
         period_label = f"最近{days}天" if days > 1 else ("今天" if offset == 0 else "昨天")
 
-        play_records = getattr(p, "play_records", {}) or {}
-        player_agg = {}
-
-        for date_key, date_data in play_records.items():
-            if date_key < start_key or date_key >= end_key:
-                continue
-            for sid, games in date_data.items():
-                if sid not in player_agg:
-                    player_agg[sid] = {"sid": sid, "name": _get_player_display_name(p, sid), "total_minutes": 0, "games": []}
-                game_map = {}
-                for gid, ginfo in games.items():
-                    mins = ginfo.get("minutes", 0) if isinstance(ginfo, dict) else 0
-                    if mins <= 0:
-                        continue
-                    gname = ginfo.get("name", str(gid)) if isinstance(ginfo, dict) else str(gid)
-                    if gid in game_map:
-                        game_map[gid]["mins"] += mins
-                    else:
-                        game_map[gid] = {"gid": gid, "name": gname, "mins": mins}
-                    player_agg[sid]["total_minutes"] += mins
-                for gid_data in game_map.values():
-                    existing = next((g for g in player_agg[sid]["games"] if g.get("gameid") == gid_data["gid"]), None)
-                    if existing:
-                        existing["minutes"] += gid_data["mins"]
-                    else:
-                        player_agg[sid]["games"].append({"gameid": gid_data["gid"], "name": gid_data["name"], "minutes": gid_data["mins"]})
-
+        totals = report_totals(report_entries(p, start_key, end_key))
+        player_agg = {
+            sid: {"sid": sid, "name": _get_player_display_name(p, sid),
+                  "total_minutes": row["minutes"], "games": list(row["games"].values())}
+            for sid, row in totals.items()
+        }
         rank_data = sorted(
             (item for item in player_agg.values() if item["total_minutes"] > 0),
             key=lambda x: -x["total_minutes"],
@@ -485,80 +500,47 @@ class WebAdminAPI:
         start_key = range_start.strftime("%Y-%m-%d")
         end_key = range_end.strftime("%Y-%m-%d")
 
-        players = []
-        player_map = {}  # {sid: player_dict}
+        player_map = {}
+        offsets = {}
+        for day, sid, gid, name, minutes, session in report_entries(p, start_key, end_key):
+            interval = _session_interval(session)
+            estimated = interval is None
+            if interval:
+                start, end = interval
+            else:
+                # Daily totals contain no exact clock time. Never present this as a real session.
+                key = (day, sid)
+                if key not in offsets:
+                    offsets[key] = (datetime.fromisoformat(day) + timedelta(hours=4)).timestamp()
+                start = offsets[key]
+                end = offsets[key] = start + minutes * 60
+            if sid not in player_map:
+                player_map[sid] = {"sid": sid, "name": _get_player_display_name(p, sid), "sessions": []}
+            player_map[sid]["sessions"].append({
+                "gameid": gid, "game_name": name, "start": start, "end": end,
+                "duration_min": minutes, "estimated": estimated,
+            })
+        players = sorted(player_map.values(), key=lambda row: (-sum(
+            item["duration_min"] for item in row["sessions"]), row["sid"]))
 
-        # 1) 优先使用 session_records（有真实 start/end 时间戳）
-        session_records = getattr(p, "session_records", {}) or {}
-        for sid, sessions in session_records.items():
-            sid_sessions = []
-            for s in sessions:
-                s_date = s.get("date", "")
-                if not s_date or s_date < start_key or s_date >= end_key:
-                    continue
-                s_start = s.get("start_time", 0)
-                s_end = s.get("end_time", 0)
-                if not s_start or not s_end:
-                    continue
-                sid_sessions.append({
-                    "gameid": s.get("gameid", ""),
-                    "game_name": s.get("game_name", "Unknown"),
-                    "start": s_start,
-                    "end": s_end,
-                    "duration_min": round_minutes(s.get("duration_min", 0)),
-                })
-            if sid_sessions:
-                player_map[sid] = {"sid": sid, "name": _get_player_display_name(p, sid), "sessions": sid_sessions}
-                players.append(player_map[sid])
+        memberships = player_groups(MonitorGroups(p))
+        for player in players:
+            player["group_ids"] = memberships.get(player["sid"], [])
 
-        # 2) 补充 play_records（没有 session_records 时，按实际分钟数构造 1:1 时间片）
-        play_records = getattr(p, "play_records", {}) or {}
-        for date_key, date_data in play_records.items():
-            if date_key < start_key or date_key >= end_key:
-                continue
-            for sid, games in date_data.items():
-                if sid in player_map:  # session_records 已覆盖此玩家，跳过 play_records 合成
-                    continue
-                day_start_ts = int(datetime.strptime(date_key, "%Y-%m-%d").timestamp()) + 4 * 3600
-                offset_ts = day_start_ts
-                for gid, ginfo in games.items():
-                    mins = ginfo.get("minutes", 0) if isinstance(ginfo, dict) else 0
-                    if mins <= 0:
-                        continue
-                    gname = ginfo.get("name", str(gid)) if isinstance(ginfo, dict) else str(gid)
-                    if sid not in player_map:
-                        player_map[sid] = {"sid": sid, "name": _get_player_display_name(p, sid), "sessions": []}
-                        players.append(player_map[sid])
-                    # 关键修复：每分钟映射为 60 秒（1:1），不按 24h 比例
-                    span = min(mins * 60, 24 * 3600)
-                    player_map[sid]["sessions"].append({
-                        "gameid": str(gid),
-                        "game_name": gname,
-                        "start": offset_ts,
-                        "end": min(offset_ts + span, day_start_ts + 24 * 3600),
-                        "duration_min": round_minutes(mins),
-                    })
-                    offset_ts += span
-
-        # 构建 game_details（饼图 tooltip 使用：每款游戏的 Top5 玩家）
+        # Aggregate by SteamID rather than the non-unique display name.
         game_details = {}
         for pl in players:
-            for s in pl.get("sessions", []):
-                gid = s.get("gameid", "")
+            for item in pl["sessions"]:
+                gid = item["gameid"]
                 if not gid:
                     continue
-                if gid not in game_details:
-                    game_details[gid] = {"name": s.get("game_name", gid), "players": []}
-                existing = next((p for p in game_details[gid]["players"] if p["name"] == pl["name"]), None)
-                if existing:
-                    existing["minutes"] += s.get("duration_min", 0)
-                else:
-                    game_details[gid]["players"].append({"name": pl["name"], "minutes": s.get("duration_min", 0)})
+                info = game_details.setdefault(gid, {"name": item["game_name"], "players": {}})
+                row = info["players"].setdefault(pl["sid"], {"name": pl["name"], "minutes": 0})
+                row["minutes"] += item["duration_min"]
 
         # 取每款游戏 Top5
         for gid, info in game_details.items():
-            info["players"].sort(key=lambda x: -x["minutes"])
-            info["players"] = info["players"][:5]
+            info["players"] = sorted(info["players"].values(), key=lambda x: -x["minutes"])[:5]
             for player in info["players"]:
                 player["minutes"] = round_minutes(player["minutes"])
 
@@ -644,70 +626,23 @@ class WebAdminAPI:
         except (ValueError, TypeError):
             period = 30
 
-        end_date = datetime.now().replace(hour=4, minute=0, second=0, microsecond=0)
-        if end_date <= datetime.now():
-            end_date += timedelta(days=1)
-        start_date = end_date - timedelta(days=period)
-
-        session_records = getattr(p, "session_records", {}) or {}
-        player_sessions = session_records.get(steamid, [])
-
-        heatmap_daily = {}
+        period = max(1, min(period, 366))
+        start, end = build_report_window(datetime.now(), period, 0)
+        entries = list(report_entries(p, start.date().isoformat(), end.date().isoformat(), {steamid}))
+        totals = report_totals(entries).get(steamid, {"minutes": 0, "games": {}})
+        total_minutes = totals["minutes"]
+        game_totals = totals["games"]
+        heatmap_daily = {(start + timedelta(days=i)).date().isoformat(): 0 for i in range(period)}
         heatmap_hourly = {}
-        game_totals = {}
-        total_minutes = 0
         days_played = set()
-
-        # 1) 从 session_records 统计
-        for s in player_sessions:
-            s_date = s.get("date", "")
-            if not s_date:
-                continue
-            try:
-                s_dt = datetime.strptime(s_date, "%Y-%m-%d")
-            except ValueError:
-                continue
-            if s_dt < start_date or s_dt > end_date:
-                continue
-            mins = s.get("duration_min", 0)
-            heatmap_daily[s_date] = heatmap_daily.get(s_date, 0) + mins
-            total_minutes += mins
-            days_played.add(s_date)
-
-            s_start = s.get("start_time", 0)
-            if s_start:
-                hour = datetime.fromtimestamp(s_start).hour
-                heatmap_hourly.setdefault(s_date, {})
-                heatmap_hourly[s_date][str(hour)] = heatmap_hourly[s_date].get(str(hour), 0) + mins
-
-            gid = s.get("gameid", "")
-            gname = s.get("game_name", "Unknown")
-            game_totals.setdefault(gid, {"gameid": gid, "name": gname, "minutes": 0})
-            game_totals[gid]["minutes"] += mins
-
-        # 2) 从 play_records 补充
-        play_records = getattr(p, "play_records", {}) or {}
-        day = start_date
-        while day <= end_date:
-            date_key = day.strftime("%Y-%m-%d")
-            day_data = (play_records.get(date_key, {}) or {}).get(steamid, {})
-            if day_data:
-                day_minutes = 0
-                for gid, ginfo in day_data.items():
-                    mins = ginfo.get("minutes", 0) if isinstance(ginfo, dict) else 0
-                    if mins <= 0:
-                        continue
-                    gname = ginfo.get("name", str(gid)) if isinstance(ginfo, dict) else str(gid)
-                    day_minutes += mins
-                    total_minutes += mins
-                    heatmap_daily[date_key] = heatmap_daily.get(date_key, 0) + mins
-                    days_played.add(date_key)
-                    game_totals.setdefault(gid, {"gameid": gid, "name": gname, "minutes": 0})
-                    game_totals[gid]["minutes"] += mins
-            else:
-                # 填充空白日期（用户独热力图也要显示完整日历）
-                heatmap_daily.setdefault(date_key, 0)
-            day += timedelta(days=1)
+        for day, _, _, _, minutes, session in entries:
+            heatmap_daily[day] += minutes
+            days_played.add(day)
+            interval = _session_interval(session)
+            if interval:
+                hour = str(datetime.fromtimestamp(interval[0]).hour)
+                hours = heatmap_hourly.setdefault(day, {})
+                hours[hour] = hours.get(hour, 0) + minutes
 
         name = _get_player_display_name(p, steamid)
         avg_daily = round(total_minutes / max(period, 1), 1)
@@ -1733,7 +1668,7 @@ class WebAdminAPI:
                 except ValueError as exc:
                     return error_response(f"第{index}行：{exc}", status_code=400)
         try:
-            publish_patch(p, validated_patch(data))
+            publish_patch(p, validated_patch(apply_key_edits(p, data)))
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
         except ConfigSaveError as exc:
@@ -1851,39 +1786,16 @@ class WebAdminAPI:
         current_game = state.get("gameextrainfo", "")
         personastate = state.get("personastate", 0)
 
-        # 累计统计（session_records + play_records）
-        total_minutes = 0
-        total_sessions = 0
-        session_records = getattr(p, "session_records", {}) or {}
-        for s in session_records.get(steamid, []):
-            total_minutes += s.get("duration_min", 0)
-            total_sessions += 1
-        # 补充 play_records 的分钟数（session_records 没有精确 session 时）
-        play_records = getattr(p, "play_records", {}) or {}
-        for date_str, sid_data in play_records.items():
-            gdata = sid_data.get(steamid, {})
-            if gdata:
-                for gid, ginfo in gdata.items():
-                    mins = ginfo.get("minutes", 0) if isinstance(ginfo, dict) else 0
-                    # 避免重复（session_records 已经包含精确数据时）
-                    has_in_session = any(
-                        s.get("gameid") == str(gid) and s.get("date") == date_str
-                        for s in session_records.get(steamid, [])
-                    )
-                    if not has_in_session:
-                        total_minutes += mins
-
-        # 今天游戏
         ranking = getattr(p, "ranking_service", None)
-        today = ranking.day_key(0) if ranking is not None else datetime.now().strftime("%Y-%m-%d")
-        play_records = getattr(p, "play_records", {}) or {}
-        today_games = []
-        today_data = play_records.get(today, {}).get(steamid, {})
-        for gid, ginfo in today_data.items():
-                    today_games.append({
-                        "name": ginfo.get("name", str(gid)) if isinstance(ginfo, dict) else str(gid),
-                        "minutes": round_minutes(ginfo.get("minutes", 0)) if isinstance(ginfo, dict) else 0,
-                    })
+        today = ranking.day_key(0) if ranking is not None else build_report_window(datetime.now(), 1, 0)[0].date().isoformat()
+        entries = list(report_entries(p, "0001-01-01", "9999-12-31", {steamid}))
+        total_minutes = sum(row[4] for row in entries)
+        total_sessions = sum(bool(row[5]) for row in entries)
+        today_data = report_totals(row for row in entries if row[0] == today)
+        today_games = [
+            {"name": game["name"], "minutes": round_minutes(game["minutes"])}
+            for game in today_data.get(steamid, {}).get("games", {}).values()
+        ]
 
         # Steam 个人资料链接 (通过 SteamID)
         sid_num = int(steamid) if steamid.isdigit() else None

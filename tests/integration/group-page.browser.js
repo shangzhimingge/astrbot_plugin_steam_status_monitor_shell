@@ -145,6 +145,7 @@ function mockBridge(x, y, scenario) {
       f.reads.push(key);
       if (api?.list && key === "groups/backups") return api.list();
       if (api?.preferences && key === "groups/notifications") return api.preferences(params.group_id);
+      if (key === "test/steam/keys") return {revision:"local",keys:[]};
       if (key === "groups") return structuredClone(f.compact || {groups});
       if (key === "groups/health") {
         if (f.healthError) throw new Error("fixture-internal-error");
@@ -422,7 +423,9 @@ if (require.main === module) test("offline group management in Chrome", {timeout
   assert.equal(await get("#quick-ids","value"),x);
   assert.ok(await get('#joined-groups input[value$="_D"]',"checked"));
   await input("#quick-ids","");
+  await ev("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))");
   await click("#clear-groups");
+  assert.equal(await get("#selected-groups","childElementCount"),0);
   await input("#group-sort","active");
   await count(0);
   await call("Emulation.clearDeviceMetricsOverride");
@@ -1000,4 +1003,101 @@ if (require.main === module) test("offline notification preferences in Chrome", 
   await count(0);
   await redacted();
   t.diagnostic("Reload restores group B and its routed player override, not group A; zero POST");
+});
+
+
+if (require.main === module) test("eight page navigation, request ownership, drafts and offline charts", async t => {
+  const {call, evaluate: ev, wait, errors} = await chrome(t);
+  const defaults = Object.fromEntries(Object.entries(require("../../_conf_schema.json"))
+    .map(([key, spec]) => [key, spec.default]));
+  function install(settings) {
+    const sid = "76561198000000001";
+    const player = {sid, name:"玩家甲", personastate:1, total_minutes:10, group_ids:["A"]};
+    const original = bridge.apiGet;
+    window.echarts = undefined; // CDN unavailable, keep reports usable
+    window.requests = [];
+    bridge.apiGet = async (key, params) => {
+      requests.push([key,params]);
+      if (fixture.holdRead === key) {
+        fixture.holdRead = null;
+        await new Promise(resolve => {fixture.finishRead = resolve});
+      }
+      switch(key) {
+        case "dashboard/stats":
+          return {total_groups:3,total_players:2,today_active_players:1,total_bindings:0,
+            online_players:1,players:[player,{sid:"76561198000000002",name:"玩家乙",personastate:0}]};
+        case "gantt/data":
+          return {players:[{...player,sessions:[{start:10,end:610,gameid:"42",game_name:"Game"+params.days,
+            duration_min:10,estimated:true}]}]};
+        case "heatmap/data":
+          return {groups:[{id:"A",player_count:2}],selected_group:params.group_id,
+            players:[player],heatmap_data:{"2026-12-20":10}};
+        case "heatmap/player/"+sid:
+          return {name:player.name,total_minutes:10,heatmap_daily:{"2026-12-20":10},top_games:[]};
+        case "push/settings":
+          return {rank_push_hour:8,rank_push_minute:30,rank_push_all:false,
+            all_groups:["G10","G2","G1"],rank_push_groups:["G2"],orphan_groups:[]};
+        case "qq-official/settings":
+          return {qq_menu_enabled:false,qq_menu_commands:[{command:"/steam help",description:"帮助"}]};
+        case "settings": return settings;
+        case "poll/diagnostics": return {in_progress:false,last:null,next_poll_at:null,wait_seconds:0};
+        case "test/steam/keys": return {revision:"a".repeat(24),keys:[],probe_enabled:false,probe_busy:false};
+        default: return original(key,params);
+      }
+    };
+    window.q = selector => document.querySelector(selector);
+  }
+  await ev("("+install+")("+JSON.stringify(defaults)+")");
+  const nav = page => ev(`navigateTo('${page}')`);
+  for (const width of [375,1024,1440]) {
+    await call("Emulation.setDeviceMetricsOverride",{width,height:850,deviceScaleFactor:1,mobile:width<500});
+    for (const page of ["groups","push","qqofficial","settings","test","dashboard","gantt","heatmap"]) {
+      await nav(page);
+      assert.equal(await ev("q('h2')?.innerText"),await ev("q('.nav-item.active span:last-child').textContent"),page);
+      assert.equal(await ev("q('#content').scrollWidth-q('#content').clientWidth"),0, page+" "+width);
+    }
+  }
+  await ev("fixture.holdRead='settings';window.late=navigateTo('settings');void 0");
+  await nav("groups");
+  await ev("fixture.finishRead();late");
+  assert.equal(await ev("q('h2').innerText"),"群聊管理");
+  await wait("!!q('#joined-groups input')");
+  await ev("q('#joined-groups input').click();q('#all-scope').click()");
+  assert.equal(await ev("q('#monitor-scope').textContent"),"全部监控玩家");
+  assert.equal(await ev("q('#joined-groups input').checked"),true);
+  await nav("dashboard");
+  assert.match(await ev("q('#content').innerText"),/在线 1 人/);
+  await ev("fixture.holdRead='dashboard/rank-image';window.late=loadDashboardCharts();q('[data-p=today]').click()");
+  await wait("q('#chart-top-games').innerText.includes('Game1')");
+  await ev("fixture.finishRead();late");
+  assert.equal(await ev("q('#chart-top-games').innerText.includes('Game7')"),false);
+  await ev("q('.dash-pcard').click()");
+  await wait("!!q('#heatmap-player-cal')");
+  await ev("q('#content button').click()");
+  await wait("!!q('#dash-tabs .active')");
+  assert.equal(await ev("q('#dash-tabs .active').dataset.p"),"today");
+  await ev("navigateTo('heatmap',{period:30,group:'A'})");
+  await ev("q('#heatmap-players button').click()");
+  await wait("!!q('#heatmap-player-cal')");
+  assert.equal(await ev("requests.filter(([k])=>k.startsWith('heatmap/player/')).at(-1)[1].period"),"30");
+  await nav("gantt");
+  assert.match(await ev("q('#gantt-chart').textContent"),/估算/);
+  for (const [page,id] of [["settings","cfg-max_group_size"],["push","push-hour"],["qqofficial","qq-appid"]]) {
+    await nav(page);
+    await ev(`q('#${id}').value='16';window.leave=navigateTo('dashboard');void 0`);
+    assert.equal(await ev("!!q('#page-dialog.show')"),true);
+    await ev("resolvePageDialog(false);leave");
+    assert.equal(await ev(`q('#${id}').value`),"16");
+    await ev("window.leave=navigateTo('dashboard');resolvePageDialog(true);leave");
+  }
+  await nav("push");
+  assert.match(await ev("q('#push-group-list').innerText"),/G1[^0].*G2.*G10/s);
+  await ev("q('#push-group-list input').click();window.leave=navigateTo('settings');void 0");
+  assert.equal(await ev("!!q('#page-dialog.show')"),true);
+  await ev("resolvePageDialog(true);leave");
+  assert.equal(await ev("fixture.posts.length"),0);
+  assert.equal(await ev("new Set(SO).size"),51);
+  assert.equal(await ev("document.querySelectorAll('[data-parts=smart_poll_intervals]').length"),6);
+  assert.equal(await ev("document.querySelectorAll('[data-parts=notify_quiet_hours]').length"),2);
+  assert.deepEqual(errors,[]);
 });

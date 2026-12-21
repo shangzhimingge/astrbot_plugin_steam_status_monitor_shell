@@ -23,13 +23,36 @@ const API = {
     return bridge.apiPost(endpoint, data || {});
   },
 };
-document.querySelectorAll(".nav-item").forEach(it=>{it.addEventListener("click",()=>{const p=it.dataset.page;if(p)navigateTo(p)})});
+document.querySelectorAll(".nav-item").forEach(item=>{
+  item.addEventListener("click",()=>navigateTo(item.dataset.page));
+  item.addEventListener("keydown",event=>{
+    if(event.key==="Enter"||event.key===" "){event.preventDefault();item.click()}
+  });
+});
 
+// A response belongs to a specific visit, not just a route (A → B → A).
+let viewVersion=0,formBusy=false,formChanged=()=>false;
+function watchForm(selector,extra=()=>null){
+  const snapshot=()=>JSON.stringify([Array.from(document.querySelectorAll(selector),el=>
+    el.type==="checkbox"?el.checked:el.value),extra()]);
+  const saved=snapshot();
+  formChanged=()=>saved!==snapshot();
+}
+async function saveForm(action){
+  if(formBusy||pageDialogResolve)return;
+  const root=document.getElementById("content");
+  formBusy=true;
+  root.inert=true;
+  try{await action()}
+  catch(error){toast(error.message||"保存失败，请核对后重试","error")}
+  finally{formBusy=false;root.inert=false}
+}
 async function navigateTo(page,params){
-  if(groupCommit.busy||pageDialogResolve){
+  if(groupCommit.busy||pageDialogResolve||formBusy){
     toast("请先完成当前操作。","error");
     return;
   }
+  if(formChanged()&&!await pageConfirm("有尚未保存的修改。确认放弃并离开？取消可继续编辑。"))return;
   const panel=document.getElementById("monitored-panel");
   if(panel){
     if(document.querySelector("#content .modal-overlay.show")){
@@ -45,12 +68,17 @@ async function navigateTo(page,params){
       pendingInput=input;
     }
   }
+  const visit=++viewVersion;
+  avatarObserver?.disconnect();
+  formChanged=()=>false;
+  document.querySelectorAll("#content [_echarts_instance_]").forEach(el=>disposeChart(el.id));
   const t=document.getElementById("hplayer-tooltip");if(t)t.style.display="none"
   document.querySelectorAll(".nav-item").forEach(i=>i.classList.toggle("active",i.dataset.page===page));
   const c=document.getElementById("content");
+  c.scrollTop=0;
   c.innerHTML='<div class="page-loading"><span class="mdi mdi-loading mdi-spin"></span><p>加载中...</p></div>';
-  try{const pages={dashboard:renderDashboard,gantt:renderGantt,heatmap:()=>renderHeatmap(params),groups:renderGroups,push:renderPush,qqofficial:renderQQOfficial,settings:renderSettings,test:renderTest};await(pages[page]||renderDashboard)()}
-  catch(e){c.innerHTML=`<div class="empty-state"><span class="mdi mdi-alert-circle"></span><p>加载失败: ${escapeHtml(e.message)}</p><button class="btn btn-primary mt-8" onclick="navigateTo(${jsArg(page)})">重试</button></div>`}
+  try{const pages={dashboard:renderDashboard,gantt:renderGantt,heatmap:()=>renderHeatmap(params),groups:renderGroups,push:renderPush,qqofficial:renderQQOfficial,settings:renderSettings,test:renderTest};await(pages[page]||renderDashboard)();if(visit===viewVersion&&params?.scroll)c.scrollTop=params.scroll}
+  catch(e){if(visit!==viewVersion)return;c.innerHTML=`<div class="empty-state"><span class="mdi mdi-alert-circle"></span><p>加载失败: ${escapeHtml(e.message)}</p><button class="btn btn-primary mt-8" onclick="navigateTo(${jsArg(page)})">重试</button></div>`}
 }
 
 function toast(msg,t){const e=document.createElement("div");e.className=`toast toast-${t||"success"}`;e.textContent=msg;document.body.appendChild(e);setTimeout(()=>e.remove(),3000)}
@@ -81,8 +109,12 @@ window.resolvePageDialog=confirmed=>{
   resolve(confirmed?(pageDialogMode==="prompt"?input.value.trim():true):(pageDialogMode==="prompt"?null:false))
 };
 function steamTheme(){return{backgroundColor:"transparent",textStyle:{color:"#e1e8ed"},legend:{textStyle:{color:"#aeb9c2"}},tooltip:{backgroundColor:"#2a475e",borderColor:"#355066",textStyle:{color:"#e1e8ed"}}}}
-function disposeChart(id){const el=document.getElementById(id);if(el){const inst=echarts.getInstanceByDom(el);if(inst)inst.dispose()}}
-function initChart(id){disposeChart(id);const el=document.getElementById(id);return el?echarts.init(el):null}
+function disposeChart(id){const el=document.getElementById(id);if(el&&typeof echarts!=="undefined"){const inst=echarts.getInstanceByDom(el);if(inst)inst.dispose()}}
+function initChart(id){disposeChart(id);const el=document.getElementById(id);if(!el)return null;
+  if(typeof echarts!=="undefined")return echarts.init(el);
+  el.textContent="图表组件未加载，以下为数据摘要。";
+  el.classList.add("report-fallback");
+  return null}
 const coverCache=new Map();
 async function loadCover(gameid){
   if(!gameid)return"";
@@ -100,68 +132,146 @@ async function loadCover(gameid){
 
 // ====== Dashboard ======
 let dashPeriod="week";
+const dashFilters={search:"",group:"",status:""};
 async function renderDashboard(){
+  const visit=viewVersion;
   const data=await API.get("/api/dashboard/stats");
+  if(visit!==viewVersion)return;
   const c=document.getElementById("content");
   c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">仪表盘</h2>
-    <div class="tab-bar" id="dash-tabs">
-      <button class="tab-btn" data-p="today">今天</button><button class="tab-btn" data-p="yesterday">昨天</button>
-      <button class="tab-btn active" data-p="week">一周</button><button class="tab-btn" data-p="month">一个月</button>
-    </div></div>
+    <div class="relation-tools">
+      <button class="btn btn-primary" onclick="navigateTo('groups')">添加监控</button>
+      <button class="btn" onclick="navigateTo('test')">运行诊断</button></div></div>
+    ${data.key_count===0?`<div class="card mb-20">首次使用？先 <button class="btn" onclick="navigateTo('settings')">配置 Steam Key</button>，再选择群聊添加玩家。</div>`:""}
+    <p class="form-help mb-12">当前监控 · 今日按服务器 04:00 换日 · 读取于 ${escapeHtml(data.last_update||"刚刚")}</p>
     <div class="stats-grid">
       <div class="stat-card"><div class="stat-value">${data.total_groups}</div><div class="stat-label">监控群聊</div></div>
       <div class="stat-card"><div class="stat-value">${data.total_players}</div><div class="stat-label">监控玩家</div></div>
       <div class="stat-card"><div class="stat-value">${data.today_active_players}</div><div class="stat-label">今日活跃</div></div>
       <div class="stat-card"><div class="stat-value">${data.total_bindings}</div><div class="stat-label">账号绑定</div></div>
     </div>
+    <div class="flex-between mb-12"><h3>游玩排行</h3>
+    <div class="tab-bar" id="dash-tabs">
+      <button class="tab-btn" data-p="today">今天</button><button class="tab-btn" data-p="yesterday">昨天</button>
+      <button class="tab-btn" data-p="week">近7天</button><button class="tab-btn" data-p="month">近30天</button>
+    </div></div>
     <div class="charts-row">
-      <div class="card"><div class="card-title">玩家排行</div><div class="rank-img-wrapper"><img id="rank-image" style="max-width:100%;border-radius:var(--border-radius-lg)" onclick="document.getElementById('img-overlay').classList.add('show');document.getElementById('overlay-img').src=this.src"></div></div>
+      <div class="card"><div class="card-title">玩家排行</div><div id="rank-summary"></div><div class="rank-img-wrapper"><img alt="玩家游玩时长排行" id="rank-image" style="max-width:100%;border-radius:var(--border-radius-lg)" onclick="document.getElementById('img-overlay').classList.add('show');document.getElementById('overlay-img').src=this.src"></div></div>
       <div class="card"><div class="card-title">热门游戏</div><div id="chart-top-games" class="chart-box" style="height:480px"></div></div>
     </div>
-    <div class="card"><div class="card-title">在线玩家 (${data.players?.length||0}人)</div><div id="dash-player-cards" class="flex flex-wrap gap-8"></div></div>`;
-  renderDashPlayerCards(data.players||[]);
-  document.querySelectorAll("#dash-tabs .tab-btn").forEach(btn=>{btn.addEventListener("click",async()=>{document.querySelectorAll("#dash-tabs .tab-btn").forEach(b=>b.classList.remove("active"));btn.classList.add("active");dashPeriod=btn.dataset.p;await loadDashboardCharts()})});
+    <div class="card"><div class="card-title">玩家状态 · 在线 ${data.online_players??0} 人</div>
+      <div class="relation-tools mb-12">${playerFilters("dash")}
+        <select id="dash-status" class="form-input" aria-label="在线状态"><option value="">全部状态</option><option value="0">游戏中</option><option value="1">在线空闲</option><option value="2">离线</option></select>
+      </div><p class="form-help">选择玩家查看个人活跃日历</p>${listPager("dash")}<div id="dash-player-cards" class="flex flex-wrap gap-8"></div></div>`;
+  const players=data.players||[],status=p=>p.gameid?0:p.personastate>0?1:2;
+  const field=document.getElementById("dash-status");
+  const pager=listWindow(id=>document.getElementById(id),"dash",document.getElementById("dash-player-cards"),show,24);
+  function show(){
+    for(const key of Object.keys(dashFilters))dashFilters[key]=document.getElementById("dash-"+key).value;
+    renderDashPlayerCards(pager.rows(filterPlayers("dash",players)
+      .filter(p=>!field.value||String(status(p))===field.value)
+      .sort((a,b)=>status(a)-status(b)||comparePlayer(a,b))));
+  }
+  bindPlayerFilters("dash",players,()=>{pager.reset();show()});
+  for(const [key,value] of Object.entries(dashFilters)){
+    const input=document.getElementById("dash-"+key);
+    input.value=value;
+    if(!input.value)input.value="";
+  }
+  show();
+  document.querySelectorAll("#dash-tabs .tab-btn").forEach(btn=>{btn.classList.toggle("active",btn.dataset.p===dashPeriod);btn.addEventListener("click",async()=>{document.querySelectorAll("#dash-tabs .tab-btn").forEach(b=>b.classList.remove("active"));btn.classList.add("active");dashPeriod=btn.dataset.p;await loadDashboardCharts()})});
   await loadDashboardCharts();
 }
 
+function playerFilters(prefix){
+  return `<input class="form-input" type="search" id="${prefix}-search" placeholder="昵称或 SteamID" aria-label="搜索玩家">
+    <select class="form-input" id="${prefix}-group" aria-label="按群筛选"><option value="">全部群聊</option></select>`;
+}
+function comparePlayer(a,b){
+  return groupCollator.compare(a.name,b.name)||groupCollator.compare(a.sid,b.sid);
+}
+function filterPlayers(prefix,players){
+  const q=document.getElementById(prefix+"-search").value.trim().toLowerCase();
+  const group=document.getElementById(prefix+"-group").value;
+  return players.filter(p=>(!q||`${p.name} ${p.sid}`.toLowerCase().includes(q))&&(!group||p.group_ids?.includes(group)));
+}
+function bindPlayerFilters(prefix,players,onChange){
+  const group=document.getElementById(prefix+"-group");
+  const ids=[...new Set(players.flatMap(p=>p.group_ids||[]))].sort(groupCollator.compare);
+  const previous=group.value;
+  group.innerHTML='<option value="">全部群聊</option>'+ids.map(id=>`<option value="${escapeAttr(id)}">群 ${escapeHtml(id)}</option>`).join("");
+  group.value=ids.includes(previous)?previous:"";
+  group.onchange=onChange;
+  document.getElementById(prefix+"-search").oninput=onChange;
+  document.getElementById(prefix+(prefix==="dash"?"-status":"-order")).onchange=onChange;
+  if(ids.length)labelGroups(group);
+}
+async function labelGroups(select){
+  const options=Array.from(select.options||[]);
+  try{
+    const {group_names:names}=await API.get("/api/groups/names");
+    for(const option of options){
+      if(option.isConnected&&option.value&&names?.[option.value])option.textContent=names[option.value]+" · "+option.textContent;
+    }
+  }catch{/* 群号仍可用于选择 */}
+}
+function reportText(id,rows){
+  const el=document.getElementById(id);
+  el.classList.add("report-fallback");
+  el.textContent=rows.join("\n")||"所选时段暂无记录";
+}
 function renderDashPlayerCards(players){
   const container=document.getElementById("dash-player-cards");if(!container)return;
   if(!players.length){container.innerHTML='<span style="color:var(--text-muted)">暂无玩家</span>';return}
-  players.sort((a,b)=>{const sA=a.gameid?0:a.personastate>0?1:5;const sB=b.gameid?0:b.personastate>0?1:5;return sA-sB});
   container.innerHTML=players.map(p=>{
     const playing=!!p.gameid;const online=p.personastate>0;
     const border=playing?"var(--accent-green)":online?"var(--accent)":"var(--border-color)";
     const stxt=playing?`🎮 ${escapeHtml(p.game||"游戏中")}`:online?"● 在线":"○ 离线";
     const sc=playing?"var(--accent-green)":online?"var(--accent)":"var(--text-muted)";
-    return `<div class="dash-pcard" data-sid="${escapeAttr(p.sid)}" style="border-color:${border}" onclick="navigateTo('heatmap',{player:${jsArg(p.sid)}})">
+    return `<div class="dash-pcard" role="button" tabindex="0" onkeydown="if(event.key==='Enter')this.click()"  data-sid="${escapeAttr(p.sid)}" style="border-color:${border}" onclick="navigateTo('heatmap',{from:'dashboard',player:${jsArg(p.sid)},backScroll:document.getElementById('content').scrollTop})">
       <div class="dash-pav"><span class="mdi mdi-loading mdi-spin"></span></div>
       <div><div style="font-size:13px;font-weight:500;color:var(--text-bright)">${escapeHtml(p.name)}</div><div style="font-size:11px;color:${sc}">${stxt}</div></div></div>`
   }).join("");
-  Promise.all(players.map(p=>loadAvatar(p.sid).then(av=>{const c=document.querySelector(`.dash-pcard[data-sid="${CSS.escape(String(p.sid))}"]`);if(!c)return;const a=c.querySelector(".dash-pav");if(a&&av)a.innerHTML=`<img src="${safeImageUrl(av)}">`})));
+  lazyAvatars(container,".dash-pcard",".dash-pav");
 }
 
+let chartRequest=0;
 async function loadDashboardCharts(){
-  const pm={today:{d:1,o:0},yesterday:{d:1,o:-1},week:{d:7,o:0},month:{d:30,o:0}};
-  const {d:days,o:offset}=pm[dashPeriod]||pm.week;
+  const visit=viewVersion,request=++chartRequest;
+  const stale=()=>visit!==viewVersion||request!==chartRequest;
+  const summary=document.getElementById("rank-summary");
   const img=document.getElementById("rank-image");
-  if(img){
-    try{
-      const rank=await API.get(`/api/dashboard/rank-image?days=${days}&offset=${offset}`);
-      const rankUrl=safeImageUrl(rank.data_url);
-      img.src=rankUrl;
-      img.style.display=rankUrl?"block":"none"
-    }catch(_){
-      img.removeAttribute("src");
-      img.style.display="none"
-    }
-  }
-  const gd=await API.get(`/api/gantt/data?days=${days}&offset=${offset}`);
+  img.style.display="none";
+  summary.textContent="正在读取排行…";
+  disposeChart("chart-top-games");
+  document.getElementById("chart-top-games").textContent="";
+  const [days,offset]={today:[1,0],yesterday:[1,-1],week:[7,0],month:[30,0]}[dashPeriod];
+  const query=`?days=${days}&offset=${offset}`;
+  const [rank,gd]=await Promise.all([
+    API.get("/api/dashboard/rank-image"+query).catch(()=>null),
+    API.get("/api/gantt/data"+query).catch(()=>null)
+  ]);
+  if(stale())return;
+  const url=safeImageUrl(rank?.data_url||"");
+  const fallback=()=>{
+    if(stale())return;
+    img.style.display="none";
+    reportText("rank-summary",gd?(gd.players||[]).slice(0,10).map(p=>p.name+" · "+formatDuration(p.sessions.reduce((sum,s)=>sum+s.duration_min,0))):["读取失败，请重新选择时段。"]);
+  };
+  if(url){img.onerror=fallback;img.src=url;img.style.display="block";summary.textContent=""}
+  else fallback();
+  if(!gd){reportText("chart-top-games",["游戏统计读取失败，请重新选择时段。"]);return}
   const players=gd.players||[];const details=gd.game_details||{};const gameColors=gd.game_colors||{};
-  const gm={};
+  const gm=Object.create(null);
   players.forEach(p=>(p.sessions||[]).forEach(s=>{gm[s.gameid]=gm[s.gameid]||{name:s.game_name,minutes:0,gameid:s.gameid};gm[s.gameid].minutes+=s.duration_min||0}));
   const tg=Object.values(gm).sort((a,b)=>b.minutes-a.minutes);const top9=tg.slice(0,9);const restMins=tg.slice(9).reduce((s,g)=>s+g.minutes,0);if(restMins>0)top9.push({name:"其他",minutes:restMins,gameid:""});
+  if(!tg.length||typeof echarts==="undefined"){
+    reportText("chart-top-games",top9.map(g=>g.name+" · "+formatDuration(g.minutes)));
+    return;
+  }
   const covers={};
   await Promise.all(top9.filter(g=>g.gameid).map(async g=>{covers[g.gameid]=await loadCover(g.gameid)}));
+  if(stale())return;
   const gc=initChart("chart-top-games");if(!gc)return;
   const cols=["#5aa9d6","#b2d430","#e8a030","#b37cd4","#e05050","#50c8c8","#ff8c60","#60b0e0","#e0a0c0","#80d080"];
   gc.setOption({...steamTheme(),tooltip:{trigger:"item",backgroundColor:"#1e2c38",borderColor:"#2e4254",borderWidth:1,extraCssText:"border-radius:8px;box-shadow:0 4px 12px rgba(0,0,0,0.5)",formatter:p=>{
@@ -183,34 +293,57 @@ function ganttClock(ts){const d=new Date(ts);return`${String(d.getHours()).padSt
 function ganttParse(value){if(!value)return null;const d=new Date(String(value).replace(" ","T"));return isNaN(d.getTime())?null:d}
 async function renderGantt(){
   const c=document.getElementById("content");
-  c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">甘特图</h2>
+  c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">游玩时间轴</h2>
     <div class="tab-bar" id="gantt-tabs">
       <button class="tab-btn active" data-d="1" data-o="0">今天</button><button class="tab-btn" data-d="1" data-o="-1">昨天</button>
       <button class="tab-btn" data-d="7" data-o="0">近7天</button><button class="tab-btn" data-d="30" data-o="0">近30天</button>
     </div></div>
+    <div class="relation-tools mb-12">${playerFilters("gantt")}
+      <select id="gantt-order" class="form-input" aria-label="玩家排序"><option value="time">游玩时长优先</option><option value="name">昵称顺序</option></select></div>
+    <p class="form-help mb-12">服务器 04:00 换日。点击下方游戏高亮对应记录，再次点击取消。仅有日汇总时从 04:00 起示意排列，并非实际开始时间。</p>
     <div class="card gantt-card"><div class="gantt-meta" id="gantt-meta">正在统计…</div><div id="gantt-chart" class="gantt-container"></div></div>
     <div id="gantt-legend" class="gantt-legend"></div>`;
   ganttState={days:1,offset:0,activeGames:new Set(),sessions:[],players:[],timeRange:{}};
-  await loadGantt(1,0);
   document.querySelectorAll("#gantt-tabs .tab-btn").forEach(btn=>{btn.addEventListener("click",async()=>{document.querySelectorAll("#gantt-tabs .tab-btn").forEach(b=>b.classList.remove("active"));btn.classList.add("active");ganttState.activeGames=new Set();await loadGantt(parseInt(btn.dataset.d),parseInt(btn.dataset.o))})});
+  await loadGantt(1,0);
 }
+let ganttRequest=0;
 async function loadGantt(days,offset){
   ganttState.days=days;ganttState.offset=offset;
-  const data=await API.get(`/api/gantt/data?days=${days}&offset=${offset}`);
-  const players=data.players||[];const sessions=[];
-  players.forEach((p,pi)=>(p.sessions||[]).forEach(s=>{if(s.start>0&&s.end>0)sessions.push({pi,player:p.name,start:Number(s.start),end:Number(s.end),gameid:String(s.gameid||""),game_name:s.game_name||s.gameid||"未知游戏",duration_min:Number(s.duration_min||0)})}));
+  const visit=viewVersion,request=++ganttRequest;
+  const meta=document.getElementById("gantt-meta");
+  meta.textContent="正在统计…";
+  disposeChart("gantt-chart");
+  document.getElementById("gantt-chart").textContent="";
+  document.getElementById("gantt-legend").textContent="";
+  const data=await API.get(`/api/gantt/data?days=${days}&offset=${offset}`).catch(()=>null);
+  if(visit!==viewVersion||request!==ganttRequest)return;
+  if(!data){meta.textContent="统计失败，请重新选择时段。";return}
+  bindPlayerFilters("gantt",data.players||[],()=>{if(request===ganttRequest)showTimeline(data)});
+  showTimeline(data);
+}
+function showTimeline(data){
+  const players=filterPlayers("gantt",data.players||[]),sessions=[];
+  if(document.getElementById("gantt-order").value==="name")players.sort(comparePlayer);
+  ganttState.activeGames.clear();
+  players.forEach((p,pi)=>(p.sessions||[]).forEach(s=>{if(s.start>0&&s.end>0)sessions.push({pi,estimated:s.estimated,player:p.name,start:Number(s.start),end:Number(s.end),gameid:String(s.gameid||""),game_name:s.game_name||s.gameid||"未知游戏",duration_min:Number(s.duration_min||0)})}));
   ganttState.players=players;ganttState.sessions=sessions;ganttState.timeRange=data.time_range||{};
   const totalMinutes=sessions.reduce((sum,s)=>sum+s.duration_min,0);
   const meta=document.getElementById("gantt-meta");const tr=ganttState.timeRange;
   if(meta)meta.textContent=sessions.length?`${tr.start||""} – ${tr.end||""} · ${players.length} 位玩家 · ${sessions.length} 段会话 · 合计 ${formatDuration(totalMinutes)}`:"暂无会话记录";
+  if(sessions.some(s=>s.estimated))meta.textContent+=" · 含日汇总估算";
+  if(typeof echarts==="undefined"){
+    reportText("gantt-chart",sessions.map(s=>s.player+" · "+s.game_name+" · "+(s.estimated?"估算":new Date(s.start*1000).toLocaleString())+" · "+formatDuration(s.duration_min)));
+    return;
+  }
   ganttBuildLegend();
   const chart=initChart("gantt-chart");if(!chart)return;
-  if(!sessions.length){chart.clear();return}
+  if(!sessions.length){chart.clear?.();return}
   ganttDraw(chart);
 }
 function ganttBuildLegend(){
   const leg=document.getElementById("gantt-legend");if(!leg)return;
-  const totals={};
+  const totals=Object.create(null);
   ganttState.sessions.forEach(s=>{if(!s.gameid)return;if(!totals[s.gameid])totals[s.gameid]={name:s.game_name,minutes:0};totals[s.gameid].minutes+=s.duration_min});
   const list=Object.entries(totals).sort((a,b)=>b[1].minutes-a[1].minutes);
   const top=list.slice(0,10),rest=list.slice(10);
@@ -232,6 +365,7 @@ function ganttApplyFilter(){
     chip.classList.toggle("is-active",active);
     chip.classList.toggle("is-dim",ganttState.activeGames.size>0&&!active);
   });
+  if(typeof echarts==="undefined")return;
   const chart=echarts.getInstanceByDom(document.getElementById("gantt-chart"));
   if(chart)ganttDraw(chart);
 }
@@ -265,7 +399,7 @@ function ganttDraw(chart){
   const labelColor=v=>{const d=new Date(v);return d.getMinutes()===0&&d.getHours()===0?(d.toDateString()===todayKey?"#8be9a8":"#aeb9c2"):"#7f8c99"};
   chart.setOption({...steamTheme(),animationDuration:200,
     grid:{left:112,right:26,top:22,bottom:70},
-    tooltip:{trigger:"item",backgroundColor:"#111a23",borderColor:"#2e4254",borderWidth:1,textStyle:{color:"#e1e8ed",fontSize:12},extraCssText:"border-radius:8px",formatter:p=>{const s=new Date(p.data.value[1]),e=new Date(p.data.value[2]);const same=s.toDateString()===e.toDateString();const date=`${ganttDateText(s)}${same?"":` – ${ganttDateText(e)}`}`;return`<b>${escapeHtml(p.name)}</b> · ${escapeHtml(p.data.game_name)}<br/>${date} ${ganttClock(s.getTime())} → ${ganttClock(e.getTime())}<br/>时长 ${formatDuration(p.data.duration_min)}`}},
+    tooltip:{trigger:"item",backgroundColor:"#111a23",borderColor:"#2e4254",borderWidth:1,textStyle:{color:"#e1e8ed",fontSize:12},extraCssText:"border-radius:8px",formatter:p=>{const s=new Date(p.data.value[1]),e=new Date(p.data.value[2]);const same=s.toDateString()===e.toDateString();const date=`${ganttDateText(s)}${same?"":` – ${ganttDateText(e)}`}`;return`<b>${escapeHtml(p.name)}</b> · ${escapeHtml(p.data.game_name)}<br/>${date} ${p.data.estimated?"日汇总估算":ganttClock(s.getTime())+" → "+ganttClock(e.getTime())}<br/>时长 ${formatDuration(p.data.duration_min)}`}},
     xAxis:{type:"time",min:axisStartMs,max:axisEndMs,minInterval:tickStep,maxInterval:tickStep,axisLine:{lineStyle:{color:"#2a475e"}},axisTick:{show:false},
       axisLabel:{show:true,color:labelColor,fontSize:10,lineHeight:13,hideOverlap:true,formatter:v=>{
         const d=new Date(v);
@@ -283,7 +417,7 @@ function ganttDraw(chart){
     yAxis:{type:"category",data:players.map(p=>p.name),axisLabel:{color:"#dfe7ee",fontSize:12,width:96,overflow:"truncate",formatter:v=>String(v).length>8?`${String(v).slice(0,8)}…`:v},axisTick:{show:false},axisLine:{show:false},splitArea:{show:true,areaStyle:{color:["rgba(255,255,255,0.012)","rgba(255,255,255,0)"]}}},
     dataZoom:[{type:"inside",start:zoomStart,end:100},{type:"slider",height:18,bottom:10,start:zoomStart,end:100,borderColor:"#223140",backgroundColor:"#111a23",fillerColor:"rgba(90,169,214,0.16)",handleStyle:{color:"#5aa9d6",borderColor:"#5aa9d6"},moveHandleStyle:{color:"#2a475e"},dataBackground:{lineStyle:{color:"#2a475e"},areaStyle:{color:"rgba(90,169,214,0.10)"}},selectedDataBackground:{lineStyle:{color:"#5aa9d6"},areaStyle:{color:"rgba(90,169,214,0.22)"}},textStyle:{color:"#7f8c99",fontSize:10}}],
     series:[{type:"custom",renderItem:(params,api)=>{const row=api.value(0);const s=api.coord([api.value(1),row]);const e=api.coord([api.value(2),row]);const h=Math.min(20,Math.max(10,api.size([0,1])[1]*0.42));const w=Math.max(e[0]-s[0],6);return{type:"rect",shape:{x:s[0],y:s[1]-h/2,width:w,height:h,r:3},style:api.style()}},encode:{x:[1,2],y:0},
-      data:sessions.map(s=>({name:s.player,value:[s.pi,new Date(s.start*1000),new Date(s.end*1000)],gameid:s.gameid,game_name:s.game_name,duration_min:s.duration_min,itemStyle:{color:gch(s.gameid||"0"),opacity:active.size&&!active.has(s.gameid)?0.12:0.95}})),
+      data:sessions.map(s=>({name:s.player,value:[s.pi,new Date(s.start*1000),new Date(s.end*1000)],gameid:s.gameid,game_name:s.game_name,estimated:s.estimated,duration_min:s.duration_min,itemStyle:{color:gch(s.gameid||"0"),opacity:active.size&&!active.has(s.gameid)?0.12:0.95}})),
       markArea:{silent:true,data:bands},
       markLine:{silent:true,symbol:"none",animation:false,label:{show:false},data:marks}}]});
 }
@@ -305,14 +439,16 @@ function formatDuration(value){
 }
 function heatmapDateLabel(date){const d=new Date(`${date}T00:00:00`);return`${d.getMonth()+1}月${d.getDate()}日`}
 async function renderHeatmap(params){
-  if(params&&params.player){await renderPlayerHeatmap(params.player);return}
+  const visit=viewVersion;
+  if(params&&params.player){await renderPlayerHeatmap(params.player,params);return}
   if(params&&params.period)heatmapState.period=Number(params.period)||90;
   if(params&&Object.prototype.hasOwnProperty.call(params,"group"))heatmapState.group=String(params.group||"");
   const query=new URLSearchParams({period:String(heatmapState.period)});if(heatmapState.group)query.set("group_id",heatmapState.group);
   const data=await API.get(`/api/heatmap/data?${query.toString()}`);
+  if(visit!==viewVersion)return;
   const c=document.getElementById("content");const groups=data.groups||[];
   c.innerHTML=`<section class="heatmap-page">
-    <div class="heatmap-hero"><div><div class="heatmap-eyebrow">STEAM MONITOR</div><h2 class="page-title">团队贡献热力图</h2><p>查看群组每日游戏活跃度，点击日期可展开主要贡献玩家。</p></div>
+    <div class="heatmap-hero"><div><div class="heatmap-eyebrow">STEAM MONITOR</div><h2 class="page-title">活跃热力图</h2><p>服务器 04:00 换日，按累计游玩时长统计，点击日期可展开主要贡献玩家。</p></div>
       <div class="heatmap-controls"><label>数据范围<select id="heatmap-period"><option value="30">近 30 天</option><option value="90">近 90 天</option><option value="180">近 180 天</option><option value="366">近一年</option></select></label><label>群组<select id="heatmap-group"><option value="">全部群组</option>${groups.map(g=>`<option value="${escapeAttr(g.id)}">群 ${escapeHtml(g.id)} · ${g.player_count} 人</option>`).join("")}</select></label><button class="btn btn-sm heatmap-activity-toggle" id="heatmap-activity-toggle" type="button">${heatmapState.activityOpen?"收起活跃热度":"用户平均活跃热度图"}</button></div></div>
     <div class="heatmap-summary"><div><span>累计活跃</span><strong>${formatDuration(Object.values(data.heatmap_data||{}).reduce((a,b)=>a+b,0))}</strong></div><div><span>活跃玩家</span><strong>${(data.players||[]).length}</strong></div><div><span>活跃日期</span><strong>${Object.values(data.heatmap_data||{}).filter(v=>v>0).length}</strong></div></div>
     <div class="heatmap-layout"><div class="card heatmap-calendar-card"><div class="heatmap-card-head"><div><div class="card-title">每日活跃日历</div><p>圆环越明亮代表当日累计游玩时长越高，点击日期查看贡献玩家</p></div><div class="heatmap-legend"><span>少</span><i></i><i></i><i></i><i></i><i></i><span>多</span></div></div><div id="heatmap-cal" class="heatmap-calendar"></div></div>
@@ -324,7 +460,8 @@ async function renderHeatmap(params){
     </div>
   </section>`;
   const periodSelect=document.getElementById("heatmap-period"),groupSelect=document.getElementById("heatmap-group");periodSelect.value=String(heatmapState.period);groupSelect.value=data.selected_group||"";
-  periodSelect.addEventListener("change",()=>renderHeatmap({period:periodSelect.value,group:groupSelect.value}));groupSelect.addEventListener("change",()=>renderHeatmap({period:periodSelect.value,group:groupSelect.value}));
+  labelGroups(groupSelect);
+  periodSelect.onchange=groupSelect.onchange=()=>navigateTo("heatmap",{period:periodSelect.value,group:groupSelect.value});
   const activityToggle=document.getElementById("heatmap-activity-toggle");
   if(activityToggle)activityToggle.addEventListener("click",()=>{
     heatmapState.activityOpen=!heatmapState.activityOpen;
@@ -335,27 +472,30 @@ async function renderHeatmap(params){
   });
   if(heatmapState.activityOpen)loadHeatmapActivity();
   const hd=data.heatmap_data||{},dates=Object.keys(hd).sort(),activeDates=dates.filter(d=>hd[d]>0);if(!heatmapState.selectedDate||!Object.prototype.hasOwnProperty.call(hd,heatmapState.selectedDate))heatmapState.selectedDate=activeDates[activeDates.length-1]||dates[dates.length-1]||"";
-  const showDay=date=>{heatmapState.selectedDate=date;document.querySelectorAll(".heatmap-day-contributor").forEach(el=>el.remove());const detail=document.getElementById("heatmap-detail"),players=(data.daily_contributors||{})[date]||[],total=hd[date]||0;detail.innerHTML=`<div class="heatmap-detail-date"><span>${date?heatmapDateLabel(date):"选择日期"}</span><small>${date||"点击日历中的方块"}</small></div><div class="heatmap-detail-total"><span>当日累计</span><strong>${formatDuration(total)}</strong></div><div class="heatmap-contributors">${players.length?players.map((p,i)=>{const top=(p.games||[])[0];const pct=total?Math.round(p.total_minutes/total*100):0;return`<button class="heatmap-contributor" onclick="navigateTo('heatmap',{player:${jsArg(p.sid)}})"><span class="heatmap-rank">${i+1}</span><span class="heatmap-contributor-avatar" data-day-sid="${escapeAttr(p.sid)}"><span class="mdi mdi-account"></span></span><span class="heatmap-contributor-main"><b>${escapeHtml(p.name)}</b><small>${top?escapeHtml(top.name):"游戏记录"} · ${pct}%</small><i><em style="width:${pct}%"></em></i></span><strong>${formatDuration(p.total_minutes)}</strong></button>`}).join(""):'<div class="heatmap-empty"><span class="mdi mdi-calendar-blank"></span><p>当日暂无游玩记录</p></div>'}</div>`;Promise.all(players.map(p=>loadAvatar(p.sid).then(av=>{const el=document.querySelector(`[data-day-sid="${CSS.escape(String(p.sid))}"]`);if(el&&av)el.innerHTML=`<img src="${safeImageUrl(av)}">`})))};
-  if(dates.length){const calendar=document.getElementById("heatmap-cal"),maxV=Math.max(...Object.values(hd),60),start=new Date(`${dates[0]}T00:00:00`),end=new Date(`${dates[dates.length-1]}T00:00:00`),today=new Date().toLocaleDateString("en-CA"),months=[];for(let cursor=new Date(start.getFullYear(),start.getMonth(),1);cursor<=end;cursor.setMonth(cursor.getMonth()+1))months.push([cursor.getFullYear(),cursor.getMonth()+1]);calendar.innerHTML=months.map(([year,month])=>{const monthKey=`${year}-${String(month).padStart(2,"0")}`,days=new Date(year,month,0).getDate(),cells=[];for(let day=1;day<=days;day++){const date=`${monthKey}-${String(day).padStart(2,"0")}`;if(date<dates[0]||date>dates[dates.length-1])continue;const minutes=toWholeMinutes(hd[date]),level=minutes<=0?0:Math.max(1,Math.min(5,Math.ceil(minutes/maxV*5))),selected=date===heatmapState.selectedDate?" is-selected":"",todayBadge=date===today?'<span class="heatmap-today">今天</span>':"";cells.push(`<button class="heatmap-day-circle level-${level}${selected}" data-date="${date}" type="button" title="${date} · ${formatDuration(minutes)}"><strong>${day}</strong><span>${minutes?`+${minutes<60?`${minutes}m`:`${(minutes/60).toFixed(1)}h`}`:"0h"}</span>${todayBadge}</button>`)}return`<section class="heatmap-month"><h3>${year} 年 ${month} 月</h3><div class="heatmap-circle-grid">${cells.join("")}</div></section>`}).join("");calendar.querySelectorAll(".heatmap-day-circle").forEach(el=>el.addEventListener("click",()=>{calendar.querySelectorAll(".heatmap-day-circle").forEach(day=>day.classList.remove("is-selected"));el.classList.add("is-selected");showDay(el.dataset.date)}))}
+  const showDay=date=>{heatmapState.selectedDate=date;document.querySelectorAll(".heatmap-day-contributor").forEach(el=>el.remove());const detail=document.getElementById("heatmap-detail"),players=(data.daily_contributors||{})[date]||[],total=hd[date]||0;detail.innerHTML=`<div class="heatmap-detail-date"><span>${date?heatmapDateLabel(date):"选择日期"}</span><small>${date||"点击日历中的方块"}</small></div><div class="heatmap-detail-total"><span>当日累计</span><strong>${formatDuration(total)}</strong></div><div class="heatmap-contributors">${players.length?players.map((p,i)=>{const top=(p.games||[])[0];const pct=total?Math.round(p.total_minutes/total*100):0;return`<button class="heatmap-contributor" onclick="navigateTo('heatmap',{player:${jsArg(p.sid)},backScroll:document.getElementById('content').scrollTop})"><span class="heatmap-rank">${i+1}</span><span class="heatmap-contributor-avatar" data-day-sid="${escapeAttr(p.sid)}"><span class="mdi mdi-account"></span></span><span class="heatmap-contributor-main"><b>${escapeHtml(p.name)}</b><small>${top?escapeHtml(top.name):"游戏记录"} · ${pct}%</small><i><em style="width:${pct}%"></em></i></span><strong>${formatDuration(p.total_minutes)}</strong></button>`}).join(""):'<div class="heatmap-empty"><span class="mdi mdi-calendar-blank"></span><p>当日暂无游玩记录</p></div>'}</div>`;Promise.all(players.map(p=>loadAvatar(p.sid).then(av=>{const el=document.querySelector(`[data-day-sid="${CSS.escape(String(p.sid))}"]`);if(el&&av)el.innerHTML=`<img src="${safeImageUrl(av)}">`})))};
+  if(dates.length){const calendar=document.getElementById("heatmap-cal"),maxV=Math.max(...Object.values(hd),60),start=new Date(`${dates[0]}T00:00:00`),end=new Date(`${dates[dates.length-1]}T00:00:00`),today=dates[dates.length-1],months=[];for(let cursor=new Date(start.getFullYear(),start.getMonth(),1);cursor<=end;cursor.setMonth(cursor.getMonth()+1))months.push([cursor.getFullYear(),cursor.getMonth()+1]);calendar.innerHTML=months.map(([year,month])=>{const monthKey=`${year}-${String(month).padStart(2,"0")}`,days=new Date(year,month,0).getDate(),cells=[];for(let day=1;day<=days;day++){const date=`${monthKey}-${String(day).padStart(2,"0")}`;if(date<dates[0]||date>dates[dates.length-1])continue;const minutes=toWholeMinutes(hd[date]),level=minutes<=0?0:Math.max(1,Math.min(5,Math.ceil(minutes/maxV*5))),selected=date===heatmapState.selectedDate?" is-selected":"",todayBadge=date===today?'<span class="heatmap-today">今天</span>':"";cells.push(`<button class="heatmap-day-circle level-${level}${selected}" data-date="${date}" type="button" title="${date} · ${formatDuration(minutes)}"><strong>${day}</strong><span>${minutes?`+${minutes<60?`${minutes}m`:`${(minutes/60).toFixed(1)}h`}`:"0h"}</span>${todayBadge}</button>`)}return`<section class="heatmap-month"><h3>${year} 年 ${month} 月</h3><div class="heatmap-circle-grid">${cells.join("")}</div></section>`}).join("");calendar.querySelectorAll(".heatmap-day-circle").forEach(el=>el.addEventListener("click",()=>{calendar.querySelectorAll(".heatmap-day-circle").forEach(day=>day.classList.remove("is-selected"));el.classList.add("is-selected");showDay(el.dataset.date)}))}
   showDay(heatmapState.selectedDate);
-  const pd=document.getElementById("heatmap-players"),players=data.players||[];pd.innerHTML=players.length?players.map((p,i)=>`<button class="heatmap-player-card" data-sid="${escapeAttr(p.sid)}" onclick="navigateTo('heatmap',{player:${jsArg(p.sid)}})"><span class="heatmap-player-position">${String(i+1).padStart(2,"0")}</span><span class="player-avatar"><span class="mdi mdi-account"></span></span><span><b>${escapeHtml(p.name)}</b><small>${escapeHtml(p.sid)}</small></span><strong>${formatDuration(p.total_minutes)}</strong></button>`).join(""):'<div class="empty-state"><span class="mdi mdi-calendar-blank"></span><p>当前范围暂无记录</p></div>';
-  Promise.all(players.map(p=>loadAvatar(p.sid).then(av=>{const card=document.querySelector(`.heatmap-player-card[data-sid="${CSS.escape(String(p.sid))}"]`);if(card&&av)card.querySelector(".player-avatar").innerHTML=`<img src="${safeImageUrl(av)}">`})));
+  const pd=document.getElementById("heatmap-players"),players=data.players||[];pd.innerHTML=players.length?players.map((p,i)=>`<button class="heatmap-player-card" data-sid="${escapeAttr(p.sid)}" onclick="navigateTo('heatmap',{player:${jsArg(p.sid)},backScroll:document.getElementById('content').scrollTop})"><span class="heatmap-player-position">${String(i+1).padStart(2,"0")}</span><span class="player-avatar"><span class="mdi mdi-account"></span></span><span><b>${escapeHtml(p.name)}</b><small>${escapeHtml(p.sid)}</small></span><strong>${formatDuration(p.total_minutes)}</strong></button>`).join(""):'<div class="empty-state"><span class="mdi mdi-calendar-blank"></span><p>当前范围暂无记录</p></div>';
+  lazyAvatars(pd,".heatmap-player-card",".player-avatar");
 }
+let activityRequest=0;
 async function loadHeatmapActivity(force=false){
   const el=document.getElementById("heatmap-activity");if(!el)return;
   const key=`${heatmapState.period}|${heatmapState.group}`;
   if(!force&&el.dataset.key===key)return;
+  const request=++activityRequest;
   el.innerHTML='<div class="page-loading">正在统计活跃时段…</div>';
   try{
     const query=new URLSearchParams({period:String(heatmapState.period)});if(heatmapState.group)query.set("group_id",heatmapState.group);
     const data=await API.get(`/api/heatmap/activity?${query.toString()}`);
+    if(!el.isConnected||!heatmapState.activityOpen||request!==activityRequest)return;
     const buckets=data.buckets||[];const summary=data.summary||{};
     const noteEl=document.getElementById("heatmap-activity-note");
     if(noteEl)noteEl.textContent=`每 10 分钟一个时段 · 最近 ${data.days} 天（有效 ${data.days_with_data} 天）· 平均同时在线 ${summary.avg_online??0} 人 · 峰值 ${summary.peak??0} 人${data.note?` · ${data.note}`:""}`;
     if(!buckets.length||!summary.sessions){el.innerHTML='<div class="empty-state"><p>当前范围没有可用于统计的会话记录</p></div>';return}
     const step=Number(data.bucket_minutes||10);
     const labels=buckets.map(b=>b.label);
-    const chart=initChart("heatmap-activity");if(!chart)return;
+    const chart=initChart("heatmap-activity");if(!chart){reportText(el.id,buckets.map(b=>b.label+" · 平均 "+b.avg+" · 峰值 "+b.peak));return}
     chart.setOption({...steamTheme(),
       grid:{left:52,right:52,top:38,bottom:62},
       tooltip:{trigger:"axis",backgroundColor:"#1e2c38",borderColor:"#2e4254",borderWidth:1,extraCssText:"border-radius:8px",formatter:items=>{const i=(items&&items[0])?items[0].dataIndex:0;const b=buckets[i]||{};const endMinute=(b.start_minute??0)+step;const endLabel=`${String(Math.floor(endMinute/60)%24).padStart(2,"0")}:${String(endMinute%60).padStart(2,"0")}`;return`<b>${b.label} - ${endLabel}</b><br/>平均 ${b.avg} 人 · 峰值 ${b.peak} 人`}},
@@ -368,24 +508,50 @@ async function loadHeatmapActivity(force=false){
         {name:"峰值",type:"line",yAxisIndex:1,data:buckets.map(b=>b.peak),smooth:true,symbol:"none",lineStyle:{width:1.5,color:"#b2d430"}}
       ]});
     el.dataset.key=key;
-  }catch(e){el.innerHTML='<div class="empty-state"><p>活跃热度统计失败，请稍后重试</p></div>'}
+  }catch(e){if(request!==activityRequest)return;el.innerHTML='<div class="empty-state"><p>活跃热度统计失败，请稍后重试</p></div>'}
+}
+let avatarObserver;
+function lazyAvatars(list,selector,target){
+  avatarObserver?.disconnect();
+  async function fill(card){
+    const avatar=await loadAvatar(card.dataset.sid);
+    if(!card.isConnected)return;
+    card.querySelector(target).innerHTML=avatar?`<img alt="" loading="lazy" src="${safeImageUrl(avatar)}">`:"•";
+  }
+  const cards=list.querySelectorAll(selector);
+  if(typeof IntersectionObserver==="undefined"){cards.forEach(fill);return}
+  avatarObserver=new IntersectionObserver((entries,observer)=>{
+    for(const {isIntersecting,target} of entries)if(isIntersecting&&target.isConnected){
+      observer.unobserve(target);
+      fill(target);
+    }
+  },{rootMargin:"120px"});
+  cards.forEach(card=>avatarObserver.observe(card));
 }
 async function loadAvatar(sid){try{const r=await API.get(`/api/players/avatar/${sid}`);return r.avatar_url||""}catch(e){return""}}
 async function showTooltip(e,sid){
+  const visit=viewVersion;
   const t=document.getElementById("hplayer-tooltip");try{
     const info=await API.get(`/api/players/info/${sid}`);const av=await loadAvatar(sid);
+    if(visit!==viewVersion)return;
     t.innerHTML=`<div style="display:flex;gap:12px;align-items:flex-start"><img src="${safeImageUrl(av)}" style="width:48px;height:48px;border-radius:8px;background:var(--bg-tertiary)" onerror="this.style.display='none'"><div><div style="font-size:15px;font-weight:500;color:var(--text-bright)">${escapeHtml(info.name)}</div><div style="font-size:11px;color:var(--text-muted)">SteamID:${escapeHtml(info.steamid)}</div>${info.current_game?`<div style="font-size:12px;color:var(--accent-green);margin-top:2px">🎮 ${escapeHtml(info.current_game)}</div>`:""}<div style="font-size:12px;color:var(--text-secondary);margin-top:6px">总计${(info.total_minutes/60).toFixed(1)}h·${info.total_sessions}次</div></div></div>`;
     t.style.display="block";t.style.left=(e.clientX+16)+"px";t.style.top=(e.clientY+16)+"px"}catch(ex){t.style.display="none"}
 }
-async function renderPlayerHeatmap(sid){
-  const data=await API.get(`/api/heatmap/player/${sid}?period=90`);const av=await loadAvatar(sid);
+async function renderPlayerHeatmap(sid,params){
+  const visit=viewVersion,from=params.from==="dashboard"?"dashboard":"heatmap";
+  const period=from==="dashboard"?90:heatmapState.period;
+  const [data,av]=await Promise.all([API.get(`/api/heatmap/player/${sid}?period=${period}`),loadAvatar(sid)]);
+  if(visit!==viewVersion)return;
   const c=document.getElementById("content");
-  c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title"><img src="${safeImageUrl(av)}" style="width:28px;height:28px;border-radius:6px;vertical-align:middle;margin-right:8px;background:var(--bg-tertiary)" onerror="this.style.display='none'">${escapeHtml(data.name)}的贡献日历</h2><button class="btn btn-primary" onclick="navigateTo('heatmap')">←返回</button></div>
+  c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title"><img src="${safeImageUrl(av)}" style="width:28px;height:28px;border-radius:6px;vertical-align:middle;margin-right:8px;background:var(--bg-tertiary)" onerror="this.style.display='none'">${escapeHtml(data.name)}的游玩记录 · 近 ${period} 天</h2><button class="btn btn-primary" onclick="navigateTo('${from}',{scroll:${Number(params.backScroll)||0}})">← 返回${from==="dashboard"?"仪表盘":"活跃热力图"}</button></div>
     <div class="stats-grid mb-20"><div class="stat-card"><div class="stat-value">${(data.total_minutes/60).toFixed(1)}h</div><div class="stat-label">总时长</div></div><div class="stat-card"><div class="stat-value">${data.avg_daily_minutes}min</div><div class="stat-label">日均</div></div><div class="stat-card"><div class="stat-value">${data.days_played}</div><div class="stat-label">活跃天数</div></div></div>
     <div class="charts-row"><div class="card"><div class="card-title">日历热力图</div><div id="heatmap-player-cal" class="chart-box"></div></div><div class="card"><div class="card-title">游戏占比</div><div id="heatmap-player-pie" class="chart-box-lg" style="height:480px"></div></div></div>`;
-  if(typeof echarts!=="undefined"){
+  if(typeof echarts==="undefined"){
+    reportText("heatmap-player-cal",Object.entries(data.heatmap_daily||{}).filter(([,m])=>m).map(([d,m])=>d+" · "+formatDuration(m)));
+    reportText("heatmap-player-pie",(data.top_games||[]).map(g=>g.name+" · "+formatDuration(g.minutes)));
+  }else{
     const hd=data.heatmap_daily||{};const dates=Object.keys(hd).sort();const cd=dates.map(d=>[d,hd[d]]);const maxV=Math.max(...Object.values(hd),60);
-    const hm=initChart("heatmap-player-cal");if(hm)hm.setOption({...steamTheme(),tooltip:{formatter:p=>{const total=toWholeMinutes(p.data[1]);const hrs=(total/60).toFixed(1);return`${p.data[0]}<br/><b>${formatDuration(total)}</b>（${hrs}h）`}},visualMap:{min:0,max:maxV,orient:"horizontal",left:"center",bottom:0,inRange:{color:["rgb(17,22,28)","rgb(2,46,18)","#006d32","#26a641","#39d353","#6ae07a"]},textStyle:{color:"#aeb9c2"}},calendar:{range:dates.length?[dates[0],dates[dates.length-1]]:"2026-07",cellSize:[20,20],dayLabel:{color:"#aeb9c2"},monthLabel:{color:"#aeb9c2"},itemStyle:{borderColor:"#0a0e12",borderWidth:3,borderRadius:2}},series:[{type:"heatmap",coordinateSystem:"calendar",data:cd}]});
+    const hm=initChart("heatmap-player-cal");if(hm)hm.setOption({...steamTheme(),tooltip:{formatter:p=>{const total=toWholeMinutes(p.data[1]);const hrs=(total/60).toFixed(1);return`${p.data[0]}<br/><b>${formatDuration(total)}</b>（${hrs}h）`}},visualMap:{min:0,max:maxV,orient:"horizontal",left:"center",bottom:0,inRange:{color:["rgb(17,22,28)","rgb(2,46,18)","#006d32","#26a641","#39d353","#6ae07a"]},textStyle:{color:"#aeb9c2"}},calendar:{range:dates.length?[dates[0],dates[dates.length-1]]:"2026-07",left:36,right:12,cellSize:["auto",20],dayLabel:{color:"#aeb9c2"},monthLabel:{color:"#aeb9c2"},itemStyle:{borderColor:"#0a0e12",borderWidth:3,borderRadius:2}},series:[{type:"heatmap",coordinateSystem:"calendar",data:cd}]});
     const cols=["#5aa9d6","#b2d430","#e8a030","#b37cd4","#e05050","#50c8c8","#ff8c60","#60b0e0"];
     const pc=initChart("heatmap-player-pie");
     if(pc){
@@ -395,6 +561,7 @@ async function renderPlayerHeatmap(sid){
       if(pr>0)pt9.push({name:"其他",minutes:pr,gameid:""});
       const covers={};
       await Promise.all(pt9.filter(g=>g.gameid).map(async g=>{covers[g.gameid]=await loadCover(g.gameid)}));
+      if(visit!==viewVersion)return;
       pc.setOption({
         ...steamTheme(),
         tooltip:{
@@ -554,7 +721,7 @@ function quickInput(){
 window.addEventListener("beforeunload",event=>{
   const modal=document.querySelector("#content .modal-overlay.show");
   const typed=modal&&Array.from(modal.querySelectorAll("input,textarea")).some(field=>field.value.trim());
-  if(!hasDraft()&&!groupCommit.busy&&groupCommit.readRequired!=="unknown"&&
+  if(!formBusy&&!formChanged()&&!hasDraft()&&!groupCommit.busy&&groupCommit.readRequired!=="unknown"&&
      !pendingInput&&!quickInput()&&!mappingEdit&&!typed)return;
   event.preventDefault();
   event.returnValue=true;
@@ -629,7 +796,9 @@ async function readGroupSnapshot(){
 }
 
 async function renderGroups(restored=[],restorePlayers=[],filters={}){
+  const visit=viewVersion;
   let {groups,binds,gids,players,orderedPlayers,revision}=await readGroupSnapshot();
+  if(visit!==viewVersion)return;
   const prefs=GroupDraft.notifications;
   const c=document.getElementById("content");
   c.innerHTML=`<div class="relation-tools mb-20 group-heading">
@@ -705,6 +874,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       <div class="relation-tools">
         <h3 class="card-title">管理已监控玩家</h3>
         <strong id="monitor-scope"></strong>
+        <label class="filter-switch"><input type="checkbox" id="all-scope"> 查看所有玩家（上方所选群仍为批量增删目标）</label>
         <button class="btn btn-sm" id="all-monitors">查看全部监控玩家</button>
       </div>
       <details class="group-help" id="scope-guide">
@@ -1696,29 +1866,32 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     setEditFocus("");
   }
 
+  const allScope=byId("all-scope");
+  allScope.onchange=renderPlayers;
   function renderPlayers(){
-    roleFilter.disabled=!selected.size;
-    coverageFilter.disabled=selected.size<2;
+    const scope=allScope.checked?new Map():selected;
+    roleFilter.disabled=!scope.size;
+    coverageFilter.disabled=scope.size<2;
     if(roleFilter.disabled)roleFilter.value="all";
     if(coverageFilter.disabled)coverageFilter.value="any";
     const role=roleFilter.value, coverage=coverageFilter.value;
-    const key=JSON.stringify([role,coverage,...targets().sort()]);
+    const key=JSON.stringify([role,coverage,!!allScope.checked,...targets().sort()]);
     if(scopeKey!==key){
       playerWindow.reset();
       checked.clear();
       focusSid="";
       scopeKey=key;
     }
-    byId("role-help").textContent=(selected.size>1?
+    byId("role-help").textContent=allScope.checked?"仅取消列表过滤，不改变增删目标。取消勾选后可按所选群比较。":(scope.size>1?
       "主群和分发均计入覆盖范围，任一所选群符合角色即可。":
-      selected.size?"再选一个群，可查看共同监控或仅部分群监控的玩家。":
+      scope.size?"再选一个群，可查看共同监控或仅部分群监控的玩家。":
       "先在上方选群才能按角色筛选，选两个以上的群才能比较覆盖范围。")+"切换范围会清空玩家勾选，草稿仍保留。";
-    byId("monitor-scope").textContent=selected.size?"所选 "+selected.size+" 个群的玩家":"全部监控玩家";
+    byId("monitor-scope").textContent=scope.size?"所选 "+scope.size+" 个群的玩家":"全部监控玩家";
     scopedPlayers=orderedPlayers.filter(p=>{
-      if(!selected.size)return true;
-      const {primary,push,count}=monitorCoverage(p,selected);
-      if(!count || (coverage==="common"&&count!==selected.size) ||
-          (coverage==="partial"&&count===selected.size))return false;
+      if(!scope.size)return true;
+      const {primary,push,count}=monitorCoverage(p,scope);
+      if(!count || (coverage==="common"&&count!==scope.size) ||
+          (coverage==="partial"&&count===scope.size))return false;
       return role==="all"||(role==="primary"?primary:push);
     });
     if(restorePlayers.length){
@@ -2751,7 +2924,8 @@ async function loadPermissionSettings(){
   const body=document.getElementById("permission-settings-body");if(!body)return;
   body.innerHTML='<div class="page-loading permission-loading"><span class="mdi mdi-loading mdi-spin"></span><p>正在读取 AstrBot 指令权限...</p></div>';
   try{
-    const data=await API.get("/api/permissions");const commands=data.commands||[];
+    const data=await API.get("/api/permissions");if(!body.isConnected)return;
+    const commands=data.commands||[];
     if(!commands.length){body.innerHTML='<div class="empty-state">未发现本插件指令</div>';return}
     body.innerHTML=`<p class="permission-help">这里直接读取和修改 AstrBot 框架的实际权限。member 表示所有成员可用，admin 表示仅管理员可用。</p>
       <div class="permission-table-wrap"><table class="table"><thead><tr><th>有效指令</th><th>描述</th><th>权限</th><th>状态</th></tr></thead><tbody id="permission-tbody"></tbody></table></div>`;
@@ -2795,7 +2969,17 @@ const SL={
   owned_games_daily_budget:"游戏库每日API预算",
   owned_games_grace_days:"游戏库抖动抑制窗口（天）",
 enable_failure_blacklist:"成就连续失败自动拉黑",steam_api_key:"Steam Web API 密钥（多个逗号分隔，留空保留）",sgdb_api_key:"SteamGridDB API密钥",steam_api_base:"Steam Web API代理地址",steam_store_base:"Steam商店代理地址",sgdb_api_base:"SteamGridDB代理地址",fixed_poll_interval:"固定轮询间隔(秒)",smart_poll_intervals:"智能轮询间隔(分)",retry_times:"API重试次数",max_group_size:"单群最大监控人数",daily_monitor_backups:"每日自动快照保留份数（0 关闭，最多 30）",detailed_poll_log:"详细轮询日志",enable_achievement_poll:"成就轮询推送",enable_steam_style:"列表新版渲染风格",enable_game_start_notify:"游戏开始通知",enable_game_end_notify:"游戏结束通知",enable_network_fluctuation_notify:"网络波动通知",enable_user_online_notify:"用户上线通知",enable_user_offline_notify:"用户下线通知",notify_send_image:"通知发送图片",notify_send_text:"通知发送文本",notify_quiet_hours:"静默时段(起始,结束)",game_filter_mode:"游戏过滤模式",game_filter_ids:"游戏过滤游戏ID",enable_proxy:"启用网络代理",proxy_url:"代理链接",cache_avatar_hours:"头像缓存时间(小时)",cache_avatar_frame_hours:"头像框缓存时间(小时)",enable_owned_games_notify:"游戏库新入库播报",owned_games_notify_style:"新入库播报样式",owned_games_auto_compact_threshold:"自动切换合并图的款数阈值",owned_games_compact_page_size:"简洁图片每页游戏数",owned_games_compact_max_pages:"简洁模式单轮最多页数",owned_games_compact_cover_concurrency:"简洁图片封面并发数",owned_games_max_per_notify:"单轮最多渲染卡片数(详细模式)",owned_games_ignore_appids:"游戏库忽略的AppID"};
-const SO=["daily_monitor_backups","itad_api_key","itad_api_base","price_currency","price_region","price_compare_regions","font_download_enabled","font_pack_url","font_download_timeout_sec","ssl_ca_file","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_include_free","owned_games_daily_budget","owned_games_grace_days","enable_failure_blacklist","steam_api_key","sgdb_api_key","steam_api_base","steam_store_base","sgdb_api_base","fixed_poll_interval","smart_poll_intervals","retry_times","max_group_size","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","enable_achievement_poll","enable_steam_style","notify_send_text","notify_send_image","notify_quiet_hours","detailed_poll_log","game_filter_mode","game_filter_ids","enable_proxy","proxy_url","cache_avatar_hours","cache_avatar_frame_hours","enable_owned_games_notify","owned_games_notify_style","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify","owned_games_ignore_appids"];
+const settingSections=[
+  ["连接与密钥", "先填写 Steam Key。封面和比价密钥按需填写，留空保留现值。", ["steam_api_key", "sgdb_api_key", "itad_api_key"]],
+  ["监控与轮询", "固定间隔为 0 时启用智能轮询，否则所有玩家使用相同秒数。", ["fixed_poll_interval", "smart_poll_intervals", "retry_times", "max_group_size"]],
+  ["通知与免打扰", "设置全局默认值。群聊管理可按群或玩家覆盖。静默仅影响通知，不补发。", ["notify_send_text", "notify_send_image", "notify_quiet_hours", "enable_game_start_notify", "enable_game_end_notify", "enable_user_online_notify", "enable_user_offline_notify", "enable_network_fluctuation_notify", "enable_achievement_poll", "enable_failure_blacklist", "game_filter_mode", "game_filter_ids"]],
+  ["入库播报", "启用后配置游戏库检查频率、范围和图片样式。", ["enable_owned_games_notify", "owned_games_poll_interval", "owned_games_daily_budget", "owned_games_include_free", "owned_games_grace_days", "owned_games_ignore_appids", "owned_games_notify_style", "owned_games_auto_compact_threshold", "owned_games_compact_page_size", "owned_games_compact_max_pages", "owned_games_compact_cover_concurrency", "owned_games_max_per_notify"]],
+  ["游戏比价", "用于查询和跨区对比。", ["price_currency", "price_region", "price_compare_regions"]],
+  ["网络与接口地址", "一般保持默认，仅在自建转发或网络异常时调整。", ["enable_proxy", "proxy_url", "steam_api_base", "steam_store_base", "sgdb_api_base", "itad_api_base", "ssl_ca_file"]],
+  ["图片、字体与缓存", "调整图片显示、字体获取与本地缓存。", ["enable_steam_style", "font_download_enabled", "font_pack_url", "font_download_timeout_sec", "cache_avatar_hours", "cache_avatar_frame_hours", "cache_cover_vertical_hours", "cache_cover_horizontal_hours"]],
+  ["备份与排障", "恢复与导出请到群聊管理的维护与备份。排查结束建议关闭详细日志。", ["daily_monitor_backups", "detailed_poll_log"]],
+].map(([title,hint,keys])=>({title,hint,keys}));
+const SO=settingSections.flatMap(section=>section.keys);
 const BK=["enable_proxy","font_download_enabled","owned_games_include_free","enable_failure_blacklist","detailed_poll_log","enable_achievement_poll","enable_steam_style","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","notify_send_image","notify_send_text","enable_owned_games_notify"];
 const SELV={
   price_currency:["CNY", "JPY", "USD", "EUR", "GBP", "KRW", "RUB", "UAH", "TRY", "PLN", "BRL", "INR", "HKD", "TWD"].map(v=>({v,t:v})),
@@ -2811,10 +2995,14 @@ const SELV={
 };
 
 async function renderQQOfficial(){
-  const data=await API.get("/api/qq-official/settings");const c=document.getElementById("content");
+  const visit=viewVersion;
+  const data=await API.get("/api/qq-official/settings");
+  if(visit!==viewVersion)return;
+  const c=document.getElementById("content");
   c.innerHTML=`<h2 class="page-title">QQ 官方机器人</h2>
-    <div class="card qq-config-card">
-      <div class="flex-between mb-20"><div><div class="card-title">基础接入配置</div><p class="form-help">配置仅保存在当前插件中；密钥读取时自动脱敏。修改后建议重载插件。</p></div><label class="toggle"><input type="checkbox" id="qq-official-enabled" ${data.qq_official_enabled?"checked":""}><span class="slider"></span></label></div>
+    <p class="form-help mb-12">仅使用普通 QQ 群机器人时可跳过。官方机器人请先配置接入，再按需启用指令面板。</p>
+    <div class="card qq-config-card mb-12">
+      <div class="flex-between mb-20"><div><div class="card-title">基础接入配置</div><p class="form-help">配置仅保存在当前插件中；密钥读取时自动脱敏。修改后建议重载插件。</p></div><label class="toggle"><input type="checkbox" id="qq-official-enabled" aria-label="启用官方机器人接入" ${data.qq_official_enabled?"checked":""}><span class="slider"></span></label></div>
       <div class="settings-grid">
         <div class="form-group"><label class="form-label" for="qq-appid">机器人 AppID</label><input id="qq-appid" class="form-input" inputmode="numeric" maxlength="20" value="${escapeAttr(data.qq_official_appid||"")}" placeholder="QQ 开放平台 AppID"><p class="form-help">5 至 20 位数字。</p></div>
         <div class="form-group"><label class="form-label" for="qq-secret">机器人密钥</label><div class="secret-input"><input id="qq-secret" class="form-input" type="password" maxlength="256" value="${escapeAttr(data.qq_official_secret||"")}" placeholder="QQ 开放平台机器人密钥"><button class="btn btn-sm" type="button" onclick="toggleQQSecret()">显示/隐藏</button></div><p class="form-help">保留脱敏值不会覆盖现有密钥。</p></div>
@@ -2830,8 +3018,17 @@ async function renderQQOfficial(){
         <div class="form-group settings-span"><label class="form-label" for="qq-openids">目标群 OpenID</label><textarea id="qq-openids" class="form-input" rows="4" placeholder="每行一个群 OpenID，也可使用逗号分隔">${escapeHtml((data.qq_menu_group_openids||[]).join("\n"))}</textarea><p class="form-help">普通 QQ 群号无效；也可留空后在目标官方群中执行 /steam qq菜单同步 自动获取。</p></div>
         <div class="form-group settings-span"><div class="flex-between mb-8"><label class="form-label">群指令菜单项</label><button class="btn btn-sm" type="button" onclick="addQQMenuCommand()">添加指令</button></div><div id="qq-menu-commands" class="qq-menu-commands">${(data.qq_menu_commands||[]).map((item,index)=>qqMenuCommandRow(item,index)).join("")}</div><p class="form-help">仅控制菜单显示内容，不会自动实现新指令。可用上下按钮调整顺序，保存后执行 /steam qq菜单同步。</p></div>
       </div>
-      <div class="settings-actions"><button class="btn btn-primary" type="button" onclick="saveQQOfficial()">保存配置</button><button class="btn btn-danger" type="button" onclick="resetQQOfficial()">恢复默认</button></div>
+      <div class="settings-actions save-strip"><button class="btn btn-primary" type="button" onclick="saveQQOfficial()">保存配置</button><button class="btn btn-danger" type="button" onclick="resetQQOfficial()">恢复默认</button></div>
     </div>`;
+  const menu=document.getElementById("qq-menu-enabled"),scope=document.getElementById("qq-menu-scope");
+  function syncMenu(){
+    scope.closest(".form-group").hidden=!menu.checked;
+    document.getElementById("qq-menu-commands").closest(".form-group").hidden=!menu.checked;
+    document.getElementById("qq-openids").closest(".form-group").hidden=!menu.checked||scope.value!=="group";
+  }
+  menu.onchange=scope.onchange=syncMenu;
+  syncMenu();
+  watchForm(".qq-config-card input,.qq-config-card textarea,.qq-config-card select");
 }
 function qqMenuCommandRow(item,index){return `<div class="qq-menu-command" data-index="${index}"><input class="form-input qq-menu-command-name" maxlength="100" value="${escapeAttr(item.command||"")}" placeholder="/steam help"><input class="form-input qq-menu-command-desc" maxlength="100" value="${escapeAttr(item.description||"")}" placeholder="菜单中显示的说明"><div class="qq-menu-command-actions"><button class="btn btn-sm" type="button" title="上移" onclick="moveQQMenuCommand(this,-1)">↑</button><button class="btn btn-sm" type="button" title="下移" onclick="moveQQMenuCommand(this,1)">↓</button><button class="btn btn-sm btn-danger" type="button" onclick="removeQQMenuCommand(this)">删除</button></div></div>`}
 window.addQQMenuCommand=()=>{const list=document.getElementById("qq-menu-commands");if(list.children.length>=20){toast("菜单指令最多 20 项","error");return}list.insertAdjacentHTML("beforeend",qqMenuCommandRow({},list.children.length))};
@@ -2839,7 +3036,7 @@ window.removeQQMenuCommand=button=>button.closest(".qq-menu-command").remove();
 window.moveQQMenuCommand=(button,direction)=>{const row=button.closest(".qq-menu-command");const target=direction<0?row.previousElementSibling:row.nextElementSibling;if(target)row.parentNode.insertBefore(direction<0?row:target,direction<0?target:row)};
 function collectQQMenuCommands(){return [...document.querySelectorAll(".qq-menu-command")].map(row=>({command:row.querySelector(".qq-menu-command-name").value.trim(),description:row.querySelector(".qq-menu-command-desc").value.trim()})).filter(item=>item.command||item.description)}
 window.toggleQQSecret=()=>{const input=document.getElementById("qq-secret");input.type=input.type==="password"?"text":"password"};
-window.saveQQOfficial=async()=>{
+window.saveQQOfficial=()=>saveForm(async()=>{
   const appid=document.getElementById("qq-appid").value.trim();
   const callback=document.getElementById("qq-callback").value.trim();
   if(appid&&!/^\d{5,20}$/.test(appid)){toast("AppID 必须为 5 至 20 位数字","error");return}
@@ -2848,32 +3045,138 @@ window.saveQQOfficial=async()=>{
   if(menuCommands.some(item=>!item.command.startsWith("/")||!item.description)){toast("每个菜单项都需要以 / 开头的指令和说明","error");return}
   const payload={qq_official_enabled:document.getElementById("qq-official-enabled").checked,qq_official_appid:appid,qq_official_secret:document.getElementById("qq-secret").value.trim(),qq_official_callback_url:callback,qq_official_message_format:document.getElementById("qq-format").value,qq_menu_enabled:document.getElementById("qq-menu-enabled").checked,qq_menu_scope:document.getElementById("qq-menu-scope").value,qq_menu_group_openids:document.getElementById("qq-openids").value,qq_menu_commands:menuCommands};
   try{const result=await API.post("/api/qq-official/settings",payload);if(result.ok){toast("QQ 官方机器人配置已保存");await renderQQOfficial()}else toast(result.error||"保存失败","error")}catch(error){toast(error.message||"保存失败","error")}
-};
-window.resetQQOfficial=async()=>{if(!await pageConfirm("确认恢复 QQ 官方机器人默认配置？AppID、密钥和面板 ID 将被清空。"))return;try{const result=await API.post("/api/qq-official/settings/reset",{});if(result.ok){toast("已恢复默认配置");await renderQQOfficial()}else toast(result.error||"重置失败","error")}catch(error){toast(error.message||"重置失败","error")}};
+});
+window.resetQQOfficial=async()=>{if(!await pageConfirm("确认恢复 QQ 官方机器人默认配置？AppID、密钥和面板 ID 将被清空，当前编辑也将丢失。"))return;return saveForm(async()=>{const result=await API.post("/api/qq-official/settings/reset",{});if(result.ok){toast("已恢复默认配置");await renderQQOfficial()}else toast(result.error||"重置失败","error")})};
 const IK=["daily_monitor_backups","font_download_timeout_sec","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_daily_budget","owned_games_grace_days","fixed_poll_interval","retry_times","max_group_size","cache_avatar_hours","cache_avatar_frame_hours","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify"];
 const SEK=["itad_api_key","steam_api_key","sgdb_api_key"];
+function bindSettingFields(){
+  const field=k=>document.getElementById("cfg-"+k);
+  const search=document.getElementById("setting-search");
+  function relevant(key){
+    if(key==="smart_poll_intervals")return Number(field("fixed_poll_interval").value)===0;
+    if(key==="game_filter_ids")return field("game_filter_mode").value!=="全部游戏";
+    if(key==="proxy_url")return field("enable_proxy").checked;
+    if(key==="enable_failure_blacklist")return field("enable_achievement_poll").checked;
+    if(key.startsWith("font_")&&key!=="font_download_enabled")return field("font_download_enabled").checked;
+    if(key.startsWith("owned_games_"))return field("enable_owned_games_notify").checked;
+    return true;
+  }
+  function update(){
+    const q=search.value.trim().toLowerCase();
+    let count=0;
+    document.querySelectorAll(".setting-section").forEach((section,i)=>{
+      let visible=0;
+      for(const box of section.querySelectorAll("[data-setting]")){
+        const key=box.dataset.setting;
+        const match=`${settingSections[i].title} ${key} ${SL[key]}`.toLowerCase().includes(q);
+        const enabled=relevant(key);
+        box.hidden=!match||(!q&&!enabled);
+        box.classList.toggle("inactive-setting",!enabled);
+        if(!box.hidden)visible++;
+      }
+      if(q&&!section.dataset.restore)section.dataset.restore=section.open?"open":"closed";
+      if(q&&visible)section.open=true;
+      if(!q&&section.dataset.restore){section.open=section.dataset.restore==="open";delete section.dataset.restore}
+      section.hidden=!visible;
+      count+=visible;
+    });
+    document.getElementById("setting-status").textContent=(q?"匹配 "+count+" 项 · ":"")+(formChanged()?"有未保存修改":"已同步");
+  }
+  for(const el of document.querySelectorAll(".setting-section")){
+    el.addEventListener("input",update);
+    el.addEventListener("change",update);
+  }
+  search.oninput=update;
+  watchForm(".setting-section input,.setting-section select");
+  update();
+}
+function intervalEditor(key,value,labels,min,max){
+  const values=String(value||"").split(",");
+  if(values.length!==labels.length)return ""; // retain the original editor for legacy values
+  return `<div class="interval-grid">${labels.map((label,i)=>`<label>${label}<input class="form-input" type="number" min="${min}" max="${max}" data-parts="${key}" value="${escapeAttr(values[i])}"></label>`).join("")}</div>`;
+}
 async function renderSettings(){
-  const data=await API.get("/api/settings");const c=document.getElementById("content");
-  let h='<h2 class="page-title">插件设置</h2><div class="card">';
-  h+='<button class="btn mb-12" onclick="renderSettings()">重新读取插件配置</button>';
-  h+='<p class="form-help">排行榜推送时间请在「每日推送」中设置。</p>';
-  for(const k of SO){const l=SL[k]||k;
-    if(SEK.includes(k))h+=`<div class="form-group"><label class="form-label">${l}</label><input id="cfg-${k}" class="form-input" type="password"></div>`;
-    else if(SELV[k]){h+=`<div class="form-group"><label class="form-label">${l}</label><select id="cfg-${k}" class="form-input">${SELV[k].map(o=>`<option value="${escapeAttr(o.v)}" ${String(data[k])===String(o.v)?"selected":""}>${escapeHtml(o.t)}</option>`).join("")}</select></div>`}
-    else if(BK.includes(k))h+=`<div class="form-group"><label class="flex gap-8" style="align-items:center;cursor:pointer"><label class="toggle"><input type="checkbox" id="cfg-${k}" ${data[k]?"checked":""}><span class="slider"></span></label><span>${l}</span></label></div>`;
-    else if(IK.includes(k))h+=`<div class="form-group"><label class="form-label">${l}</label><input id="cfg-${k}" class="form-input" type="number" value="${escapeAttr(data[k]??"")}"></div>`;
-    else h+=`<div class="form-group"><label class="form-label">${l}</label><input id="cfg-${k}" class="form-input" value="${escapeAttr(data[k]??"")}"></div>`}
-  h+='<button class="btn btn-primary mt-8" onclick="saveSet()">保存全部设置</button></div>';
-  h+=`<details class="card settings-collapsible" id="permission-settings"><summary><span><span class="mdi mdi-shield-account"></span> 指令权限</span><span class="summary-hint">按指令设置 admin / member</span></summary><div id="permission-settings-body" class="collapsible-body"><p class="permission-help">展开后读取 AstrBot 当前权限配置。</p></div></details>`;
+  const visit=viewVersion;
+  const [data,report]=await Promise.all([API.get("/api/settings"),API.get("/api/test/steam/keys").catch(()=>null)]);
+  if(visit!==viewVersion)return;
+  const c=document.getElementById("content");
+  let h=`<div class="flex-between mb-12"><h2 class="page-title">插件设置</h2>
+    <button class="btn" onclick="navigateTo('settings')">重新读取插件配置</button></div>
+    <p class="form-help mb-12">按需展开。排行榜时间和接收群在「每日排行榜」设置，密钥检测在「运行诊断」。</p>
+    <input type="search" class="form-input mb-12" id="setting-search" aria-label="搜索配置项" placeholder="搜索设置，如通知、轮询、代理…">`;
+  for(const {title,hint,keys} of settingSections){
+    h+=`<details class="card settings-collapsible setting-section mb-12" ${keys.includes("steam_api_key")?"open":""}><summary>${title}</summary>
+      <div class="collapsible-body"><p class="form-help mb-12">${hint}</p><div class="settings-grid">`;
+    for(const k of keys){
+      let l=SL[k]||k;
+      const steam=k==="steam_api_key",slots=steam&&report?.revision;
+      if(slots)l="添加 Steam Key（多个用逗号分隔，不替换现有 Key）";
+      const parts=k==="smart_poll_intervals"?intervalEditor(k,data[k],["游戏中","12 分钟内","3 小时内","24 小时内","48 小时内","更早"],1,999999):
+        k==="notify_quiet_hours"?intervalEditor(k,data[k],["开始时","结束时"],0,23):"";
+      h+=`<div data-setting="${k}" class="${steam||parts?"settings-span":""}">`;
+      if(slots)for(const row of report.keys){
+        const n=Number(row.number);
+        h+=`<div class="key-edit"><label>Key #${n} · ${escapeHtml(keyHealth[row.health]||"未检测")}
+          <input type="password" autocomplete="new-password" class="form-input" id="replace-key-${n}" placeholder="替换此密钥，留空保留"></label>
+          <label><input type="checkbox" id="remove-key-${n}"> 移除</label></div>`;
+      }
+      if(parts)h+=`<div class="form-group"><span class="form-label">${l}</span><input type="hidden" id="cfg-${k}" value="${escapeAttr(data[k])}">${parts}
+        ${k==="notify_quiet_hours"?"<p class='form-help'>服务器整点，23 至 8 表示跨夜，起止相同表示关闭。</p>":""}</div>`;
+      else if(BK.includes(k)){
+        h+=`<div class="form-group"><label class="flex gap-8" style="align-items:center;cursor:pointer">
+          <span class="toggle"><input type="checkbox" id="cfg-${k}" ${data[k]?"checked":""}><span class="slider"></span></span><span>${l}</span>
+        </label></div>`;
+      }else{
+        h+=`<div class="form-group"><label class="form-label" for="cfg-${k}">${l}</label>`;
+        if(SELV[k]){
+          h+=`<select id="cfg-${k}" class="form-input">${SELV[k].map(o=>`<option value="${escapeAttr(o.v)}" ${String(data[k])===String(o.v)?"selected":""}>${escapeHtml(o.t)}</option>`).join("")}</select>`;
+        }else if(SEK.includes(k)){
+          h+=`<input id="cfg-${k}" class="form-input" autocomplete="new-password" type="password" placeholder="${data[k]?"已配置，留空保留":"未配置"}" ${steam&&!slots?"disabled":""}>`;
+          if(steam&&!slots)h+='<p class="form-help">密钥状态读取失败，请重新读取配置后再编辑密钥。</p>';
+        }else{
+          h+=`<input id="cfg-${k}" class="form-input" type="${IK.includes(k)?"number":"text"}" value="${escapeAttr(data[k]??"")}">`;
+        }
+        h+="</div>";
+      }
+      h+="</div>";
+    }
+    h+="</div></div></details>";
+  }
+  h+='<div class="save-strip"><span id="setting-status" role="status"></span><button class="btn btn-primary" onclick="saveSet()">保存设置</button></div>';
+  h+=`<details class="card settings-collapsible" id="permission-settings"><summary><span><span class="mdi mdi-shield-account"></span> 指令权限</span><span class="summary-hint">单独生效 · 管理员或成员</span></summary><div id="permission-settings-body" class="collapsible-body"><p class="permission-help">展开后读取 AstrBot 当前权限配置。</p></div></details>`;
   c.innerHTML=h;
   const permissionDetails=document.getElementById("permission-settings");permissionDetails.addEventListener("toggle",()=>{if(permissionDetails.open&&!permissionDetails.dataset.loaded){permissionDetails.dataset.loaded="1";loadPermissionSettings()}});
+  bindSettingFields();
+  const valueOf=key=>{
+    const field=document.getElementById("cfg-"+key);
+    return BK.includes(key)?field.checked:field.value;
+  };
+  const original=new Map(SO.map(key=>[key,valueOf(key)]));
   window.saveSet=async()=>{
+    if(formBusy||visit!==viewVersion)return;
     const patch={};
     for(const key of SO){
-      if(SELV[key])continue;
       const field=document.getElementById("cfg-"+key);
+      const parts=Array.from(document.querySelectorAll(`[data-parts="${key}"]`));
+      if(parts.length&&parts.some(input=>input.value!==input.defaultValue)){
+        if(parts.some(input=>!input.value||!input.checkValidity())){toast(SL[key]+"数值不正确","error");return}
+        field.value=parts.map(input=>input.value).join(",");
+      }
+      if(key==="steam_api_key"&&report?.revision){
+        const slots={};
+        for(const {number} of report.keys){
+          const value=document.getElementById("replace-key-"+number).value.trim();
+          const remove=document.getElementById("remove-key-"+number).checked;
+          if(remove&&value){toast("请勿同时移除与替换同一密钥","error");return}
+          if(remove||value)slots[number]=remove?null:value;
+        }
+        const add=field.value.trim();
+        if(add||Object.keys(slots).length)patch.key_edits={slots,add,revision:report.revision};
+        continue;
+      }
+      if(original.get(key)===valueOf(key))continue;
       if(SEK.includes(key)){
-        if(field.value.trim())patch[key]=field.value.trim();
+        if(!field.disabled&&field.value.trim())patch[key]=field.value.trim();
         continue;
       }
       if(IK.includes(key)&&(!field.value||!Number.isInteger(Number(field.value)))){
@@ -2882,19 +3185,21 @@ async function renderSettings(){
       const value=BK.includes(key)?field.checked:IK.includes(key)?Number(field.value):field.value;
       if(value!==data[key])patch[key]=value;
     }
-    Object.keys(SELV).forEach(key=>{
-      const value=document.getElementById("cfg-"+key).value;
-      if(value!==data[key])patch[key]=value;
-    });
     if(!Object.keys(patch).length){toast("没有改动");return}
-    try{
+    if(patch.key_edits&&Object.values(patch.key_edits.slots).includes(null)&&!await pageConfirm("确认移除勾选的 Steam Key 并保存其他修改？"))return;
+    return saveForm(async()=>{
       const result=await API.post("/api/settings/update",patch);
-      if(!result.ok)throw new Error(result.error||"保存失败");
+      if(!result.ok)throw new Error(result.error||result.message||"保存失败");
       toast(result.warning||"已同步插件配置，部分需重载生效");
       await renderSettings();
-    }catch(error){toast(error.message,"error")}
+    });
   };
 }
+
+window.addEventListener("resize",()=>{
+  if(typeof echarts==="undefined")return;
+  document.querySelectorAll("#content [_echarts_instance_]").forEach(el=>echarts.getInstanceByDom(el)?.resize());
+});
 
 function applyBridgeContext(context) {
   document.documentElement.dataset.theme = context?.isDark ? "dark" : "light";

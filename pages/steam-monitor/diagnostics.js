@@ -41,7 +41,8 @@ function checkedKeyReport(data){
 
 async function renderTest(){
   const c=document.getElementById("content");
-  c.innerHTML=`<h2 class="page-title">连接测试</h2>
+  c.innerHTML=`<div class="flex-between mb-12"><h2 class="page-title">运行诊断</h2><button class="btn" onclick="navigateTo('settings')">修改连接设置</button></div>
+    <p class="form-help mb-12">没收到通知？先看最近轮询结果，再检查密钥和网络。如仅个别群异常，请在群聊管理检查通知偏好与静默时段。</p>
     <section class="card key-panel" aria-labelledby="poll-title">
       <div class="flex-between"><h3 id="poll-title" class="card-title">轮询诊断</h3>
         <div class="poll-actions"><button id="poll-read" class="btn btn-sm">更新诊断</button>
@@ -64,16 +65,16 @@ async function renderTest(){
       <p id="key-notice" role="status" aria-live="polite"></p>
       <div id="key-list"></div>
     </section>
-    <div class="card mb-20"><div class="flex-between mb-12"><div class="card-title">Steam API</div><button class="btn btn-sm btn-primary" id="test-steam-start">综合测试</button></div>
+    <div class="card mb-20"><div class="flex-between mb-12"><div class="card-title">服务连通性 · Steam API</div><button class="btn btn-sm btn-primary" id="test-steam-start">综合测试 Steam 与 SGDB</button></div>
       <p style="color:var(--text-muted);font-size:12px;margin-bottom:12px">Steam Web API · Steam Store · 横版封面获取</p><div id="test-steam-result" class="test-grid" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))"></div></div>
-    <div class="card mb-20"><div class="flex-between mb-12"><div class="card-title">SteamGridDB</div><button class="btn btn-sm btn-primary" id="test-sgdb-start">综合测试</button></div>
+    <div class="card mb-20"><div class="flex-between mb-12"><div class="card-title">SteamGridDB</div></div>
       <p style="color:var(--text-muted);font-size:12px;margin-bottom:12px">API连通性 · 竖版封面获取</p><div id="test-sgdb-result" class="test-grid" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))"></div></div>
     <div class="card"><div class="card-title" style="margin-bottom:12px">SteamID查询</div>
       <div class="flex gap-8"><input id="test-sid-input" class="form-input" placeholder="7656119..." style="max-width:280px"><button class="btn btn-primary" onclick="runSidTest()">查询</button></div>
       <div id="test-sid-result" style="margin-top:12px"></div></div>`;
   const get=id=>document.getElementById(id);
   const list=get("key-list"),notice=get("key-notice"),refresh=get("key-refresh");
-  const combined=[get("test-steam-start"),get("test-sgdb-start")];
+  const combined=get("test-steam-start");
   const pollRead=get("poll-read"),pollRun=get("poll-run"),pollNotice=get("poll-notice");
   const last=get("poll-last"),result=get("poll-result"),next=get("poll-next"),reasons=get("poll-reasons");
   let poll=null,pollReadyAt=0;
@@ -83,7 +84,7 @@ async function renderTest(){
     if(!list.isConnected)return;
     refresh.disabled=busy;
     get("key-batch").disabled=busy||!report?.probe_enabled||!rows.length||report.probe_busy;
-    for(const button of combined)button.disabled=busy||!!report?.probe_busy;
+    combined.disabled=busy||!!report?.probe_busy;
     const elapsed=Math.floor((performance.now()-received)/1000);
     const wait=Math.max(0,Math.ceil((pollReadyAt-performance.now())/1000));
     const unavailable=!report?.probe_enabled||!rows.length||report.probe_busy||
@@ -228,12 +229,13 @@ async function renderTest(){
       if(!result||result.error||result.status==="error")throw new Error();
       const labels={...keyResults,no_key:"未配置",not_found:"未找到",unknown:"未知",waiting:"等待冷却",
         busy:"请求中",disabled:"已停用",changed:"配置已变化",ok:"正常"};
+      const titles={steam_api:"玩家接口",steam_store:"Steam 商店",cover_horizontal:"横版封面",sgdb:"封面接口",sgdb_cover:"竖版封面"};
       for(const [target,fields] of [[steam,["steam_api","steam_store","cover_horizontal"]],[sgdb,["sgdb","sgdb_cover"]]]){
         target.innerHTML=fields.map(k=>{
           const value=result[k];
           const label=typeof value==="string"&&Object.hasOwn(labels,value)?labels[value]:
             typeof value==="string"&&/^http_[0-9]{3}$/.test(value)?value:"检测失败";
-          return `<div class="test-stat"><div class="test-stat-val" style="color:${value==="ok"?"var(--accent-green)":"var(--accent-red)"}">${label}</div><div class="test-stat-lbl">${k}</div></div>`;
+          return `<div class="test-stat"><div class="test-stat-val" style="color:${value==="ok"?"var(--accent-green)":"var(--accent-red)"}">${label}</div><div class="test-stat-lbl">${titles[k]}</div></div>`;
         }).join("");
       }
     }catch{
@@ -270,7 +272,7 @@ async function renderTest(){
     }
     if(list.isConnected)notice.textContent+=" 批次结束，冷却中或忙碌项跳过。";
   },"正在按序检测，每次至少间隔 5 秒…");
-  for(const button of combined)button.onclick=()=>runTest(combinedTest,"正在进行综合测试…");
+  combined.onclick=()=>runTest(combinedTest,"正在进行综合测试…");
   pollRun.onclick=()=>{if(!pollRun.disabled)return runTest(manualPoll);};
   async function reload(includePoll){
     if(!list.isConnected||busy)return;
@@ -290,13 +292,16 @@ async function renderTest(){
   pollRead.onclick=()=>reload(true);
   await reload(true);
 }
+let sidRequest=0;
 window.runSidTest=async()=>{
+  const request=++sidRequest;
   const sid=document.getElementById("test-sid-input").value.trim();
   if(!/^\d{17}$/.test(sid)){toast("输入17位SteamID","error");return}
   const rs=document.getElementById("test-sid-result");
   rs.innerHTML='<span style="color:var(--text-muted)">查询中...</span>';
   try{
     const r=await API.get(`/api/test/steamid/${sid}`);
+    if(request!==sidRequest||!rs.isConnected)return;
     if(r.from_cache||r.from_api){
       const pl=r.player||r;
       const avatar=safeImageUrl(pl.avatar||r.avatar);
@@ -307,6 +312,7 @@ window.runSidTest=async()=>{
       rs.innerHTML=`<span style="color:var(--accent-red)">${escapeHtml(r.error||"查询失败")}</span>`
     }
   }catch(e){
+    if(request!==sidRequest||!rs.isConnected)return;
     rs.innerHTML=`<span style="color:var(--accent-red)">${escapeHtml(e.message)}</span>`
   }
 };
