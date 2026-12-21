@@ -51,6 +51,15 @@ def is_sendable_group_session(session) -> bool:
     return is_valid_group_id(extract_group_session_id(session))
 
 
+def bound_group_platform(session, group_id: str) -> str:
+    """仅对可发送且确实指向该群的会话返回绑定账号。"""
+    if not isinstance(session, str) or not is_sendable_group_session(session):
+        return ""
+    if extract_group_session_id(session) != group_id:
+        return ""
+    return session.partition(":")[0].strip()
+
+
 def build_group_notify_session(platform_id: str, group_id) -> str:
     gid = str(group_id).strip()
     if gid.isdigit():

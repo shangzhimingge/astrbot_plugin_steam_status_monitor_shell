@@ -1,6 +1,7 @@
 import os
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime
 from typing import List, Optional, Tuple
 
 from ...domain.ranking.push_scopes import build_rank_push_scopes
@@ -8,7 +9,9 @@ from ...presentation.renderers.game_start import get_avatar_frame_path, get_avat
 from ...presentation.renderers.rank import render_rank_image
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
-from ...shared.utils.notify_session import is_sendable_group_session, is_valid_group_id
+from ...shared.utils.notify_session import (
+    bound_group_platform, is_sendable_group_session, is_valid_group_id,
+)
 
 
 def parse_rank_period(period: str = "") -> Tuple[int, str]:
@@ -181,12 +184,28 @@ class RankViewService:
             return RankPushConfigResult("已开启每日排行榜自动推送（全局排行）")
         return RankPushConfigResult("已开启本群每日排行榜自动推送。")
 
-    async def push_daily(self) -> None:
-        plugin = self._plugin
-        scopes = build_rank_push_scopes(
-            getattr(plugin, "rank_push_groups", []),
-            use_global_rank=getattr(plugin, "rank_push_all", False),
+    def _push_scopes(self):
+        return build_rank_push_scopes(
+            getattr(self._plugin, "rank_push_groups", []),
+            use_global_rank=getattr(self._plugin, "rank_push_all", False),
         )
+
+    def scheduled_targets(self, now_dt):
+        """锁定本轮允许的 (接收群, 数据范围) 和实际会话，静默结束后不扩大发送。"""
+        plugin = self._plugin
+        sessions = getattr(plugin, "notify_sessions", {})
+        targets = {}
+        for scope in self._push_scopes():
+            group_id, _ = scope
+            session = sessions.get(group_id)
+            if bound_group_platform(session, group_id) and plugin._rank_push_allowed(now_dt, group_id):
+                targets[scope] = session
+        return targets
+
+    async def push_daily(self, *, scheduled_targets=None) -> None:
+        """手动测试不传快照；自动发送仅允许收窄调度时的目标。"""
+        plugin = self._plugin
+        scopes = self._push_scopes()
         if not scopes:
             logger.warning(
                 "[排行榜] 没有目标群可推送"
@@ -196,7 +215,10 @@ class RankViewService:
 
         rendered_files = {}
         try:
-            for target_group_id, data_group_id in scopes:
+            for scope in scopes:
+                target_group_id, data_group_id = scope
+                if scheduled_targets is not None and scope not in scheduled_targets:
+                    continue
                 render_key = (
                     ("global", None)
                     if data_group_id is None
@@ -233,6 +255,13 @@ class RankViewService:
                         logger.warning(
                             f"[排行榜] 群 {target_group_id} 未找到有效推送会话，跳过"
                         )
+                        continue
+                    # 渲染和前序投递可能跨过静默边界，或期间发生退订、换绑。
+                    if scheduled_targets is not None and (
+                        session != scheduled_targets[scope]
+                        or not plugin._rank_push_allowed(datetime.now(), target_group_id)
+                        or scope not in self._push_scopes()
+                    ):
                         continue
                     await self.send_rank_image(session, tmp_path)
                     logger.info(f"[排行榜] 已推送昨日排行榜到群 {target_group_id}")

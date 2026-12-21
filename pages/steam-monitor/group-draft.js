@@ -1,4 +1,4 @@
-// Group relationship edits only. No DOM, storage or requests. Keep the returned
+// Group relationship and notification edits. No DOM, storage or requests. Keep the returned
 // state outside renderGroups; pass the full monitorPlayerIndex, never a filtered list.
 const GroupDraft = (() => {
   "use strict";
@@ -113,14 +113,26 @@ const GroupDraft = (() => {
     const added = [...manual.values()].map(g => ({...g}));
     const autoAdded = target && !routes.has(target.id) && !manual.has(target.id);
     if (autoAdded) added.push({...target});
-    const survives = added.length > 0 || [...routes].some(id => !removed.has(id));
+    const beforeRoutes = [...routes];
+    const remaining = beforeRoutes.filter(id => id !== primary && id !== target?.id && !removed.has(id));
+    for (const {id} of added) {
+      if (id !== target?.id) remaining.push(id);
+    }
     const effect = target ? "switch" : !removed.has(primary) ? "unchanged" :
-      survives ? "auto" : "stop";
+      remaining.length ? "auto" : "stop";
+    const keepOld = effect === "switch" || effect === "auto" ? row.keepOld ?? !removed.has(primary) : null;
+    // In auto mode one candidate will become primary. Only show guaranteed
+    // distribution routes separately; the old primary is never a candidate.
+    const after = {
+      primary: target?.id ?? (effect === "unchanged" ? primary : null),
+      routes: effect === "auto" ? [] : remaining,
+      candidates: effect === "auto" ? remaining : [],
+    };
+    if (keepOld) after.routes.push(primary);
     return {
-      sid, primary, routes: [...routes], added, removed: [...removed],
+      sid, primary, routes: beforeRoutes, after, added, removed: [...removed],
       preferred: target?.id ?? null, preferredSession: target?.session ?? null,
-      autoAdded: autoAdded ? target.id : null, effect,
-      keepOld: effect === "switch" || effect === "auto" ? row.keepOld ?? !removed.has(primary) : null,
+      autoAdded: autoAdded ? target.id : null, effect, keepOld,
     };
   }
 
@@ -228,7 +240,91 @@ const GroupDraft = (() => {
     return {path: "/api/groups/delete-batch", payload};
   }
 
-  return {create, apply, undo, details, request};
+  // Notification drafts replace the visible preferences of one recipient.
+  // They share the page's independent-batch confirmation and submission lock.
+  const kinds = {
+    start: "开始游戏", end: "结束游戏", online: "上线", offline: "下线",
+    network: "网络波动", owned: "游戏库新增", achievement: "成就", rank: "自动榜单",
+  };
+  const notificationPath = "/api/groups/notifications";
+
+  function notificationView(data, gid) {
+    const object = value => value && typeof value === "object" && !Array.isArray(value);
+    const pair = value => typeof value === "string" && /^(?:[0-9]|1[0-9]|2[0-3]),(?:[0-9]|1[0-9]|2[0-3])$/.test(value);
+    function valid(layer, player = false) {
+      return object(layer) && Object.keys(layer).every(key => {
+        if (key === "notify_quiet_hours") return pair(layer[key]);
+        if (key === "types") return object(layer.types) && Object.entries(layer.types).every(
+          ([kind, value]) => Object.hasOwn(kinds, kind) && !(player && kind === "rank") && typeof value === "boolean"
+        );
+        return !player && key === "players" && object(layer.players) &&
+          Object.entries(layer.players).every(([sid, prefs]) => members.has(sid) && valid(prefs, true));
+      });
+    }
+    const members = new Set(Array.isArray(data?.players) ? data.players : []);
+    if (data?.group_id !== gid || data.error || data.ok === false || data.status === "error" ||
+        !Array.isArray(data.players) || members.size !== data.players.length ||
+        data.players.some(sid => typeof sid !== "string" || !/^[0-9]{17}$/.test(sid)) ||
+        typeof data.readonly !== "boolean" || typeof data.rank_subscribed !== "boolean" ||
+        typeof data.revision !== "string" || !data.revision.trim() ||
+        !Object.keys(kinds).every(kind => typeof data.defaults?.types?.[kind] === "boolean") ||
+        !(data.defaults.notify_quiet_hours === null || pair(data.defaults.notify_quiet_hours)) ||
+        !valid(data.settings)) throw new Error("通知偏好数据不完整");
+    return data;
+  }
+
+  function notificationDiff(before, after) {
+    const changes = [];
+    const describe = value => value === undefined ? "继承" : typeof value === "boolean"
+      ? (value ? "开启" : "关闭") : quietLabel(value);
+    function compare(sid, a = {}, b = {}) {
+      const fields = [["静默", a.notify_quiet_hours, b.notify_quiet_hours]];
+      for (const [kind, label] of Object.entries(kinds)) fields.push([label, a.types?.[kind], b.types?.[kind]]);
+      const edits = fields.filter(([, old, next]) => old !== next)
+        .map(([label, old, next]) => label + "：" + describe(old) + " → " + describe(next));
+      if (edits.length) changes.push({sid, text: edits.join("；")});
+    }
+    compare("", before, after);
+    const ids = new Set([...Object.keys(before.players || {}), ...Object.keys(after.players || {})]);
+    for (const sid of ids) compare(sid, before.players?.[sid], after.players?.[sid]);
+    return changes;
+  }
+
+  function quietLabel(pair) {
+    if (!pair) return "不静默";
+    const [start, end] = pair.split(",").map(Number);
+    if (start === end) return "不静默";
+    return start + ":00 至 " + (end < start ? "次日 " : "") + end + ":00";
+  }
+
+  function notificationEdit(settings, sid, field, value) {
+    const source = sid ? settings.players?.[sid] : settings;
+    const layer = {...source};
+    if (field === "reset") {
+      delete layer.notify_quiet_hours;
+      delete layer.types;
+    } else if (field === "quiet") {
+      if (value === undefined) delete layer.notify_quiet_hours;
+      else layer.notify_quiet_hours = value;
+    } else {
+      if (!Object.hasOwn(kinds, field) || (sid && field === "rank")) throw new Error("无效播报类型");
+      const types = {...layer.types};
+      if (value === undefined) delete types[field];
+      else types[field] = value;
+      if (Object.keys(types).length) layer.types = types;
+      else delete layer.types;
+    }
+    if (!sid) return layer;
+    const next = {...settings, players: {...settings.players}};
+    if (Object.keys(layer).length) next.players[sid] = layer;
+    else delete next.players[sid];
+    if (!Object.keys(next.players).length) delete next.players;
+    return next;
+  }
+
+  const notifications = {kinds, path: notificationPath, view: notificationView,
+    diff: notificationDiff, edit: notificationEdit, quietLabel};
+  return {create, apply, undo, details, request, notifications};
 })();
 
 if (typeof module !== "undefined" && module.exports) module.exports = GroupDraft;

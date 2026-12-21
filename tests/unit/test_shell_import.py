@@ -205,16 +205,23 @@ async def test_invalid_mapping_and_write_failure(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_status_rotation(tmp_path):
+async def test_status_rotation(tmp_path, monkeypatch):
     p = Plugin(tmp_path)
     p.config.update(steam_api_key="a,b")
     sync_keys(p)
     p.STEAM_API_BASE = "https://example.invalid"
     p.proxy = None
+    now = 0
+
+    async def advance(_delay):
+        nonlocal now
+        now += 1
+
+    monkeypatch.setattr("src.infrastructure.clients.status_keys.monotonic", lambda: now)
     get = AsyncMock(side_effect=[
-        Mock(status_code=429), Mock(status_code=200, json=lambda: {"response": {}}),
+        Mock(status_code=429, headers={"Retry-After": "2"}), Mock(status_code=200, json=lambda: {"response": {}}),
         Mock(status_code=200, json=lambda: {"response": {"players": [{"steamid": SID}]}})])
-    with patch("src.infrastructure.clients.steam.httpx.AsyncClient") as client, patch("asyncio.sleep"):
+    with patch("src.infrastructure.clients.steam.httpx.AsyncClient") as client, patch("asyncio.sleep", advance):
         client.return_value.__aenter__.return_value.get = get
         assert SID in await p.fetch_player_statuses_batch([SID], retry=3)
     assert [call.args[0].split("?key=")[1][0] for call in get.await_args_list] == ["a", "b", "a"]

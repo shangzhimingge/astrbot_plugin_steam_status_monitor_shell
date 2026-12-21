@@ -41,12 +41,9 @@ class AsyncTTLCache:
                 )
 
     def invalidate(self, *names):
-        if not names:
-            self._values.clear()
-            return
         targets = set(names)
-        self._values = {
-            key: value
-            for key, value in self._values.items()
-            if not isinstance(key, tuple) or key[0] not in targets
-        }
+        # 旧请求仍可完成，但新请求不复用它，_complete 的身份检查会阻止旧结果回填。
+        for entries in (self._values, self._inflight):
+            for key in list(entries):
+                if not targets or (isinstance(key, tuple) and key and key[0] in targets):
+                    del entries[key]

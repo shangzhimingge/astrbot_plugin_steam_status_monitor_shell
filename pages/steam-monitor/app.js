@@ -453,6 +453,24 @@ function monitorCoverage(player,selected){
   return {primary,push:pushCount>0,count:Number(primary)+pushCount};
 }
 
+const healthLabels=new Map([
+  ["invalid_session","推送会话缺失、失效或与群不符"],
+  ["left_group","已退群 · 绑定账号的完整群目录中没有此群"],
+  ["directory_unknown","群目录未知 · 未取得完整目录，尚未确认入群状态"],
+  ["disabled","监控已停用"],
+  ["capacity_full","主监控容量已满"],
+  ["capacity_exceeded","主监控容量超限"],
+  ["duplicate_primary","同群重复主监控"],
+  ["multiple_primaries","同一玩家有多个主群"],
+  ["duplicate_push","重复分发"],
+  ["primary_as_push","主群同时被设为分发群"],
+  ["orphan_push","孤立分发 · 玩家没有主群"],
+  ["invalid_relationships","监控关系格式异常"],
+  ["invalid_group","群标识无效"],
+  ["invalid_player","玩家标识无效"],
+  ["invalid_capacity","监控容量配置无效"],
+]);
+
 // Relationship edits outlive renderGroups, filter changes and directory refreshes.
 let groupDraft=GroupDraft.create();
 // Text input may contain unresolved players; deleting a group also cleans up
@@ -460,7 +478,53 @@ let groupDraft=GroupDraft.create();
 let groupBatch=null;
 const hasDraft=()=>!!groupBatch||groupDraft.rows.size>0;
 // Shared across page rebuilds so a second view cannot submit the same snapshot.
-const groupCommit={busy:false,readRequired:"",message:"",result:"",mappingCheck:null};
+const groupCommit={busy:false,readRequired:"",message:"",result:"",mappingCheck:null,restoreCheck:null,notificationCheck:null};
+
+// Only the displayed diff travels with the draft. Never serialize a restore
+// credential into its lines, a generic batch request or a DOM attribute.
+const restoreTickets=new WeakMap();
+function dismissRestore(batch,message){
+  if(groupBatch!==batch)return;
+  clearTimeout(restoreTickets.get(batch)?.timer);
+  restoreTickets.delete(batch);
+  groupBatch=null;
+  groupCommit.message=message;
+  const status=document.getElementById("backup-status");
+  if(status)status.textContent=message;
+  document.getElementById("monitored-panel")?.repaintDraft?.();
+}
+
+// Retain the public, ordered diff only. Ignore object key order and never
+// include unknown response fields in the pending read-back or the dialog.
+function restoreProof(report){
+  const relation=({primary,routes})=>({primary,routes});
+  const group=view=>view===null?null:{
+    registered:view.registered,primary:view.primary,push:view.push,session:view.session,
+    monitor:view.monitor,achievement:view.achievement,
+  };
+  const impact=report.high_impact;
+  return JSON.stringify({
+    changed:report.changed,
+    players:report.players.map(({steamid,before,after,bindings})=>({
+      steamid,before:relation(before),after:relation(after),
+      bindings:[bindings.added,bindings.removed,bindings.renamed],
+    })),
+    groups:report.groups.map(({group_id,before,after,session_changed})=>({
+      group_id,before:group(before),after:group(after),session_changed,
+    })),
+    issues:report.issues.map(({code,group_id,steamid})=>[code,group_id,steamid]),
+    impact:[impact.removed_groups,impact.stopped,impact.switched,impact.removed_routes,
+      impact.removed_bindings,impact.changed_sessions],
+  });
+}
+
+function attachRestoreTicket(batch,target,preview,token,expiresAt){
+  const proof=restoreProof(preview);
+  const timer=setTimeout(()=>{
+    if(restoreTickets.has(batch))dismissRestore(batch,"恢复预览已过期，未提交。请重新预览。");
+  },expiresAt-Date.now());
+  restoreTickets.set(batch,{id:target.id,target,proof,token,expiresAt,timer});
+}
 
 // Only retain typed input in this document. Never persist account/session data.
 let pendingInput=null;
@@ -491,6 +555,8 @@ function allowIndependentAction(){
 }
 
 async function postGroupChange(request,rejected){
+  // Even a lost response can mean that the server applied the change.
+  document.getElementById("monitored-panel")?.invalidateHealth?.();
   let response,transportError;
   try{
     response=await API.post(request.path,request.payload);
@@ -531,7 +597,8 @@ const sameRows=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 async function readGroupSnapshot(){
   const [data,bindings]=await Promise.all([API.get("/api/groups"),API.get("/api/bindings")]);
   const groups=data?.groups;
-  if(!groups||typeof groups!=="object"||Array.isArray(groups)||
+  if([data,bindings].some(reply=>reply?.error||reply?.ok===false||reply?.status==="error")||
+     !groups||typeof groups!=="object"||Array.isArray(groups)||
      !Object.values(groups).every(Array.isArray)||!Array.isArray(bindings?.bindings)){
     throw new Error(data?.error||bindings?.error||"群聊或绑定数据不完整");
   }
@@ -544,13 +611,31 @@ async function readGroupSnapshot(){
 
 async function renderGroups(restored=[],restorePlayers=[],filters={}){
   let {groups,binds,gids,players}=await readGroupSnapshot();
+  const prefs=GroupDraft.notifications;
   const c=document.getElementById("content");
   c.innerHTML=`<div class="flex-between mb-20"><h2 class="page-title">群聊管理</h2><div class="flex gap-8"><span id="monitor-group-count" style="color:var(--text-muted)">${gids.length}个监控群</span><button class="btn btn-sm" onclick="refreshGroupNames()">🔄 刷新群列表</button><button class="btn btn-primary btn-sm" onclick="addGroup()">手动添加空监控组</button></div></div>
     <section class="card mb-20" id="group-filters">
       <div class="relation-tools">
         <h3 class="card-title">筛选监控范围</h3>
         <button class="btn btn-sm" id="all-monitors">查看全部监控玩家</button>
+        <button class="btn btn-sm" id="health-check" aria-controls="health-status health-report">监控健康检查</button>
       </div>
+      <p class="form-help" id="health-status" role="status"></p>
+      <details id="health-report" class="mt-8" hidden>
+        <summary>检查明细</summary>
+        <ul id="health-items" aria-label="监控健康检查明细"></ul>
+      </details>
+      <details id="backup-panel" class="mt-8">
+        <summary>监控备份</summary>
+        <p class="form-help">仅备份全部已提交的主群、分发关系、群投递会话、监控与成就开关、监控玩家绑定和备注。不含草稿、配置、密钥、游戏进度或历史记录。</p>
+        <div class="relation-tools mt-8">
+          <button class="btn btn-primary btn-sm" id="backup-create" aria-describedby="backup-guard" disabled>创建备份</button>
+          <button class="btn btn-sm" id="backup-refresh">刷新备份列表</button>
+          <span id="backup-guard" class="form-help"></span>
+        </div>
+        <p class="form-help" id="backup-status" role="status"></p>
+        <ul id="backup-items" aria-label="监控备份列表"></ul>
+      </details>
       <div class="settings-grid">
         <div>
           <label class="form-label" for="group-search">群聊 · 不选时显示全部玩家</label>
@@ -654,6 +739,35 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         <span role="status" id="mapping-status"></span>
       </div>
     </details>
+    <details class="card mb-20" id="notify-panel">
+      <summary>通知偏好 · 按接收群设置</summary>
+      <p class="form-help">玩家设置优先于接收群，群默认继承全局设置。仅控制本群播报，不改变监控、结算或榜单订阅。</p>
+      <div class="relation-tools mt-8">
+        <label for="notify-target">接收群</label>
+        <input class="form-input" id="notify-target" list="monitor-targets" placeholder="选择或输入群号 / 群 OpenID" autocomplete="off">
+        <button class="btn btn-sm" id="notify-load">读取偏好</button>
+      </div>
+      <p class="form-help" role="status" id="notify-status"></p>
+      <div id="notify-editor" hidden>
+        <label class="form-label" for="notify-scope">编辑范围</label>
+        <select class="form-input" id="notify-scope"></select>
+        <div class="settings-grid mt-8">
+          <label>静默时段<select class="form-input" id="notify-quiet"></select></label>
+          <div class="relation-tools" id="notify-hours">
+            <label>开始<select class="form-input" id="notify-start-hour"></select></label>
+            <label>结束<select class="form-input" id="notify-end-hour"></select></label>
+          </div>
+        </div>
+        <p class="form-help" id="notify-effective"></p>
+        <div class="settings-grid mt-8">
+          ${Object.entries(prefs.kinds).map(([kind,label])=>`<label id="notify-row-${kind}">${label}<select class="form-input" id="notify-kind-${kind}"></select></label>`).join("")}
+        </div>
+        <div class="relation-tools mt-8">
+          <button class="btn btn-sm" id="notify-reset">当前范围恢复继承</button>
+          <span class="form-help">修改自动加入下方草稿，核对并提交后生效。</span>
+        </div>
+      </div>
+    </details>
     <section class="card mb-20" id="draft-panel" aria-label="监控关系待提交">
       <div class="relation-tools">
         <strong id="draft-count" role="status"></strong>
@@ -671,26 +785,72 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       </div>
       <div id="quick-result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
     </section>
-    <div class="groups-layout"><div class="card" id="group-list"></div><div class="card" id="group-detail"><div class="empty-state">选择一个群</div></div></div>
+    <div class="groups-layout"><div class="card" id="group-list"></div><div class="card" id="group-detail">
+      <div id="group-detail-header"></div>
+      <div id="group-detail-body"><div class="empty-state">选择一个群</div></div>
+    </div></div>
     <div class="modal-overlay" id="bind-modal"><div class="modal" style="max-width:360px"><div class="modal-title">绑定账号</div>
       <div class="form-group"><label class="form-label">QQ号 / 用户 OpenID</label><input id="bind-qq" class="form-input"></div>
       <div class="form-group"><label class="form-label">备注名（可选）</label><input id="bind-nick" class="form-input"></div>
       <div class="modal-actions"><button class="btn" onclick="document.getElementById('bind-modal').classList.remove('show')">取消</button><button class="btn btn-primary" id="bind-confirm">确认</button></div></div></div>`;
   let sel=gids[0]||null;
   let groupNames=Object.create(null);
-  function renderList(){const l=document.getElementById("group-list");l.innerHTML=gids.map(gid=>{const gname=groupNames[gid]||`群${gid}`;const displayName=gname===gid?gname:`<div style="font-weight:500">${escapeHtml(gname)}</div><div style="font-size:11px;color:var(--text-muted)">${escapeHtml(gid)}</div>`;return`<div class="group-list-item${gid===sel?" active":""}" style="display:flex;justify-content:space-between;align-items:center" onclick="selG(${jsArg(gid)})"><div style="flex:1">${displayName}<span style="color:var(--text-muted);margin-left:8px">(${groups[gid].length}人)</span></div><button class="btn btn-danger btn-sm" style="padding:2px 6px;font-size:11px" onclick="event.stopPropagation();delGroup(${jsArg(gid)})" title="暂存整群删除">删除群</button></div>`}).join("")}
-  window.selG=g=>{sel=g;renderList();renderDetail(g)};
-  async function renderDetail(gid){
-    const ps=groups[gid]||[];const d=document.getElementById("group-detail");
+  const list=document.getElementById("group-list");
+  const groupRows=new Map();
+  const detailHeader=document.getElementById("group-detail-header");
+  const detailBody=document.getElementById("group-detail-body");
+  function listLabel(gid){
+    const name=groupNames[gid]||`群${gid}`;
+    const label=name===gid?escapeHtml(gid):`<div style="font-weight:500">${escapeHtml(name)}</div><div style="font-size:11px;color:var(--text-muted)">${escapeHtml(gid)}</div>`;
+    return label+`<span style="color:var(--text-muted);margin-left:8px">(${groups[gid].length}人)</span>`;
+  }
+  function renderList(){
+    groupRows.clear();
+    list.replaceChildren(...gids.map(gid=>{
+      const row=element("div","","group-list-item");
+      if(gid===sel)row.classList.add("active");
+      row.style.cssText="display:flex;justify-content:space-between;align-items:center";
+      row.onclick=()=>window.selG(gid);
+      const label=element("div");
+      label.style.flex="1";
+      label.innerHTML=listLabel(gid);
+      groupRows.set(gid,{row,label});
+      const remove=element("button","删除群","btn btn-danger btn-sm");
+      remove.style.cssText="padding:2px 6px;font-size:11px";
+      remove.title="暂存整群删除";
+      remove.onclick=event=>{event.stopPropagation();window.delGroup(gid)};
+      row.append(label,remove);
+      return row;
+    }));
+  }
+  window.selG=g=>{
+    if(g===sel)return;
+    groupRows.get(sel)?.row.classList.remove("active");
+    sel=g;
+    groupRows.get(sel)?.row.classList.add("active");
+    renderDetail(g);
+  };
+  function renderDetailHeader(gid){
     const gname=groupNames[gid]||`群${gid}`;
-    let h=`<div class="flex-between mb-16"><div><span class="card-title" style="margin-bottom:0">${escapeHtml(gname)}</span>${gname!==`群${gid}`&&gname!==gid?`<div style="font-size:12px;color:var(--text-muted);margin-top:4px">ID: ${escapeHtml(gid)}</div>`:``}</div><div class="flex gap-8"><button class="btn btn-primary btn-sm" onclick="prepareGroupInput(${jsArg(gid)})">添加或导入</button></div></div>`;
-    if(!ps.length){h+='<div class="empty-state"><span class="mdi mdi-account-off"></span><p>暂无玩家</p></div>';d.innerHTML=h;return}
-    h+='<table class="table"><thead><tr><th></th><th>玩家</th><th style="width:140px">绑定账号</th><th>备注</th><th>状态</th><th>操作</th></tr></thead><tbody>';
+    detailHeader.innerHTML=`<div class="flex-between mb-16"><div><span class="card-title" style="margin-bottom:0">${escapeHtml(gname)}</span>${gname!==`群${gid}`&&gname!==gid?`<div style="font-size:12px;color:var(--text-muted);margin-top:4px">ID: ${escapeHtml(gid)}</div>`:``}</div><div class="flex gap-8"><button class="btn btn-primary btn-sm" onclick="prepareGroupInput(${jsArg(gid)})">添加或导入</button></div></div>`;
+  }
+  async function renderDetail(gid){
+    renderDetailHeader(gid);
+    const ps=groups[gid]||[], d=detailBody;
+    if(!ps.length){
+      d.innerHTML='<div class="empty-state"><span class="mdi mdi-account-off"></span><p>暂无玩家</p></div>';
+      return;
+    }
+    let h='<table class="table"><thead><tr><th></th><th>玩家</th><th style="width:140px">绑定账号</th><th>备注</th><th>状态</th><th>操作</th></tr></thead><tbody>';
     ps.forEach(p=>{const bg=p.gameid?'<span class="badge badge-playing">游戏中</span>':p.personastate>0?'<span class="badge badge-online">在线</span>':'<span class="badge badge-offline">离线</span>';const b=binds[p.sid];const qqCell=b?`<span class="monospace" onclick="editBindNick(${jsArg(p.sid)},${jsArg(b.qq)},${jsArg(b.nickname)})" style="cursor:pointer" title="点击修改备注">${escapeHtml(b.qq)}</span><button class="btn btn-danger btn-sm" style="padding:0 5px;margin-left:6px;font-size:10px" onclick="event.stopPropagation();unbindQQ(${jsArg(p.sid)},${jsArg(b.qq)})" title="解绑">✕</button>`:`<button class="btn btn-sm" onclick="showBindModal(${jsArg(p.sid)})" title="绑定QQ">绑定</button>`;const nickCell=b?`<span onclick="editBindNick(${jsArg(p.sid)},${jsArg(b.qq)},${jsArg(b.nickname)})" style="cursor:pointer;color:var(--accent)" title="点击修改备注">${escapeHtml(b.nickname&&b.nickname!=="*"?b.nickname:"-")}</span>`:"-";h+=`<tr><td><div data-avatar-sid="${escapeAttr(p.sid)}" style="width:28px;height:28px;border-radius:6px;background:var(--bg-tertiary);display:flex;align-items:center;justify-content:center"><span class="mdi mdi-loading mdi-spin" style="font-size:14px;color:var(--text-muted)"></span></div></td><td>${escapeHtml(p.name)}</td><td>${qqCell}</td><td>${nickCell}</td><td>${bg}</td><td><button class="btn btn-danger btn-sm" onclick="stageGroupRemoval(${jsArg(gid)},${jsArg(p.sid)})">暂存移除</button></td></tr>`});
     h+='</tbody></table>';d.innerHTML=h;
-    Promise.all(ps.map(p=>loadAvatar(p.sid).then(av=>{const el=document.querySelector(`[data-avatar-sid="${CSS.escape(String(p.sid))}"]`);if(el&&av)el.innerHTML=`<img src="${safeImageUrl(av)}" style="width:28px;height:28px;border-radius:6px;background:var(--bg-tertiary)">`})));
+    for(const p of ps){
+      const el=document.querySelector(`[data-avatar-sid="${CSS.escape(String(p.sid))}"]`);
+      loadAvatar(p.sid).then(av=>{
+        if(el?.isConnected&&av)el.innerHTML=`<img src="${safeImageUrl(av)}" style="width:28px;height:28px;border-radius:6px;background:var(--bg-tertiary)">`;
+      });
+    }
   }
-  const list=document.getElementById("group-list");
   const search=document.getElementById("group-search");
   const picker=document.getElementById("joined-groups");
   const manual=document.getElementById("quick-group");
@@ -722,6 +882,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   coverageFilter.value=filters.coverage||"any";
   playerSearch.value=filters.query||"";
   let scopeKey="", focusSid="", matching=[], pending=new Map();
+  let scopedPlayers=[], playerRows=new Map();
   let editKey="", policyOverride;
 
   function groupLabel(id){
@@ -743,8 +904,539 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     return el;
   }
 
+  const notifyPanel=byId("notify-panel"),notifyTarget=byId("notify-target"),notifyLoad=byId("notify-load");
+  const notifyScope=byId("notify-scope"),notifyStatus=byId("notify-status"),quietMode=byId("notify-quiet");
+  const startHour=byId("notify-start-hour"),endHour=byId("notify-end-hour");
+  const notificationBatch=()=>groupBatch?.kind==="notifications"?groupBatch:null;
+  let notifyBase=null,notifyLoading=false;
+  function options(select,rows,value){
+    select.replaceChildren(...rows.map(([id,text])=>{
+      const option=element("option",text);
+      option.value=id;
+      return option;
+    }));
+    select.value=value;
+  }
+  function notifyPlayer(sid){
+    return players.has(sid)?playerLabel(players.get(sid)):sid;
+  }
+  function showPreferences(view,sid=""){
+    notifyBase=view;
+    notifyPanel.open=true;
+    notifyTarget.value=view.group_id;
+    options(notifyScope,[["","群默认"],...view.players.map(id=>[id,notifyPlayer(id)])],
+      view.players.includes(sid)?sid:"");
+    if(!startHour.children.length){
+      const hours=Array.from({length:24},(_,h)=>[String(h),String(h).padStart(2,"0")+":00"]);
+      options(startHour,hours,"23");
+      options(endHour,hours,"8");
+    }
+    notifyStatus.textContent=groupLabel(view.group_id)+" · "+view.players.length+" 位玩家 · "+
+      (view.rank_subscribed?"已订阅榜单":"未订阅榜单")+
+      (view.readonly?" · 只读，请检查通知配置文件和权限后重载。":"");
+    paintPreferences();
+  }
+  function lockPreferences(){
+    const batch=notificationBatch();
+    const locked=groupCommit.busy||notifyLoading||!!groupCommit.readRequired||
+      !!batch?.stale||(hasDraft()&&!batch);
+    notifyTarget.disabled=notifyLoad.disabled=locked||!!batch;
+    byId("notify-editor").hidden=!notifyBase;
+    byId("notify-editor").inert=locked||!!notifyBase?.readonly;
+  }
+  function paintPreferences(){
+    lockPreferences();
+    if(!notifyBase)return;
+    const batch=notificationBatch();
+    const settings=batch&&!batch.stale?batch.request.payload.settings:notifyBase.settings;
+    const sid=notifyScope.value,layer=sid?settings.players?.[sid]||{}:settings;
+    const parent=sid?settings:{},defaults=notifyBase.defaults;
+    const inherited=parent.notify_quiet_hours??defaults.notify_quiet_hours;
+    const quiet=layer.notify_quiet_hours;
+    const [start,end]=(quiet||inherited||"23,8").split(",");
+    const custom=quiet!==undefined&&start!==end;
+    options(quietMode,[["","继承 · "+prefs.quietLabel(inherited)],["off","不静默"],["window","指定时段"]],
+      quiet===undefined?"":custom?"window":"off");
+    startHour.value=start;
+    endHour.value=end;
+    startHour.disabled=endHour.disabled=!custom;
+    byId("notify-effective").textContent="当前："+prefs.quietLabel(quiet??inherited)+
+      "。按服务器本地时间，结束整点恢复播报，起止相同表示不静默。";
+    for(const kind of Object.keys(prefs.kinds)){
+      const hidden=kind==="rank"&&!!sid;
+      byId("notify-row-"+kind).hidden=hidden;
+      if(hidden)continue;
+      const enabled=parent.types?.[kind]??defaults.types[kind];
+      options(byId("notify-kind-"+kind),[["","继承 · "+(enabled?"开启":"关闭")],["on","开启"],["off","关闭"]],
+        layer.types?.[kind]===undefined?"":layer.types[kind]?"on":"off");
+    }
+    byId("notify-reset").disabled=!layer.types&&quiet===undefined;
+  }
+  function editPreference(field,value){
+    const previous=notificationBatch(),sid=notifyScope.value;
+    if(!panel.isConnected||!notifyBase||byId("notify-editor").inert||pageDialogResolve||
+       (sid&&!notifyBase.players.includes(sid))||(sid&&field==="rank"))return;
+    const current=previous?.request.payload.settings||notifyBase.settings;
+    const settings=prefs.edit(current,sid,field,value);
+    if(!prefs.diff(current,settings).length)return paintPreferences();
+    const gid=notifyBase.group_id;
+    const lines=prefs.diff(notifyBase.settings,settings).map(row=>
+      (row.sid?notifyPlayer(row.sid):"群默认")+" · "+row.text);
+    groupBatch=lines.length?{
+      kind:"notifications",label:"通知偏好 · "+groupLabel(gid),lines:[lines.join("\n")],previous,base:notifyBase,sid,
+      request:{path:prefs.path,payload:{group_id:gid,revision:notifyBase.revision,settings}},
+    }:null;
+    groupCommit.message=lines.length?"通知偏好已暂存，可继续调整本群其他玩家。":"";
+    groupCommit.result="";
+    byId("draft-review").open=!!lines.length;
+    paintPreferences();
+    renderDraft();
+  }
+  notifyScope.onchange=paintPreferences;
+  for(const kind of Object.keys(prefs.kinds)){
+    const field=byId("notify-kind-"+kind);
+    field.onchange=()=>editPreference(kind,field.value===""?undefined:field.value==="on");
+  }
+  quietMode.onchange=()=>editPreference("quiet",quietMode.value===""?undefined:quietMode.value==="off"?"0,0":
+    startHour.value===endHour.value?"23,8":startHour.value+","+endHour.value);
+  startHour.onchange=endHour.onchange=()=>editPreference("quiet",startHour.value+","+endHour.value);
+  byId("notify-reset").onclick=()=>editPreference("reset");
+  notifyPanel.ontoggle=()=>{
+    if(notifyPanel.open&&!notifyTarget.value)notifyTarget.value=selected.size===1?[...selected.keys()][0]:sel||"";
+  };
+  notifyTarget.oninput=()=>{
+    if(notifyTarget.disabled)return;
+    notifyBase=null;
+    notifyStatus.textContent="";
+    lockPreferences();
+  };
+  async function fetchPreferences(gid){
+    return prefs.view(await API.get(prefs.path+"?group_id="+encodeURIComponent(gid)),gid);
+  }
+  notifyLoad.onclick=async()=>{
+    if(!panel.isConnected||notifyLoad.disabled||pageDialogResolve)return;
+    const gid=notifyTarget.value.trim();
+    if(!gid){notifyStatus.textContent="请先指定接收群。";return}
+    notifyLoading=true;
+    notifyBase=null;
+    lockPreferences();
+    notifyStatus.textContent="正在读取通知偏好…";
+    try{
+      const view=await fetchPreferences(gid);
+      if(panel.isConnected)showPreferences(view);
+    }catch{
+      notifyStatus.textContent="读取失败，请检查登录状态、接收群和通知配置后重试。";
+    }finally{
+      notifyLoading=false;
+      if(panel.isConnected)lockPreferences();
+    }
+  };
+  const restoredPrefs=notificationBatch()||groupCommit.notificationCheck;
+  if(restoredPrefs)showPreferences(restoredPrefs.base,restoredPrefs.sid);
+
+  function discardPreferences(batch,undo){
+    if(groupCommit.notificationCheck===batch&&groupCommit.readRequired==="conflict"){
+      // A removed group can no longer be read. Discard the rejected draft and its stale baseline together.
+      groupCommit.notificationCheck=null;
+      groupCommit.readRequired="";
+      notifyBase=null;
+      notifyStatus.textContent="已撤销过期草稿，请重新选择接收群并读取偏好。";
+      groupCommit.message="";
+    }
+    groupBatch=undo&&notifyBase&&!groupCommit.notificationCheck?batch.previous:null;
+    if(undo&&notifyBase)notifyScope.value=notifyBase.players.includes(batch.sid)?batch.sid:"";
+    paintPreferences();
+  }
+
+  async function readPreferencesBack(batch){
+    const reason=groupCommit.readRequired;
+    try{
+      const {group_id,settings}=batch.request.payload;
+      const fresh=await fetchPreferences(group_id);
+      if(!panel.isConnected||groupCommit.notificationCheck!==batch)return;
+      const matched=!prefs.diff(settings,fresh.settings).length;
+      groupCommit.notificationCheck=null;
+      groupCommit.readRequired="";
+      if(groupBatch===batch){
+        groupBatch=matched?null:{...batch,base:fresh,stale:true,previous:null};
+      }
+      groupCommit.message=matched?(reason==="saved"?"通知偏好已保存并回读。":"当前偏好与草稿一致，请勿重复提交。"):
+        groupBatch?"通知偏好已变化，保留原草稿供核对。请撤销后按最新偏好重新编辑。":
+          "当前通知偏好与提交内容不同，请核对回读结果，勿重复提交。";
+      showPreferences(fresh,batch.sid);
+    }catch{
+      groupCommit.message="通知偏好回读失败，请重新读取核对，勿重复提交。";
+    }
+  }
+
+  const healthButton=byId("health-check"),healthStatus=byId("health-status");
+  const healthReport=byId("health-report"),healthItems=byId("health-items");
+  let healthVersion=0;
+
+  function clearHealth(message){
+    healthItems.replaceChildren();
+    healthReport.hidden=true;
+    healthStatus.textContent=message;
+  }
+
+  function invalidateHealth(){
+    if(!healthVersion)return;
+    healthVersion++;
+    clearHealth("监控关系可能已变化，请重新检查。");
+  }
+
+  function healthRow(issue){
+    const row=element("li");
+    const {code,group_id:gid,steamid:sid,size,limit}=issue;
+    const labels=[];
+    if(gid)labels.push("群 "+groupLabel(gid));
+    if(sid){
+      const steam=players.get(sid)?.steam;
+      labels.push("玩家 "+(steam?steam+" ("+sid+")":sid));
+    }
+    if(code==="capacity_full"||code==="capacity_exceeded")labels.push("主监控 "+size+" / "+limit);
+    row.append(element("strong",healthLabels.get(code)||"未识别的检查项"));
+    if(labels.length)row.append(element("span",labels.join(" · ")));
+    return row;
+  }
+
+  healthButton.onclick=async()=>{
+    if(healthButton.disabled||groupCommit.busy||!panel.isConnected)return;
+    const current=++healthVersion;
+    healthButton.disabled=true;
+    clearHealth("正在检查全部已保存的监控关系，不含草稿…");
+    try{
+      const result=await API.get("/api/groups/health");
+      if(!panel.isConnected||current!==healthVersion)return;
+      const count=n=>Number.isSafeInteger(n)&&n>=0;
+      if(!result||result.error||result.ok===false||result.status==="error"||
+         !count(result.group_count)||!count(result.player_count)||!Array.isArray(result.issues)){
+        throw new Error("invalid health report");
+      }
+      const issues=result.issues;
+      const scope="全部已保存的监控（不含草稿） · "+result.group_count+" 个群 · "+result.player_count+" 位玩家";
+      healthStatus.textContent=scope+" · "+(issues.length?issues.length+" 项需要关注":
+        result.group_count?"未发现异常":"暂无监控关系");
+      if(issues.length){
+        for(const issue of issues)healthItems.append(healthRow(issue));
+        healthReport.hidden=false;
+        healthReport.open=true;
+        healthItems.scrollTop=0;
+      }
+    }catch(error){
+      if(!panel.isConnected||current!==healthVersion)return;
+      const status=Number(error?.response?.status??error?.statusCode??error?.status);
+      clearHealth([401,403].includes(status)?"请登录有权限的管理账号后重新检查。":
+        "健康检查失败，请检查管理后台连接后重试。");
+    }finally{
+      healthButton.disabled=false;
+    }
+  };
+
+  const backupPanel=byId("backup-panel"),backupItems=byId("backup-items");
+  const backupCreate=byId("backup-create"),backupRefresh=byId("backup-refresh");
+  const backupStatus=byId("backup-status"),backupGuard=byId("backup-guard");
+  const backupPath="/api/groups/backups";
+  const previewButtons=new Set();
+  let backupLoading=false,backupReady=false;
+
+  function syncBackupControls(){
+    const busy=groupCommit.busy||backupLoading;
+    const reason=groupBatch?.kind==="restore"?"请先取消当前恢复预览。":
+      groupCommit.readRequired?"请先重新读取监控关系并核对结果。":
+      hasDraft()?"请先提交或撤销现有草稿。":
+      mappingEdit||quickInput()?"请先处理未提交的导入或映射输入。":"";
+    backupGuard.textContent=reason;
+    backupRefresh.disabled=busy||groupBatch?.kind==="restore"||!!groupCommit.restoreCheck;
+    backupCreate.disabled=busy||!backupReady||!!reason;
+    for(const button of previewButtons)button.disabled=backupCreate.disabled;
+  }
+
+  function backupSummary(item){
+    if(typeof item?.id!=="string"||!/^[0-9a-f]{32}$/.test(item.id))throw new Error();
+    const {id,valid,version,created_at,group_count,player_count}=item;
+    if(valid===false)return {id,valid};
+    const count=n=>Number.isSafeInteger(n)&&n>=0;
+    if(valid!==true||version!==1||!count(group_count)||!count(player_count)||
+       typeof created_at!=="string"||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(created_at)||
+       new Date(created_at).toISOString()!==created_at.replace("Z",".000Z"))throw new Error();
+    return {id,valid,version,created_at,group_count,player_count};
+  }
+
+  function backupRow(item){
+    const shortId="#"+item.id.slice(0,8);
+    if(!item.valid)return element("li",shortId+" · 校验失败，不可用","draft-warning");
+    const row=element("li");
+    row.append(element("strong",new Date(item.created_at).toLocaleString("zh-CN",{hour12:false})),
+      element("span",item.group_count+" 个群 · "+item.player_count+" 位玩家"),
+      element("span","v"+item.version+" · "+shortId));
+    const button=element("button","预览恢复","btn btn-sm");
+    button.setAttribute("aria-label","预览恢复备份 "+shortId);
+    button.onclick=()=>previewRestore(item,button);
+    previewButtons.add(button);
+    row.append(button);
+    return row;
+  }
+
+  async function readBackupList(){
+    const result=await API.get(backupPath);
+    if(result?.error||result?.status==="error"||result?.ok===false||!Array.isArray(result?.backups))throw result;
+    const items=result.backups.map(backupSummary);
+    if(new Set(items.map(item=>item.id)).size!==items.length)throw new Error();
+    return items;
+  }
+
+  function showBackupList(items,created=null){
+    previewButtons.clear();
+    backupItems.replaceChildren();
+    for(const item of items)backupItems.append(backupRow(item));
+    backupItems.scrollTop=0;
+    backupStatus.textContent=(created?"已创建备份 #"+created.id.slice(0,8)+"。":"")+
+      (items.length?"共 "+items.length+" 份备份 · 时间按本地时区显示":"暂无监控备份。");
+    backupReady=true;
+  }
+
+  async function loadBackups(create=false){
+    if(!panel.isConnected||backupLoading||groupCommit.busy||pageDialogResolve||
+       groupBatch?.kind==="restore"||groupCommit.restoreCheck)return;
+    syncBackupControls();
+    if(create&&backupCreate.disabled)return;
+    backupLoading=true;
+    backupReady=false;
+    previewButtons.clear();
+    backupItems.replaceChildren();
+    backupStatus.textContent=create?"正在备份已提交的监控关系…":"正在读取备份列表…";
+    let created=null;
+    try{
+      if(create){
+        groupCommit.busy=true;
+        renderDraft();
+        const result=await API.post(backupPath,{});
+        if(!panel.isConnected)return;
+        if(result?.ok!==true||result.error||result.status==="error"||result.backup?.valid!==true)throw result;
+        created=backupSummary(result.backup);
+        backupStatus.textContent="备份已创建，正在核对列表…";
+      }else syncBackupControls();
+      const items=await readBackupList();
+      if(!panel.isConnected)return;
+      if(created&&!items.some(item=>sameRows(item,created)))throw new Error();
+      showBackupList(items,created);
+    }catch(error){
+      if(!panel.isConnected)return;
+      const status=Number(error?.response?.status??error?.statusCode??error?.status);
+      const denied=[401,403].includes(status);
+      if(create&&!created){
+        backupStatus.textContent=denied?"请登录有权限的管理账号后刷新列表。":
+          status===409?"创建被拒绝，请检查监控健康状态并核对已保存的数据后刷新列表。":
+          "创建结果未知，请先刷新备份列表核对，勿重复创建。";
+      }else{
+        backupStatus.textContent=(created?"备份已创建，列表核对失败，勿重复创建。":"读取备份列表失败。")+
+          (denied?"请登录有权限的管理账号后刷新列表。":"请检查后台连接和备份目录权限，再刷新备份列表。");
+      }
+    }finally{
+      backupLoading=false;
+      if(create){
+        groupCommit.busy=false;
+        byId("monitored-panel")?.repaintDraft?.();
+      }else if(panel.isConnected)syncBackupControls();
+    }
+  }
+  backupPanel.ontoggle=()=>{if(backupPanel.open)return loadBackups()};
+  backupRefresh.onclick=()=>loadBackups();
+  backupCreate.onclick=()=>loadBackups(true);
+  inputIds.oninput=syncBackupControls;
+
+  // Display only the public schema. A malformed diff is not an empty restore.
+  function restoreDetails(report){
+    const requireValid=ok=>{if(!ok)throw new Error("invalid restore preview")};
+    const count=n=>Number.isSafeInteger(n)&&n>=0;
+    const sid=s=>typeof s==="string"&&/^\d{17}$/.test(s);
+    const gid=g=>typeof g==="string"&&/^(?:\d+|[A-Za-z0-9_-]{8,128})$/.test(g);
+    const list=(values,valid)=>Array.isArray(values)&&values.every(valid);
+    const {changed,players:changes,groups:affected,issues,high_impact:h}=report;
+    requireValid(Array.isArray(changes)&&Array.isArray(affected)&&Array.isArray(issues)&&
+      changed===!!(changes.length||affected.length));
+    const impact=[["removed_groups","移除群"],["stopped","停止监控"],["switched","切主"],
+      ["removed_routes","移除分发"],["removed_bindings","移除绑定"],["changed_sessions","投递会话变化"]];
+    requireValid(impact.every(([key])=>count(h[key])));
+    const warning=impact.filter(([key])=>h[key]).map(([key,label])=>label+" "+h[key]).join(" · ");
+    const lines=["按备份替换已保存的监控关系，不回退游戏进度。以下包含筛选范围外的变化。"];
+    function relation({primary,routes}){
+      requireValid((primary===null||gid(primary))&&(routes===null||list(routes,gid)));
+      return relationLabel({primary,routes:routes||[]})+(routes?.length===0?"（显式空列表）":"");
+    }
+    for(const {steamid,before,after,bindings:b} of changes){
+      requireValid(sid(steamid)&&[b.added,b.removed,b.renamed].every(count));
+      const bindings=b.added||b.removed||b.renamed?
+        "｜绑定新增 "+b.added+"、移除 "+b.removed+"、备注变更 "+b.renamed:"";
+      lines.push("玩家 "+steamid+"｜"+relation(before)+" → "+relation(after)+bindings);
+    }
+    function groupView(view){
+      if(view===null)return "不存在";
+      const {registered,primary,push,session,monitor,achievement}=view;
+      requireValid(list(primary,sid)&&list(push,sid)&&typeof registered==="boolean"&&typeof session==="boolean"&&
+        [monitor,achievement].every(value=>value===null||typeof value==="boolean"));
+      const flag=value=>value===null?"默认":value?"开":"关";
+      return (registered?"已登记":"仅分发")+"，主监控 "+(primary.join("、")||"无")+"，分发 "+(push.join("、")||"无")+
+        "，投递会话"+(session?"已配置":"缺失")+"，监控 "+flag(monitor)+"，成就 "+flag(achievement);
+    }
+    for(const {group_id:id,before,after,session_changed} of affected){
+      requireValid(gid(id)&&typeof session_changed==="boolean");
+      lines.push("群 "+groupLabel(id)+"｜"+groupView(before)+" → "+groupView(after)+
+        (session_changed?"（投递会话变化）":""));
+    }
+    for(const {code,group_id:id,steamid} of issues){
+      requireValid(healthLabels.has(code)&&(id===undefined||gid(id))&&(steamid===undefined||sid(steamid)));
+      lines.push("恢复后需关注："+healthLabels.get(code)+(id?" · 群 "+groupLabel(id):"")+(steamid?" · 玩家 "+steamid:""));
+    }
+    return {lines,warning};
+  }
+
+  async function previewRestore(item,button){
+    if(!panel.isConnected||!previewButtons.has(button)||pageDialogResolve)return;
+    syncBackupControls();
+    if(button.disabled)return;
+    groupCommit.busy=true;
+    const started=Date.now();
+    try{
+      renderDraft();
+      backupStatus.textContent="正在核对备份与已保存的监控关系…";
+      const result=await API.post(backupPath+"/preview",{backup_id:item.id});
+      if(!panel.isConnected)return;
+      if(result?.ok!==true||result.error||result.status==="error")throw result;
+      const {preview,token,expires_in:ttl}=result;
+      const details=restoreDetails(preview);
+      if(!preview.changed){
+        if(token!==null||ttl!==0)throw new Error();
+        backupStatus.textContent="监控关系与备份一致，无需恢复。";
+        return;
+      }
+      if(typeof token!=="string"||!/^[a-f0-9]{64}$/.test(token)||
+         !Number.isSafeInteger(ttl)||ttl<=0||ttl>180)throw new Error();
+      const expiresAt=started+ttl*1000;
+      if(Date.now()>=expiresAt){
+        backupStatus.textContent="恢复预览已过期，请重新预览。";
+        return;
+      }
+      if(hasDraft()||quickInput()||mappingEdit||groupCommit.readRequired){
+        backupStatus.textContent="编辑状态已变化，请先处理现有内容再重新预览。";
+        return;
+      }
+      const batch={kind:"restore",label:"恢复预览 #"+item.id.slice(0,8),...details};
+      attachRestoreTicket(batch,item,preview,token,expiresAt);
+      backupStatus.textContent="已在草稿区展示恢复预览，尚未写入。";
+      queueBatch(batch,"请核对差异后确认恢复，或取消预览。凭据将于 "+new Date(expiresAt).toLocaleTimeString("zh-CN")+" 失效。");
+    }catch(error){
+      if(!panel.isConnected)return;
+      const status=Number(error?.response?.status??error?.statusCode??error?.status);
+      backupStatus.textContent=[401,403].includes(status)?"请登录有权限的管理账号后重新预览。":
+        status===409?"备份或监控关系存在冲突，请核对群归属并刷新列表后重新预览。":
+        "恢复预览失败，请检查备份与后台连接后重新预览。";
+    }finally{
+      groupCommit.busy=false;
+      byId("monitored-panel")?.repaintDraft?.();
+    }
+  }
+
+  async function cancelRestore(batch){
+    const ticket=restoreTickets.get(batch);
+    if(!ticket||Date.now()>=ticket.expiresAt){
+      dismissRestore(batch,"恢复预览已过期，未提交。请重新预览。");
+      return;
+    }
+    clearTimeout(ticket.timer);
+    groupCommit.busy=true;
+    let message="本页已关闭预览，服务端取消结果未核实。凭据到期失效，未提交恢复。";
+    try{
+      renderDraft();
+      const result=await API.post(backupPath+"/cancel",{backup_id:ticket.id,token:ticket.token});
+      if(result?.ok===true&&!result.error&&result.status!=="error")message="已取消恢复预览，未提交恢复。";
+    }catch(error){
+      if(Number(error?.response?.status??error?.statusCode??error?.status)===409)
+        message="恢复预览已过期或失效，未提交恢复。";
+    }finally{
+      groupCommit.busy=false;
+      dismissRestore(batch,message);
+    }
+  }
+
+  async function confirmRestore(batch){
+    const ticket=restoreTickets.get(batch);
+    const expired=()=>dismissRestore(batch,"恢复预览已过期，未提交。请重新预览。");
+    if(!ticket||Date.now()>=ticket.expiresAt)return expired();
+    const question=["确认按备份 #"+ticket.id.slice(0,8)+" 整批替换监控关系？",
+      "将先保存恢复前备份。确认后会写入全部变更，不仅是当前筛选范围。",
+      batch.warning&&"高影响："+batch.warning,...batch.lines].filter(Boolean).join("\n\n");
+    if(!await pageConfirm(question))return;
+    if(!panel.isConnected||batch!==groupBatch||restoreTickets.get(batch)!==ticket)return;
+    if(Date.now()>=ticket.expiresAt)return expired();
+    if(groupCommit.readRequired||groupDraft.rows.size||quickInput()||mappingEdit){
+      groupCommit.message="编辑状态已变化，未提交。请取消预览并核对输入。";
+      return;
+    }
+
+    // Retire the only local credential before the first write. A lost reply
+    // must never leave a batch that can be submitted again.
+    clearTimeout(ticket.timer);
+    restoreTickets.delete(batch);
+    groupBatch=null;
+    groupDraft=GroupDraft.create();
+    const check={target:ticket.target,proof:ticket.proof,protection:null};
+    groupCommit.restoreCheck=check;
+    groupCommit.readRequired="unknown";
+    groupCommit.message=backupStatus.textContent="正在恢复监控关系，请勿重复提交…";
+    invalidateHealth();
+    renderDraft();
+    try{
+      const result=await API.post(backupPath+"/confirm",{backup_id:ticket.id,token:ticket.token,confirmed:true});
+      if(result?.ok!==true||result.error||result.status==="error")throw result;
+      const saved=backupSummary(result.before_backup);
+      if(!saved.valid||saved.id===ticket.id||restoreProof(result.preview)!==ticket.proof)throw new Error();
+      check.protection=saved;
+    }catch(error){
+      const status=Number(error?.response?.status??error?.statusCode??error?.status);
+      if([400,401,403,409,422].includes(status)){
+        groupCommit.readRequired="conflict";
+        groupCommit.message=[401,403].includes(status)?"恢复被拒绝，请登录有权限的账号，重新读取关系并预览。":
+          "恢复被拒绝，预览已失效或数据冲突。请重新读取关系并预览。";
+      }else{
+        groupCommit.message="恢复结果未知。请重新读取关系和备份核对，勿重复提交。";
+      }
+      if(panel.isConnected)backupStatus.textContent=groupCommit.message;
+      return;
+    }
+    groupCommit.readRequired="saved";
+    groupCommit.message="恢复已提交，正在回读监控关系与保护副本…";
+    if(panel.isConnected)await readBack();
+  }
+
+  // The server verifies the full projection (including private bindings,
+  // switches and sessions) against disk. Check the independently readable
+  // group membership and player roles here, not the current filtered view.
+  function matchesRestore(snapshot,check){
+    const {players:changes,groups:affected}=JSON.parse(check.proof);
+    if(snapshot.gids.length!==check.target.group_count||snapshot.players.size!==check.target.player_count)return false;
+    for(const {group_id:id,after} of affected){
+      const rows=snapshot.groups[id];
+      if(after===null){
+        if(Object.hasOwn(snapshot.groups,id))return false;
+      }else if(!Array.isArray(rows)||
+        !sameRows(rows.filter(row=>!row.is_push_group).map(row=>row.sid),after.primary)||
+        !sameRows(rows.filter(row=>row.is_push_group).map(row=>row.sid).sort(),after.push))return false;
+    }
+    for(const {steamid,after} of changes){
+      const player=snapshot.players.get(steamid);
+      if(after.primary===null){
+        if(player)return false;
+      }else if(player?.primary!==after.primary||
+        !sameRows([...player.routes].sort(),(after.routes||[]).slice().sort()))return false;
+    }
+    return true;
+  }
+
   function stage(actions){
-    if(groupCommit.busy||!panel.isConnected||groupCommit.readRequired==="saved")return;
+    if(groupCommit.busy||!panel.isConnected||groupCommit.readRequired==="saved"||
+       groupCommit.restoreCheck||groupCommit.notificationCheck)return;
     if(groupBatch){toast("请先提交或撤销当前独立批次。","error");return}
     try{
       groupDraft=GroupDraft.apply(groupDraft,players,actions);
@@ -767,7 +1459,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       const platform=item.preferredSession?.split(":")[0];
       changes.push(item.preferred?"切主至 "+groupLabel(item.preferred)+(platform?" · "+platform:"")+
         (item.autoAdded?"（自动补齐）":""):"自动晋升剩余分发群");
-      changes.push(item.keepOld?"原主群转分发":"移除原主群");
+      changes.push(item.keepOld?"原主群转分发":
+        "移除原主群 "+groupLabel(item.primary)+"，该群不再接收此玩家的通知");
     }
     return changes.join(" · ");
   }
@@ -780,15 +1473,19 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     box.type="checkbox";
     box.value=p.sid;
     box.checked=checked.has(p.sid);
+    row.selectionBox=box;
     box.onchange=()=>{
       if(box.checked)checked.add(p.sid);else checked.delete(p.sid);
-      focusSid="";
-      renderPlayers();
+      selectionChanged();
     };
     const body=element("span");
-    body.append(element("strong",playerLabel(p)),
-      element("span","主群："+(p.primary?groupLabel(p.primary):"未知")),
-      element("span","分发："+(Array.from(p.routes,groupLabel).join("、")||"无")));
+    const primary=element("span"), routes=element("span");
+    row.refreshNames=()=>{
+      primary.textContent="主群："+(p.primary?groupLabel(p.primary):"未知");
+      routes.textContent="分发："+(Array.from(p.routes,groupLabel).join("、")||"无");
+    };
+    row.refreshNames();
+    body.append(element("strong",playerLabel(p)),primary,routes);
     if(selected.size>1){
       const missing=[...selected.keys()].filter(id=>id!==p.primary&&!p.routes.has(id));
       body.append(element("span","已覆盖 "+(selected.size-missing.length)+"/"+selected.size+
@@ -796,15 +1493,35 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     }
     if(pending.has(p.sid))body.append(element("span","待提交："+summary(pending.get(p.sid)),"pending-change"));
     label.append(box,body);
-    const edit=element("button",focusSid===p.sid?"编辑中":"单独编辑","btn btn-sm");
-    edit.setAttribute("aria-pressed",String(focusSid===p.sid));
+    const edit=element("button","","btn btn-sm");
+    row.refreshFocus=()=>{
+      const active=focusSid===p.sid;
+      edit.textContent=active?"编辑中":"单独编辑";
+      edit.setAttribute("aria-pressed",String(active));
+    };
+    row.refreshFocus();
     edit.onclick=()=>{
-      focusSid=focusSid===p.sid?"":p.sid;
-      renderPlayers();
+      setEditFocus(focusSid===p.sid?"":p.sid);
       if(focusSid)byId("relation-editor").scrollIntoView({block:"nearest"});
     };
     row.append(label,edit);
     return row;
+  }
+
+  function setEditFocus(sid){
+    const previous=focusSid;
+    focusSid=sid;
+    if(previous!==sid){
+      playerRows.get(previous)?.refreshFocus();
+      playerRows.get(sid)?.refreshFocus();
+    }
+    // 即使没有单独编辑，勾选变化也要重新绑定候选操作的玩家范围。
+    renderEditor();
+  }
+
+  function selectionChanged(){
+    renderPlayerCount();
+    setEditFocus("");
   }
 
   function renderPlayers(){
@@ -823,7 +1540,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       "主群和分发均计入覆盖范围，任一所选群符合角色即可。":
       "选择两个以上群聊可筛选共同或部分监控。")+"切换范围只重置勾选，保留待提交变更。";
     byId("monitor-scope").textContent=selected.size?"所选 "+selected.size+" 个群的玩家":"全部监控玩家";
-    const visible=[...players.values()].filter(p=>{
+    scopedPlayers=[...players.values()].filter(p=>{
       if(!selected.size)return true;
       const {primary,push,count}=monitorCoverage(p,selected);
       if(!count || (coverage==="common"&&count!==selected.size) ||
@@ -832,60 +1549,116 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     });
     if(restorePlayers.length){
       const previous=new Set(restorePlayers);
-      for(const p of visible)if(previous.has(p.sid))checked.add(p.sid);
+      for(const p of scopedPlayers)if(previous.has(p.sid))checked.add(p.sid);
       restorePlayers=[];
     }
-    const query=playerSearch.value.trim().toLowerCase();
-    matching=visible.filter(p=>[p.sid,p.name,p.steam,binds[p.sid]?.nickname]
-      .some(value=>String(value||"").toLowerCase().includes(query)));
     pending=new Map(GroupDraft.details(groupDraft).map(item=>[item.sid,item]));
-    const hidden=checked.size-matching.filter(p=>checked.has(p.sid)).length;
-    byId("player-count").textContent="匹配 "+matching.length+" / "+visible.length+" · 已选 "+checked.size+
-      (hidden?"（搜索隐藏 "+hidden+"）":"");
+    // 范围或草稿变化时重建行内明细；仅变更勾选和编辑对象时原地更新。
+    playerRows.clear();
+    filterPlayers();
     renderDraft();
-    const scroll=playerList.scrollTop;
-    playerList.replaceChildren(...matching.map(playerRow));
-    if(!matching.length)playerList.textContent=visible.length?"没有匹配的玩家":"当前范围暂无玩家";
-    playerList.scrollTop=scroll;
     renderEditor();
   }
 
-  function routeRow(group,ids,fallback){
+  function filterPlayers(){
+    const query=playerSearch.value.trim().toLowerCase();
+    matching=query?scopedPlayers.filter(p=>[p.sid,p.name,p.steam,binds[p.sid]?.nickname]
+      .some(value=>String(value||"").toLowerCase().includes(query))):scopedPlayers;
+    const nextRows=new Map();
+    for(const p of matching){
+      nextRows.set(p.sid,playerRows.get(p.sid)||playerRow(p));
+    }
+    const scroll=playerList.scrollTop;
+    playerRows=nextRows;
+    renderPlayerCount();
+    playerList.replaceChildren(...playerRows.values());
+    if(!matching.length)playerList.textContent=scopedPlayers.length?"没有匹配的玩家":"当前范围暂无玩家";
+    playerList.scrollTop=scroll;
+  }
+
+  function renderPlayerCount(){
+    let hidden=0;
+    if(matching.length!==scopedPlayers.length){
+      for(const sid of checked)if(!playerRows.has(sid))hidden++;
+    }
+    byId("player-count").textContent="匹配 "+matching.length+" / "+scopedPlayers.length+" · 已选 "+checked.size+
+      (hidden?"（搜索隐藏 "+hidden+"）":"");
+  }
+
+  // 只索引编辑范围内已有的关系与草稿，不枚举所有玩家和群的组合。
+  function indexCandidates(ids,groups){
+    const index=new Map();
+    const sessions=new Map(groups.filter(g=>!g.blocked).map(g=>[g.id,g.session]));
+    function entry(id){
+      if(!index.has(id))index.set(id,{
+        existing:0,covered:new Set(),locked:new Set(),active:new Set(),edited:new Set(),
+      });
+      return index.get(id);
+    }
+    for(const sid of ids){
+      const p=players.get(sid), change=pending.get(sid);
+      const removed=change&&new Set(change.removed);
+      for(const id of [p.primary,...p.routes]){
+        if(!id)continue;
+        const item=entry(id);
+        if(item.covered.has(sid))continue;
+        item.existing++;
+        // 明确移除的原分发仍计为已覆盖，批量补齐不覆盖移除意图。
+        item.covered.add(sid);
+        if(id===p.primary||id===change?.preferred)item.locked.add(sid);
+        else if(removed?.has(id))item.edited.add(sid);
+        else item.active.add(sid);
+      }
+    }
+    for(const sid of ids){
+      const change=pending.get(sid);
+      if(!change)continue;
+      if(change.preferred)entry(change.preferred).locked.add(sid);
+      for(const g of change.added){
+        const item=entry(g.id);
+        if(item.covered.has(sid))continue;
+        item.covered.add(sid);
+        // 同号群只在草稿锁定的会话上显示新增，目录外不推断会话。
+        if(item.locked.has(sid)||sessions.get(g.id)!==g.session)continue;
+        item.active.add(sid);
+        item.edited.add(sid);
+      }
+    }
+    return index;
+  }
+
+  function routeRow(group,ids,fallback,item){
     const {id}=group;
     const row=element("div","","relation-row");
     const label=element("label");
     const box=element("input");
     box.type="checkbox";
     box.value=group.session||id;
-    const eligible=ids.filter(sid=>players.get(sid).primary!==id&&pending.get(sid)?.preferred!==id);
-    const hasRoute=sid=>players.get(sid).routes.has(id)?
-      !pending.get(sid)?.removed.includes(id):pending.get(sid)?.added.some(g=>g.id===id&&g.session===group.session);
-    const active=group.blocked?[]:eligible.filter(hasRoute);
-    const edited=eligible.filter(sid=>Boolean(hasRoute(sid))!==players.get(sid).routes.has(id));
-    const locked=ids.length-eligible.length;
-    box.checked=active.length>0&&active.length===eligible.length;
-    box.indeterminate=active.length>0&&active.length<eligible.length;
-    box.disabled=fallback||!eligible.length||group.blocked||(group.offline&&!active.length);
+    const locked=item?.locked.size||0;
+    const eligible=ids.length-locked;
+    const active=group.blocked?0:item?.active.size||0;
+    box.checked=active>0&&active===eligible;
+    box.indeterminate=active>0&&active<eligible;
+    box.disabled=fallback||!eligible||group.blocked||(group.offline&&!active);
     box.onchange=()=>{
       const add=box.checked&&!group.offline;
-      const affected=add?eligible.filter(sid=>!hasRoute(sid)):active;
+      const affected=ids.filter(sid=>add?
+        !item?.locked.has(sid)&&!item?.active.has(sid):item?.active.has(sid));
       stage(affected.map(sid=>({sid,type:add?"add":"unshare",group})));
     };
     const body=element("span");
     body.append(element("strong",[group.name||"未命名群",id,group.platform].filter(Boolean).join(" · ")),
-      element("span","分发 "+active.length+"/"+eligible.length+(locked?" · 主群保护 "+locked+" 人":"")+
+      element("span","分发 "+active+"/"+eligible+(locked?" · 主群保护 "+locked+" 人":"")+
         (group.blocked?" · 同号会话冲突":group.offline?" · 目录外，仅可操作已有关系":"")));
     label.append(box,body);
     row.append(label);
-    if(!fallback&&!group.blocked&&edited.length){
+    if(!fallback&&!group.blocked&&item?.edited.size){
       const restore=element("button","恢复","btn btn-sm");
-      restore.onclick=()=>stage(edited.map(sid=>({sid,type:"restore",group:id})));
+      restore.onclick=()=>stage(ids.filter(sid=>item.edited.has(sid))
+        .map(sid=>({sid,type:"restore",group:id})));
       row.append(restore);
     }
-    const canPromote=!group.offline||ids.every(sid=>{
-      const p=players.get(sid);
-      return p.primary===id||p.routes.has(id);
-    });
+    const canPromote=!group.offline||item?.existing===ids.length;
     const original=ids.length===1&&players.get(ids[0]).primary===id;
     const removing=original&&pending.get(ids[0])?.removed.includes(id);
     if(original&&!pending.get(ids[0])?.preferred){
@@ -968,30 +1741,34 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const groups=available.map(g=>({...g,blocked:
       (selected.has(g.id)&&selected.get(g.id).session!==g.session)||
       (pinned.has(g.id)&&pinned.get(g.id)!==g.session)}));
-    for(const sid of ids){
-      const p=players.get(sid);
-      for(const id of [p.primary,...p.routes]){
-        if(!id||listed.has(id))continue;
-        listed.add(id);
-        groups.push({id,name:groupNames[id],offline:true});
-      }
+    const index=indexCandidates(ids,groups);
+    for(const [id,item] of index){
+      if(item.existing&&!listed.has(id))groups.push({id,name:groupNames[id],offline:true});
     }
     const query=routeSearch.value.trim().toLowerCase();
     const matches=groups.filter(g=>[g.id,g.name].some(v=>String(v||"").toLowerCase().includes(query)));
     const fill=(button,targets)=>{
-      const actions=[];
+      const incomplete=[];
+      let count=0;
       for(const group of targets){
         if(pinned.has(group.id)&&pinned.get(group.id)!==group.session)continue;
-        for(const sid of ids){
-          const p=players.get(sid), change=pending.get(sid);
-          if(p.primary!==group.id&&!p.routes.has(group.id)&&!change?.added.some(g=>g.id===group.id))
-            actions.push({sid,type:"fill",group});
-        }
+        const missing=ids.length-(index.get(group.id)?.covered.size||0);
+        if(!missing)continue;
+        incomplete.push(group);
+        count+=missing;
       }
       button.hidden=fallback;
-      button.disabled=!actions.length;
-      button.onclick=()=>stage(actions);
-      return actions.length;
+      button.disabled=!count;
+      // 只在点击时展开缺失配对，保持原有的群、玩家顺序和一次撤销边界。
+      button.onclick=()=>{
+        const actions=[];
+        for(const group of incomplete){
+          const covered=index.get(group.id)?.covered;
+          for(const sid of ids)if(!covered?.has(sid))actions.push({sid,type:"fill",group});
+        }
+        stage(actions);
+      };
+      return count;
     };
     const fillSelected=byId("fill-missing");
     const count=fill(fillSelected,selected.values());
@@ -1000,28 +1777,56 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     fill(byId("fill-matches"),matches.filter(g=>!g.offline&&!g.blocked&&
       (platformCounts.get(g.id)===1||selected.has(g.id))));
     const scroll=routeList.scrollTop;
-    routeList.replaceChildren(...matches.map(group=>routeRow(group,ids,fallback)));
+    routeList.replaceChildren(...matches.map(group=>routeRow(group,ids,fallback,index.get(group.id))));
     if(!matches.length)routeList.textContent="没有匹配的群聊";
     routeList.scrollTop=scroll;
   }
 
-  function reviewLine(item){
-    const player=players.get(item.sid);
-    const name=player?playerLabel(player):item.sid+"（已不在当前监控中）";
-    const base="原主群 "+groupLabel(item.primary);
-    const stale=player&&(player.primary!==item.primary||player.routes.size!==item.routes.length||
-      item.routes.some(id=>!player.routes.has(id)));
-    const current=stale?"（关系已变化：当前主群 "+groupLabel(player.primary)+"，分发 "+
-      ([...player.routes].map(groupLabel).join("、")||"无")+"）":"";
-    return name+"｜"+base+current+" → "+summary(item);
+  function relationLabel({primary,routes}){
+    return (primary?"主群 "+groupLabel(primary):"无监控")+"，"+
+      (routes.length?"分发 "+routes.map(groupLabel).join("、"):"无分发");
   }
 
-  function reviewRow(item,visible){
+  function reviewLine(item,visible){
+    const player=players.get(item.sid);
+    const name=player?playerLabel(player):item.sid+"（已不在当前监控中）";
+    const stale=player&&(player.primary!==item.primary||player.routes.size!==item.routes.length||
+      item.routes.some(id=>!player.routes.has(id)));
+    const current=stale?"（关系已变化：当前"+relationLabel({primary:player.primary,routes:[...player.routes]})+"）":"";
+    const {after}=item;
+    const result=item.effect==="auto"?
+      "主群由服务端判定（候选："+after.candidates.map(groupLabel).join("、")+
+      (after.candidates.length>1?"；其余候选仍作分发":"")+"；无合格候选则整批拒绝）"+
+      (after.routes.length?"，保留分发 "+after.routes.map(groupLabel).join("、"):""):
+      relationLabel(after);
+    return (visible?"":"[筛选外] ")+name+"｜原"+relationLabel(item)+" → "+result+
+      "｜"+summary(item)+current;
+  }
+
+  // The panel and confirmation use the same scope and count each player once.
+  function reviewDraft(entries){
+    const visible=new Set(matching.map(p=>p.sid));
+    const rows=[];
+    let hidden=0,stops=0,switches=0,dropped=0;
+    for(const item of entries){
+      const shown=visible.has(item.sid);
+      if(!shown)hidden++;
+      if(item.effect==="stop")stops++;
+      if(item.keepOld!==null)switches++;
+      if(item.keepOld===false)dropped++;
+      rows.push({item,line:reviewLine(item,shown)});
+    }
+    const scope=hidden?"（含筛选外 "+hidden+" 位）":"";
+    const impact="切主 "+switches+" 人"+(dropped?"（其中 "+dropped+" 人移除原主群）":"")+
+      " · 停止监控 "+stops+" 人"+(stops?"（同时清理绑定）":"");
+    return {rows,scope,impact};
+  }
+
+  function reviewRow({item,line}){
     const {sid}=item;
     const row=element("div","","draft-item");
     row.dataset.sid=sid;
-    row.append(element("div",(visible?"":"[筛选外] ")+reviewLine(item),
-      item.effect==="stop"?"draft-warning":""));
+    row.append(element("div",line,item.effect==="stop"||item.keepOld===false?"draft-warning":""));
     const tools=element("div","","relation-tools");
     function undoChoice(label,type,group){
       const button=element("button",label,"btn btn-sm");
@@ -1041,46 +1846,66 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
 
   function renderDraft(){
     const {busy,readRequired,message}=groupCommit;
-    const visible=new Set(matching.map(p=>p.sid));
-    const entries=[...pending.values()];
-    const hidden=entries.filter(item=>!visible.has(item.sid)).length;
-    const stops=entries.filter(item=>item.effect==="stop").length;
-    const switches=entries.filter(item=>item.keepOld!==null).length;
+    const restoring=groupBatch?.kind==="restore";
+    const notifying=notificationBatch();
+    lockPreferences();
+    syncBackupControls();
+    healthButton.inert=busy;
     if(groupBatch){
-      byId("draft-count").textContent=groupBatch.label+" · 1 批待提交";
-      byId("draft-summary").textContent="查看独立批次明细 · 目标已固定，修改前请撤销";
+      byId("draft-count").textContent=groupBatch.label+(restoring?" · 未写入":" · 1 批待提交");
+      byId("draft-summary").textContent=restoring?"查看恢复差异 · 整批预览，不可拆分":
+        notifying?"查看通知偏好变更 · "+(notifying.stale?"草稿已过期":"仅本接收群"):"查看独立批次明细 · 目标已固定，修改前请撤销";
       const item=element("div",groupBatch.lines.join("\n"),"draft-item");
       item.style.whiteSpace="pre-wrap";
-      byId("draft-items").replaceChildren(item);
+      const warning=restoring&&groupBatch.warning;
+      byId("draft-items").replaceChildren(...(warning?[element("div","高影响："+warning,"draft-warning")]:[]),item);
     }else{
-      byId("draft-count").textContent=entries.length+" 位玩家待提交"+(hidden?"（含筛选外 "+hidden+" 位）":"");
-      byId("draft-summary").textContent="查看变更明细 · 切主 "+switches+" 人 · 停止监控 "+stops+" 人";
-      byId("draft-items").replaceChildren(...entries.map(item=>reviewRow(item,visible.has(item.sid))));
+      const {rows,scope,impact}=reviewDraft(pending.values());
+      byId("draft-count").textContent=rows.length+" 位玩家待提交"+scope;
+      byId("draft-summary").textContent="查看变更明细 · "+impact;
+      byId("draft-items").replaceChildren(...rows.map(reviewRow));
     }
     byId("draft-review").hidden=!hasDraft();
+    byId("draft-undo").textContent=restoring?"取消恢复预览":"撤销上次操作";
     byId("draft-undo").disabled=busy||(!groupBatch&&!groupDraft.history.length);
+    byId("draft-clear").hidden=restoring;
     byId("draft-clear").disabled=busy||!hasDraft();
-    byId("draft-submit").disabled=busy||!!readRequired||!hasDraft();
+    byId("draft-submit").textContent=restoring?"核对并恢复":"核对并提交";
+    byId("draft-submit").disabled=busy||!!readRequired||!hasDraft()||!!notifying?.stale;
     byId("draft-read").hidden=!readRequired;
     byId("draft-read").disabled=busy;
     byId("draft-status").textContent=message;
     byId("quick-result").textContent=groupCommit.result;
-    panel.inert=busy||!!groupBatch||readRequired==="saved";
-    byId("quick-input").inert=busy||!!groupBatch?.input;
-    byId("advanced-import").inert=busy||groupBatch?.kind==="mapping"||groupCommit.mappingCheck!==null;
-    byId("draft-read").textContent=groupCommit.mappingCheck!==null?"重新读取映射和关系":"重新读取关系";
+    const restorePending=restoring||!!groupCommit.restoreCheck;
+    panel.inert=busy||!!groupBatch||readRequired==="saved"||restorePending||!!groupCommit.notificationCheck;
+    byId("quick-input").inert=busy||restorePending||!!groupBatch?.input;
+    byId("advanced-import").inert=busy||restorePending||groupBatch?.kind==="mapping"||groupCommit.mappingCheck!==null;
+    byId("draft-read").textContent=groupCommit.notificationCheck?"重新读取通知偏好":groupCommit.restoreCheck?"重新读取关系和备份":
+      groupCommit.mappingCheck!==null?"重新读取映射和关系":"重新读取关系";
     byId("bind-modal").inert=busy;
   }
 
   // Keep the old view intact until both reads succeed. Never turn a failed
   // refresh into a second write or revive a batch the server already accepted.
   async function readBack(){
+    if(groupCommit.notificationCheck)return readPreferencesBack(groupCommit.notificationCheck);
+    invalidateHealth();
     const reason=groupCommit.readRequired;
+    const check=groupCommit.restoreCheck;
     try{
-      const [snapshot,mapping]=await Promise.all([
+      const [snapshot,mapping,backups]=await Promise.all([
         readGroupSnapshot(),groupCommit.mappingCheck!==null?readMapping():null,
+        check?readBackupList():null,
       ]);
       if(!panel.isConnected)return;
+      if(check){
+        showBackupList(backups);
+        if(check.protection&&(!backups.some(item=>sameRows(item,check.protection))||
+           !backups.some(item=>sameRows(item,check.target))||!matchesRestore(snapshot,check))){
+          groupCommit.message=backupStatus.textContent="恢复已提交，但回读的监控关系或备份与预期不一致。请核对后重新读取，勿重复提交。";
+          return;
+        }
+      }
       ({groups,binds,gids,players}=snapshot);
       byId("monitor-group-count").textContent=gids.length+"个监控群";
       restorePlayers=[...checked];
@@ -1088,13 +1913,32 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       if(!gids.includes(sel))sel=gids[0]||null;
       renderList();
       if(sel)await renderDetail(sel);
-      else byId("group-detail").textContent="暂无监控群";
+      else{
+        detailHeader.replaceChildren();
+        detailBody.textContent="暂无监控群";
+      }
       byId("monitor-targets").replaceChildren(...gids.map(id=>{
         const option=element("option");
         option.value=id;
         option.label=groupNames[id]||id;
         return option;
       }));
+      if(check){
+        await loadNames(false);
+        if(!panel.isConnected)return;
+        groupCommit.restoreCheck=null;
+        groupCommit.readRequired="";
+        if(check.protection){
+          groupCommit.message="恢复完成，已核对监控关系和恢复前备份 #"+check.protection.id.slice(0,8)+"。";
+        }else if(reason==="conflict"){
+          groupCommit.message="已重新读取关系和备份。原预览已失效，请重新预览。";
+        }else{
+          const match=matchesRestore(snapshot,check)?"一致":"不一致";
+          groupCommit.message="当前可见关系与恢复目标"+match+"，原提交结果和保护副本仍需人工核对，勿重复提交。";
+        }
+        backupStatus.textContent=groupCommit.message;
+        return;
+      }
       groupCommit.readRequired="";
       groupCommit.message=reason==="saved"?"已保存，监控关系已刷新。":"已重新读取关系，请核对当前状态与草稿。";
       if(mapping!==null){
@@ -1109,6 +1953,12 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         }
       }
     }catch(error){
+      if(check){
+        const state=check.protection?"恢复已提交":reason==="conflict"?"恢复被拒绝":"恢复结果未知";
+        groupCommit.message=state+"，回读失败。请重新读取关系和备份，勿重复提交。";
+        if(panel.isConnected)backupStatus.textContent=groupCommit.message;
+        return;
+      }
       const prefix=reason==="saved"?"已保存，待刷新":"回读失败，草稿仍保留";
       groupCommit.message=prefix+"："+error.message;
     }
@@ -1138,8 +1988,15 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const build=()=>batch?checkBatch(batch):GroupDraft.request(snapshot,players,directory);
     const request=build();
     if(!request)return;
-    const lines=batch?batch.lines:GroupDraft.details(snapshot).map(reviewLine);
-    const title=batch?"确认提交此独立批次："+batch.label+"？":"确认提交以下 "+lines.length+" 位玩家的全部变更？含筛选外的草稿。";
+    let title,lines;
+    if(batch){
+      title="确认提交此独立批次："+batch.label+"？";
+      lines=batch.lines;
+    }else{
+      const {rows,scope,impact}=reviewDraft(GroupDraft.details(snapshot));
+      title="确认提交以下 "+rows.length+" 位玩家"+scope+"的全部变更？\n"+impact;
+      lines=rows.map(row=>row.line);
+    }
     if(!await pageConfirm([title,...lines].join("\n\n")))return;
     if(!panel.isConnected||snapshot!==groupDraft||batch!==groupBatch)return;
     // A directory refresh may have completed while the confirmation was open.
@@ -1154,9 +2011,26 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         return;
       }
     }
-    groupCommit.message="正在提交监控关系…";
+    const notifying=batch?.kind==="notifications";
+    groupCommit.message=notifying?"正在提交通知偏好…":"正在提交监控关系…";
     renderDraft();
     const response=await postGroupChange(request,rejected);
+    if(notifying){
+      if(response){
+        groupBatch=null;
+        groupCommit.readRequired="saved";
+        groupCommit.message="通知偏好已保存，正在回读…";
+      }else if(groupCommit.readRequired==="unknown"){
+        groupCommit.message="通知偏好提交结果未知，草稿已保留。请重新读取核对，勿重复提交。";
+      }else if(groupCommit.readRequired==="conflict"){
+        groupCommit.message="接收范围或通知偏好已变化，草稿已保留。请重新读取核对。";
+      }else{
+        groupCommit.message="通知偏好提交失败，已保留草稿。请检查登录状态、配置和存储权限。";
+      }
+      if(groupCommit.readRequired)groupCommit.notificationCheck=batch;
+      if(response&&panel.isConnected)await readBack();
+      return;
+    }
     if(batch?.kind==="mapping"&&(response||groupCommit.readRequired==="unknown")){
       groupCommit.mappingCheck=request.payload.steam_group_mapping;
       if(response)mappingEdit=null;
@@ -1186,18 +2060,26 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   async function draftAction(action){
     if(groupCommit.busy||pageDialogResolve||!panel.isConnected)return;
     const snapshot=groupDraft,batch=groupBatch;
-    if(action==="submit"&&(!hasDraft()||groupCommit.readRequired))return;
+    if(batch?.kind==="restore"){
+      if(action==="clear")return cancelRestore(batch);
+      if(action!=="submit")return;
+    }
+    if(action==="submit"&&(!hasDraft()||groupCommit.readRequired||batch?.stale))return;
     groupCommit.busy=true;
     try{
       renderDraft();
-      if(action==="read"){
+      if(batch?.kind==="restore"){
+        await confirmRestore(batch);
+      }else if(action==="read"){
         await readBack();
       }else if(action==="clear"){
-        const question=batch?"撤销待提交的"+batch.label+"？保留输入内容。":"清空全部待提交变更？包含筛选外的玩家，清空后不可撤销。";
+        const question=batch?.kind==="notifications"?"清空本群的全部通知偏好草稿？已保存的设置不变。":
+          batch?"撤销待提交的"+batch.label+"？保留输入内容。":"清空全部待提交变更？包含筛选外的玩家，清空后不可撤销。";
         if(hasDraft()&&await pageConfirm(question)
             &&panel.isConnected&&snapshot===groupDraft&&batch===groupBatch){
           groupDraft=GroupDraft.create();
-          groupBatch=null;
+          if(batch?.kind==="notifications")discardPreferences(batch,false);
+          else groupBatch=null;
           policyOverride=undefined;
           if(!groupCommit.readRequired)groupCommit.message="草稿已清空。";
         }
@@ -1205,7 +2087,9 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
         await submitDraft(snapshot,batch);
       }
     }catch(error){
-      rejected(error);
+      if(batch?.kind==="restore"||groupCommit.restoreCheck){
+        groupCommit.message="恢复操作异常，请核对当前关系和备份，勿重复提交。";
+      }else rejected(error);
     }finally{
       groupCommit.busy=false;
       byId("monitored-panel")?.repaintDraft?.();
@@ -1214,27 +2098,49 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
 
   panel.repaintDraft=renderPlayers;
   panel.readBack=readBack;
+  panel.invalidateHealth=invalidateHealth;
   byId("draft-submit").onclick=()=>draftAction("submit");
   byId("draft-clear").onclick=()=>draftAction("clear");
   byId("draft-read").onclick=()=>draftAction("read");
 
   byId("draft-undo").onclick=()=>{
     if(groupCommit.busy||!panel.isConnected)return;
+    if(groupBatch?.kind==="restore")return draftAction("clear");
     if(!groupCommit.readRequired)groupCommit.message="";
-    if(groupBatch)groupBatch=null;
+    if(notificationBatch()){
+      discardPreferences(groupBatch,true);
+      renderDraft();
+      return;
+    }else if(groupBatch)groupBatch=null;
     else groupDraft=GroupDraft.undo(groupDraft);
     policyOverride=undefined;
     renderPlayers();
   };
-  byId("edit-selection").onclick=()=>{focusSid="";renderPlayers()};
+  byId("edit-selection").onclick=()=>setEditFocus("");
   byId("check-players").onclick=()=>{
-    focusSid="";
-    for(const p of matching)checked.add(p.sid);
-    renderPlayers();
+    for(const [sid,row] of playerRows){
+      if(checked.has(sid))continue;
+      checked.add(sid);
+      row.selectionBox.checked=true;
+    }
+    selectionChanged();
   };
-  byId("clear-players").onclick=()=>{focusSid="";checked.clear();renderPlayers()};
+  byId("clear-players").onclick=()=>{
+    for(const sid of checked){
+      const row=playerRows.get(sid);
+      if(row)row.selectionBox.checked=false;
+    }
+    checked.clear();
+    selectionChanged();
+  };
   routeSearch.oninput=()=>{routeList.scrollTop=0;renderEditor()};
-  playerSearch.oninput=()=>{playerList.scrollTop=0;renderPlayers()};
+  playerSearch.oninput=()=>{
+    playerList.scrollTop=0;
+    if(!scopeKey)return renderPlayers();
+    filterPlayers();
+    // 搜索只改变可见范围和草稿的“筛选外”标记，不改变候选编辑对象。
+    if(pending.size&&!groupBatch)renderDraft();
+  };
   roleFilter.onchange=coverageFilter.onchange=renderPlayers;
   const chips=document.getElementById("selected-groups");
   function choose(g,checked){
@@ -1245,59 +2151,70 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     }
     selected.set(g.id,g);
   }
+  function groupOption(g){
+    const row=document.createElement("label");
+    row.className="flex gap-8";
+    row.style.cssText="padding:6px 0;align-items:center;cursor:pointer";
+    const box=document.createElement("input");
+    box.type="checkbox";
+    box.value=g.session;
+    box.checked=selected.get(g.id)?.session===g.session;
+    box.disabled=g.conflict||(selected.has(g.id)&&!box.checked);
+    box.onchange=()=>{choose(g,box.checked);renderGroupScope()};
+    row.append(box,[g.name||"未命名群",g.id,g.platform].join(" · ")+(box.disabled?"（其他平台已绑定或已选）":""));
+    return row;
+  }
+  // 搜索只改变群列表，不改变监控范围。按目录项而非群号复用可见行，区分同号平台。
+  let pickerRows=new Map();
   function filterGroups(){
     const query=search.value.trim().toLowerCase();
     const matches=directory.filter(g=>g.id.includes(query)||g.name.toLowerCase().includes(query));
     const scroll=picker.scrollTop;
-    picker.replaceChildren(...matches.map(g=>{
-      const row=document.createElement("label");
-      row.className="flex gap-8";
-      row.style.cssText="padding:6px 0;align-items:center;cursor:pointer";
-      const box=document.createElement("input");
-      box.type="checkbox";
-      box.value=g.session;
-      box.checked=selected.get(g.id)?.session===g.session;
-      box.disabled=g.conflict||(selected.has(g.id)&&!box.checked);
-      box.onchange=()=>{choose(g,box.checked);filterGroups()};
-      row.append(box,[g.name||"未命名群",g.id,g.platform].join(" · ")+(box.disabled?"（其他平台已绑定或已选）":""));
-      return row;
-    }));
+    const nextRows=new Map();
+    for(const g of matches)nextRows.set(g,pickerRows.get(g)||groupOption(g));
+    pickerRows=nextRows;
+    picker.replaceChildren(...pickerRows.values());
     picker.scrollTop=scroll;
-    chips.replaceChildren(...Array.from(selected.values(),g=>{
-      const chip=document.createElement("button");
-      chip.type="button";chip.className="btn btn-sm";
-      chip.textContent=(g.name||"群")+" · "+g.id+" ×";
-      chip.onclick=()=>{choose(g,false);filterGroups()};
-      return chip;
-    }));
-    renderPlayers();
     status.textContent=directory.length?"已选 "+selected.size+" 个群 · 匹配 "+matches.length+" / "+directory.length+notice:
       notice||"未发现已加入的群，可刷新或手动指定目标。";
     document.getElementById("select-matches").onclick=()=>{
       for(const g of matches)if(!g.conflict&&!selected.has(g.id)&&platformCounts.get(g.id)===1)choose(g,true);
-      filterGroups();
+      renderGroupScope();
     };
   }
-  document.getElementById("clear-groups").onclick=()=>{selected.clear();filterGroups()};
+  function renderGroupScope(){
+    // 勾选或目录变化会影响同号平台的禁用状态和编辑范围。
+    pickerRows.clear();
+    filterGroups();
+    chips.replaceChildren(...Array.from(selected.values(),g=>{
+      const chip=document.createElement("button");
+      chip.type="button";chip.className="btn btn-sm";
+      chip.textContent=(g.name||"群")+" · "+g.id+" ×";
+      chip.onclick=()=>{choose(g,false);renderGroupScope()};
+      return chip;
+    }));
+    renderPlayers();
+  }
+  document.getElementById("clear-groups").onclick=()=>{selected.clear();renderGroupScope()};
   document.getElementById("all-monitors").onclick=()=>{
     selected.clear();
     playerSearch.value="";
-    filterGroups();
+    renderGroupScope();
     panel.scrollIntoView({block:"start"});
     playerSearch.focus({preventScroll:true});
   };
   search.oninput=filterGroups;
-  manual.oninput=()=>{selected.clear();filterGroups()};
+  manual.oninput=()=>{selected.clear();renderGroupScope()};
   const targets=()=>Array.from(selected.values(),g=>g.session);
   function revealDraft(){
     byId("draft-review").open=true;
     byId("draft-panel").scrollIntoView({block:"nearest"});
   }
 
-  function queueBatch(batch){
+  function queueBatch(batch,message="请核对明细后提交，或撤销此批次继续编辑。"){
     groupBatch=batch;
     groupCommit.result="";
-    groupCommit.message="请核对明细后提交，或撤销此批次继续编辑。";
+    groupCommit.message=message;
     renderPlayers();
     revealDraft();
   }
@@ -1320,6 +2237,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     if(mappingBase===null)return;
     const text=mappingField.value;
     mappingEdit=text===mappingBase.join("\n")?null:{base:mappingBase,text};
+    syncBackupControls();
     mappingStatus.textContent=mappingEdit?"有未保存的映射输入。":"已读取 "+mappingBase.length+" 行配置。";
   };
 
@@ -1454,8 +2372,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     try{
       const r=await API.get(refresh?"/api/groups/names?refresh=1":"/api/groups/names");
       if(!list.isConnected||version!==current)return;
-      groupNames=Object.assign(Object.create(null),r.group_names||{});
+      const previousNames=groupNames;
+      const namesOnly=scopeKey&&!restored.length&&!selected.size&&!pending.size&&!groupBatch;
       directory=(r.joined_groups||[]).sort((a,b)=>a.name.localeCompare(b.name,"zh-CN"));
+      groupNames=Object.assign(Object.create(null),r.group_names||{});
       for(const session of restored){
         const g=directory.find(x=>x.session===session&&!x.conflict);
         if(g)selected.set(g.id,g);
@@ -1469,11 +2389,21 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       }
       notice=!r.available_count?"未能获取群列表，请检查机器人连接和平台支持，或手动指定目标。":
         r.available_count<r.platform_count?"，部分平台未返回群列表。":"";
-      filterGroups();
+      // 目录不会改变已读取的群成员和头像。只更新群名，保留当前详情表。
+      for(const [gid,{label}] of groupRows){
+        if(previousNames[gid]!==groupNames[gid])label.innerHTML=listLabel(gid);
+      }
+      if(sel&&previousNames[sel]!==groupNames[sel])renderDetailHeader(sel);
+      if(namesOnly){
+        pickerRows.clear();
+        filterGroups();
+        if(Object.keys(previousNames).length||Object.keys(groupNames).length){
+          for(const row of playerRows.values())row.refreshNames();
+        }
+        if(checked.size||focusSid)renderEditor();
+      }else renderGroupScope();
       const targets=document.getElementById("monitor-targets");
       for(const option of targets.options)option.label=groupNames[option.value]||option.value;
-      renderList();
-      if(sel)await renderDetail(sel);
       if(refresh)toast(status.textContent,r.available_count?"success":"error");
     }catch(e){
       if(!list.isConnected||version!==current)return;
@@ -1764,26 +2694,277 @@ async function renderSettings(){
 }
 
 // ====== Test ======
+const keyEndpoint="/api/test/steam/keys";
+const keyHealth={healthy:"正常",unknown:"未检测",degraded:"待恢复",cooling:"冷却中"};
+const keyResults={
+  ok:"检测成功",rate_limited:"请求受限",auth:"鉴权失败，请检查配置",network:"网络异常",
+  http:"服务响应异常",invalid_response:"响应格式异常",
+};
+let steamTestPending=null;
+
+const pollSources={startup:"启动初始化",scheduled:"定时轮询",manual:"手动刷新"};
+const pollOutcomes={success:"成功",partial:"部分失败",failed:"失败",cancelled:"已取消"};
+const pollReasons={
+  ...keyResults,no_key:"未配置 Key",disabled:"请求已停用",all_cooling:"全部 Key 冷却中",
+  key_busy:"Key 正在检测",missing_players:"部分玩家未返回",fetch:"状态查询异常",
+  process:"状态处理异常",settle:"会话结算或通知异常",cancelled:"操作已取消",
+};
+const pollCount=n=>Number.isSafeInteger(n)&&n>=0;
+const pollTime=n=>Number.isFinite(n)&&n>=0&&n<=8640000000000;
+const pollDate=n=>new Date(n*1000).toLocaleString("zh-CN",{hour12:false});
+function validPollRound(round){
+  const known=(labels,value)=>typeof value==="string"&&Object.hasOwn(labels,value);
+  return known(pollSources,round?.source)&&known(pollOutcomes,round.outcome)&&
+    pollTime(round.started_at)&&pollTime(round.finished_at)&&
+    [round.requested,round.received,round.processing_errors].every(pollCount)&&
+    round.received<=round.requested&&Array.isArray(round.reasons)&&
+    round.reasons.every(reason=>reason!=="ok"&&known(pollReasons,reason));
+}
+
+function checkedKeyReport(data){
+  const counts=["requests","successes","failures","rate_limits","in_flight","cancelled",
+    "consecutive_failures","cooldown_seconds","probe_wait_seconds"];
+  if(data?.error||data?.status==="error"||typeof data?.revision!=="string"||
+     !/^[0-9a-f]{24}$/.test(data.revision)||typeof data.probe_busy!=="boolean"||
+     typeof data.probe_enabled!=="boolean"||!Array.isArray(data.keys)||
+     !data.keys.every((row,i)=>row?.number===i+1&&typeof row.health==="string"&&Object.hasOwn(keyHealth,row.health)&&
+       typeof row.last_error==="string"&&(!row.last_error||Object.hasOwn(keyResults,row.last_error))&&
+       counts.every(field=>Number.isSafeInteger(row[field])&&row[field]>=0)))throw new Error();
+  return data;
+}
+
 async function renderTest(){
   const c=document.getElementById("content");
   c.innerHTML=`<h2 class="page-title">连接测试</h2>
-    <div class="card mb-20"><div class="flex-between mb-12"><div class="card-title">Steam API</div><button class="btn btn-sm btn-primary" onclick="runSteamTest()">开始测试</button></div>
+    <section class="card key-panel" aria-labelledby="poll-title">
+      <div class="flex-between"><h3 id="poll-title" class="card-title">轮询诊断</h3>
+        <div class="poll-actions"><button id="poll-read" class="btn btn-sm">更新诊断</button>
+          <button id="poll-run" class="btn btn-sm btn-primary" disabled>手动刷新玩家状态</button></div></div>
+      <dl class="poll-summary">
+        <div><dt>上次执行</dt><dd id="poll-last"></dd></div>
+        <div><dt>执行结果</dt><dd id="poll-result"></dd></div>
+        <div><dt>下次计划检查</dt><dd id="poll-next"></dd></div>
+      </dl>
+      <p id="poll-reasons"></p>
+      <p>更新诊断只读取记录。手动刷新会查询运行中的监控玩家，可能触发结算和通知。所有管理员共享 60 秒间隔。</p>
+      <p id="poll-notice" role="status" aria-live="polite"></p>
+    </section>
+    <section class="card key-panel" aria-labelledby="key-title">
+      <div class="flex-between"><h3 id="key-title" class="card-title">Steam API Key 状态</h3>
+        <button id="key-refresh" class="btn btn-sm">刷新状态</button></div>
+      <p>按当前配置顺序编号，仅统计本次运行的状态查询和检测。刷新不发送 Steam 请求。</p>
+      <p>每次只检测一个 Key，同一 Key 间隔至少 60 秒，全池间隔至少 5 秒。综合测试也会检测首个 Key。</p>
+      <p id="key-notice" role="status" aria-live="polite"></p>
+      <div id="key-list"></div>
+    </section>
+    <div class="card mb-20"><div class="flex-between mb-12"><div class="card-title">Steam API</div><button class="btn btn-sm btn-primary" id="test-steam-start">综合测试</button></div>
       <p style="color:var(--text-muted);font-size:12px;margin-bottom:12px">Steam Web API · Steam Store · 横版封面获取</p><div id="test-steam-result" class="test-grid" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))"></div></div>
-    <div class="card mb-20"><div class="flex-between mb-12"><div class="card-title">SteamGridDB</div><button class="btn btn-sm btn-primary" onclick="runSteamTest()">开始测试</button></div>
+    <div class="card mb-20"><div class="flex-between mb-12"><div class="card-title">SteamGridDB</div><button class="btn btn-sm btn-primary" id="test-sgdb-start">综合测试</button></div>
       <p style="color:var(--text-muted);font-size:12px;margin-bottom:12px">API连通性 · 竖版封面获取</p><div id="test-sgdb-result" class="test-grid" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))"></div></div>
     <div class="card"><div class="card-title" style="margin-bottom:12px">SteamID查询</div>
       <div class="flex gap-8"><input id="test-sid-input" class="form-input" placeholder="7656119..." style="max-width:280px"><button class="btn btn-primary" onclick="runSidTest()">查询</button></div>
       <div id="test-sid-result" style="margin-top:12px"></div></div>`;
+  const get=id=>document.getElementById(id);
+  const list=get("key-list"),notice=get("key-notice"),refresh=get("key-refresh");
+  const combined=[get("test-steam-start"),get("test-sgdb-start")];
+  const pollRead=get("poll-read"),pollRun=get("poll-run"),pollNotice=get("poll-notice");
+  const last=get("poll-last"),result=get("poll-result"),next=get("poll-next"),reasons=get("poll-reasons");
+  let poll=null,pollReadyAt=0;
+  let busy=false,report=null,rows=[],received=0,timer;
+  function updateControls(){
+    clearTimeout(timer);
+    if(!list.isConnected)return;
+    refresh.disabled=busy;
+    for(const button of combined)button.disabled=busy||!!report?.probe_busy;
+    const elapsed=Math.floor((performance.now()-received)/1000);
+    const wait=Math.max(0,Math.ceil((pollReadyAt-performance.now())/1000));
+    const unavailable=!report?.probe_enabled||!rows.length||report.probe_busy||
+      rows.every(({row})=>row.cooldown_seconds>elapsed);
+    pollRead.disabled=busy;
+    pollRun.disabled=busy||!poll||poll.in_progress||poll.next_poll_at===null||unavailable||wait>0;
+    pollRun.textContent=wait?wait+" 秒后可刷新":"手动刷新玩家状态";
+    let ticking=wait>0;
+    for(const {row,health,button} of rows){
+      const cooling=Math.max(0,row.cooldown_seconds-elapsed);
+      const wait=Math.max(cooling,row.probe_wait_seconds-elapsed,0);
+      health.textContent=cooling?"冷却中 · "+cooling+" 秒":row.health==="cooling"?"待恢复":keyHealth[row.health];
+      button.disabled=busy||!report.probe_enabled||report.probe_busy||row.in_flight>0||wait>0;
+      button.textContent=row.in_flight?"请求中":wait?wait+" 秒后可检测":"检测";
+      if(wait)ticking=true;
+    }
+    // 只更新本地倒计时，不轮询、不自动检测。页面替换后停止。
+    if(ticking)timer=setTimeout(updateControls,1000);
+  }
+  function clearPoll(message){
+    poll=null;
+    pollReadyAt=0;
+    last.textContent=result.textContent=next.textContent="—";
+    reasons.textContent="";
+    pollNotice.textContent=message;
+  }
+  async function readPoll(message=""){
+    try{
+      const data=await API.get("/api/poll/diagnostics");
+      if(!list.isConnected)return;
+      if(data?.error||data?.status==="error"||data?.ok===false||typeof data?.in_progress!=="boolean"||
+         !pollCount(data.wait_seconds)||(data.next_poll_at!==null&&!pollTime(data.next_poll_at))||
+         (data.last!==null&&!validPollRound(data.last)))throw data;
+      poll=data;
+      pollReadyAt=performance.now()+data.wait_seconds*1000;
+      const round=data.last;
+      last.textContent=round?pollSources[round.source]+" · "+pollDate(round.started_at):"暂无执行记录";
+      result.textContent=round?pollOutcomes[round.outcome]+" · 返回 "+round.received+"/"+round.requested+" 人":"—";
+      result.dataset.outcome=round?.outcome||"";
+      next.textContent=data.next_poll_at===null?"暂无运行中的监控玩家":pollDate(data.next_poll_at);
+      reasons.textContent=round?.reasons.length?"原因："+round.reasons.map(r=>pollReasons[r]).join("；"):"";
+      pollNotice.textContent=message+(data.in_progress?" 轮询进行中，请稍后更新诊断。":"");
+    }catch(error){
+      if(!list.isConnected)return;
+      const code=Number(error?.statusCode??error?.status);
+      clearPoll(message+(code===401||code===403?" 请先登录管理后台。":" 读取轮询记录失败，请更新诊断。"));
+    }
+  }
+  async function manualPoll(){
+    let message;
+    try{
+      const data=await API.post("/api/poll/refresh",{});
+      if(data?.error||data?.status==="error"||!validPollRound(data?.result)||data.result.source!=="manual"||
+         data.ok!==(data.result.outcome==="success")||!pollCount(data.wait_seconds))throw data;
+      message="本次手动刷新："+pollOutcomes[data.result.outcome]+"。";
+    }catch(error){
+      if(!list.isConnected)return;
+      const code=Number(error?.statusCode??error?.status);
+      if(code===401||code===403){
+        clearPoll("请先登录管理后台，再更新诊断。");
+        return;
+      }
+      message=code===429?"刷新间隔未结束或全部 Key 正在冷却。":
+        code===409?"当前状态不允许刷新，请核对轮询和 Key 状态。":"刷新结果未确认，请核对记录，勿重复提交。";
+    }
+    // 提交后只回读最新计划和 Key 统计；超时也不重发。
+    if(list.isConnected)await Promise.all([readPoll(message),readKeys()]);
+  }
+  function showReport(data,message=""){
+    if(!list.isConnected)return;
+    const changed=report&&report.revision!==data.revision;
+    report=data;
+    received=performance.now();
+    const info=!data.keys.length?"尚未配置 Steam API Key，请先在设置中保存。":
+      !data.probe_enabled?"请求次数上限为零，检测已停用。":
+      data.probe_busy?"已有检测进行中，请稍后刷新。":"共 "+data.keys.length+" 个 Key。";
+    notice.textContent=[message,changed?"配置已变化，请重新核对序号。":"",info].filter(Boolean).join(" ");
+    list.replaceChildren();
+    rows=data.keys.map(row=>{
+      const item=document.createElement("div"),title=document.createElement("strong");
+      const health=document.createElement("span"),stats=document.createElement("div");
+      const button=document.createElement("button");
+      title.textContent="Key #"+row.number;
+      health.className="key-health "+row.health;
+      stats.textContent="请求 "+row.requests+" · 成功 "+row.successes+" · 失败 "+row.failures+
+        " · 限流 "+row.rate_limits+" · 在途 "+row.in_flight+" · 取消 "+row.cancelled+
+        " · 连续失败 "+row.consecutive_failures+(row.last_error?" · "+keyResults[row.last_error]:"");
+      button.className="btn btn-sm btn-primary";
+      button.setAttribute("aria-label","检测 Key #"+row.number);
+      button.onclick=()=>{
+        if(report!==data||button.disabled)return;
+        return runTest(()=>probe(row.number),"正在检测 Key #"+row.number+"…");
+      };
+      item.append(title,health,stats,button);
+      list.append(item);
+      return {row,health,button};
+    });
+  }
+  async function readKeys(message=""){
+    try{
+      const data=await API.get(keyEndpoint);
+      if(data?.ok===false||data?.error||data?.status==="error")throw data;
+      showReport(checkedKeyReport(data),message);
+    }catch(error){
+      if(!list.isConnected)return;
+      report=null;
+      rows=[];
+      list.replaceChildren();
+      const code=Number(error?.statusCode??error?.status);
+      notice.textContent=message+(code===401||code===403?" 请先登录管理后台。":" 读取状态失败，请刷新重试。");
+    }
+  }
+  async function probe(number){
+    const revision=report.revision;
+    try{
+      const result=await API.post(keyEndpoint,{number,revision});
+      if(result?.error||result?.status==="error")throw result;
+      if(result?.number!==number||result.revision!==revision||typeof result.result!=="string"||
+         !Object.hasOwn(keyResults,result.result)||result.ok!==(result.result==="ok"))throw new Error();
+      showReport(checkedKeyReport(result),"Key #"+number+"："+keyResults[result.result]+"。");
+    }catch(error){
+      if(!list.isConnected)return;
+      const code=Number(error?.statusCode??error?.status);
+      if(code===401||code===403){
+        rows=[];report=null;list.replaceChildren();
+        notice.textContent="请先登录管理后台，再刷新状态。";
+        return;
+      }
+      await readKeys(code===429?"尚在冷却或检测间隔内。":code===409?"状态已变化或请求在途，请核对后再操作。":
+        "检测结果未确认，请核对统计，勿重复提交。");
+    }
+  }
+  async function combinedTest(){
+    const steam=get("test-steam-result"),sgdb=get("test-sgdb-result");
+    steam.textContent=sgdb.textContent="测试中…";
+    try{
+      const result=await API.get("/api/test/steam");
+      if(!list.isConnected)return;
+      if(!result||result.error||result.status==="error")throw new Error();
+      const labels={...keyResults,no_key:"未配置",not_found:"未找到",unknown:"未知",waiting:"等待冷却",
+        busy:"请求中",disabled:"已停用",changed:"配置已变化",ok:"正常"};
+      for(const [target,fields] of [[steam,["steam_api","steam_store","cover_horizontal"]],[sgdb,["sgdb","sgdb_cover"]]]){
+        target.innerHTML=fields.map(k=>{
+          const value=result[k];
+          const label=typeof value==="string"&&Object.hasOwn(labels,value)?labels[value]:
+            typeof value==="string"&&/^http_[0-9]{3}$/.test(value)?value:"检测失败";
+          return `<div class="test-stat"><div class="test-stat-val" style="color:${value==="ok"?"var(--accent-green)":"var(--accent-red)"}">${label}</div><div class="test-stat-lbl">${k}</div></div>`;
+        }).join("");
+      }
+    }catch{
+      steam.textContent=sgdb.textContent="结果未确认，请先核对状态。";
+    }
+    if(list.isConnected)await readKeys();
+  }
+  async function runTest(action,message){
+    if(!list.isConnected||busy||steamTestPending||report?.probe_busy)return;
+    busy=true;
+    updateControls();
+    if(action===manualPoll)pollNotice.textContent="正在刷新玩家状态…";
+    else notice.textContent=message;
+    try{
+      steamTestPending=action();
+      await steamTestPending;
+    }finally{
+      steamTestPending=null;
+      busy=false;
+      updateControls();
+    }
+  }
+  for(const button of combined)button.onclick=()=>runTest(combinedTest,"正在进行综合测试…");
+  pollRun.onclick=()=>{if(!pollRun.disabled)return runTest(manualPoll);};
+  async function reload(includePoll){
+    if(!list.isConnected||busy)return;
+    busy=true;
+    updateControls();
+    notice.textContent=steamTestPending?"等待上次操作完成…":"正在读取状态…";
+    if(includePoll)pollNotice.textContent=notice.textContent;
+    try{
+      if(steamTestPending)await steamTestPending;
+      if(list.isConnected)await Promise.all([readKeys(),includePoll&&readPoll()]);
+    }finally{
+      busy=false;
+      updateControls();
+    }
+  }
+  refresh.onclick=()=>reload(false);
+  pollRead.onclick=()=>reload(true);
+  await reload(true);
 }
-window.runSteamTest=async()=>{
-  document.getElementById("test-steam-result").innerHTML='<div style="grid-column:1/-1;text-align:center;padding:16px;color:var(--text-muted)"><span class="mdi mdi-loading mdi-spin" style="font-size:24px"></span><p style="margin-top:8px">测试中...</p></div>';
-  document.getElementById("test-sgdb-result").innerHTML='<div style="grid-column:1/-1;text-align:center;padding:16px;color:var(--text-muted)"><span class="mdi mdi-loading mdi-spin" style="font-size:24px"></span><p style="margin-top:8px">测试中...</p></div>';
-  try{
-    const r=await API.get("/api/test/steam");
-    document.getElementById("test-steam-result").innerHTML=["steam_api","steam_store","cover_horizontal"].map(k=>`<div class="test-stat"><div class="test-stat-val" style="color:${r[k]==="ok"?"var(--accent-green)":"var(--accent-red)"}">${escapeHtml(r[k])}</div><div class="test-stat-lbl">${k}</div></div>`).join("");
-    document.getElementById("test-sgdb-result").innerHTML=["sgdb","sgdb_cover"].map(k=>`<div class="test-stat"><div class="test-stat-val" style="color:${r[k]==="ok"?"var(--accent-green)":"var(--accent-red)"}">${escapeHtml(r[k])}</div><div class="test-stat-lbl">${k}</div></div>`).join("");
-  }catch(e){document.getElementById("test-steam-result").innerHTML=`<span style="color:var(--accent-red)">${escapeHtml(e.message)}</span>`}
-};
 window.runSidTest=async()=>{
   const sid=document.getElementById("test-sid-input").value.trim();
   if(!/^\d{17}$/.test(sid)){toast("输入17位SteamID","error");return}

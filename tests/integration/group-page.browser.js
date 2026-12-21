@@ -12,8 +12,9 @@ const {setTimeout: delay} = require("node:timers/promises");
 const root = path.resolve(__dirname, "../../pages/steam-monitor");
 const origin = "https://steam-monitor.invalid";
 const x = "76561198000000001", y = "76561198000000002";
+const bridgeSource = scenario => "(" + mockBridge.toString() + ")('" + x + "','" + y + "'," + scenario + ")";
 
-async function chrome(t) {
+async function chrome(t, scenario = null) {
   const exe = process.argv[2];
   assert.ok(exe && path.isAbsolute(exe) && fs.statSync(exe).isFile(), "Pass the absolute Chrome executable path");
   const profile = fs.mkdtempSync(path.join(__dirname, ".chrome-test-"));
@@ -91,7 +92,7 @@ async function chrome(t) {
     resources.set(origin + "/" + name, [mime, fs.readFileSync(path.join(root, name))]);
   }
   resources.set(origin + "/api/plugin/page/bridge-sdk.js", ["text/javascript",
-    Buffer.from("(" + mockBridge.toString() + ")('" + x + "','" + y + "')")]);
+    Buffer.from(bridgeSource(scenario))]);
   handlers.set("Fetch.requestPaused", ({requestId, request}) => {
     const asset = resources.get(request.url);
     if (!asset) return call("Fetch.failRequest", {requestId, errorReason: "BlockedByClient"});
@@ -124,7 +125,7 @@ async function chrome(t) {
 }
 
 // Installed only in place of the SDK; all actions below use the page's own DOM.
-function mockBridge(x, y) {
+function mockBridge(x, y, scenario) {
   window.echarts = {getInstanceByDom: () => null, init: () => ({setOption() {}, resize() {}})};
   const alpha = {sid: x, name: "Alpha", steam_name: "Alpha", gameid: "42"};
   const beta = {sid: y, name: "Beta", steam_name: "Beta", personastate: 1};
@@ -137,11 +138,18 @@ function mockBridge(x, y) {
   }));
   window.fixture = {reads: [], posts: [], unexpected: []};
   const f = window.fixture;
+  const api = scenario?.(f, groups, joined_groups, alpha, beta, push);
   window.AstrBotPluginPage = {
     ready: async () => ({isDark: true}),
-    async apiGet(key) {
+    async apiGet(key, params) {
       f.reads.push(key);
+      if (api?.list && key === "groups/backups") return api.list();
+      if (api?.preferences && key === "groups/notifications") return api.preferences(params.group_id);
       if (key === "groups") return structuredClone({groups});
+      if (key === "groups/health") {
+        if (f.healthError) throw new Error("fixture-internal-error");
+        return structuredClone({group_count: 3, player_count: 2, issues: f.issues});
+      }
       if (key === "groups/names") return structuredClone({joined_groups, available_count: 1, platform_count: 1});
       if (key === "bindings") return structuredClone({bindings});
       if (key === "settings" || key === "push/settings") return structuredClone(settings);
@@ -151,8 +159,10 @@ function mockBridge(x, y) {
     },
     async apiPost(key, data) {
       f.posts.push(structuredClone({key, data}));
+      if (api?.post && key.startsWith("groups/backups")) return api.post(key, data);
       if (f.fail) return {ok: false, error: "模拟写盘失败"};
       if (f.hold) await new Promise(resolve => { f.release = resolve; });
+      if (api?.savePreferences && key === "groups/notifications") return api.savePreferences(data);
       switch (key) {
         case "groups/change-batch":
           Object.assign(groups, {A: [push(alpha)], B: [beta], D: [alpha], E: [push(beta)]});
@@ -173,6 +183,105 @@ function mockBridge(x, y) {
   };
 }
 
+// Only committed server records survive reload, never drafts or injected failures.
+function notificationScenario(f, groups) {
+  const key = "mock-notifications";
+  const records = JSON.parse(sessionStorage.getItem(key) || "{}");
+  function preferences(gid) {
+    if (!Object.hasOwn(groups, gid)) throw {status: 404};
+    const record = records[gid];
+    return {
+      group_id: gid, players: groups[gid].map(p => p.sid), rank_subscribed: false, readonly: false,
+      revision: "mock-revision-" + (record?.version ?? 0), settings: structuredClone(record?.settings ?? {}),
+      defaults: {notify_quiet_hours: "23,8", types: {
+        start: true, end: true, online: false, offline: false, network: true,
+        owned: false, achievement: true, rank: true,
+      }},
+    };
+  }
+  function replace(gid, settings) {
+    records[gid] = {version: (records[gid]?.version ?? 0) + 1, settings: structuredClone(settings)};
+    sessionStorage.setItem(key, JSON.stringify(records));
+  }
+  f.changePreferences = () => replace("B", {types: {rank: false}});
+  return {
+    preferences(gid) {
+      if (f.failRead) throw Error("private-fixture");
+      return preferences(gid);
+    },
+    savePreferences({group_id, revision, settings}) {
+      if (revision !== preferences(group_id).revision) throw {status: 409, message: "private-fixture"};
+      replace(group_id, settings);
+      return {ok: true, changed: true, ...preferences(group_id)};
+    },
+  };
+}
+
+// This function is serialized into the mock SDK, not loaded by the plugin.
+// Only simulated server records survive Page.reload; tickets live in this closure.
+function backupScenario(f, groups, directory, alpha, beta, push) {
+  const x = alpha.sid, y = beta.sid;
+  const saved = JSON.parse(sessionStorage.getItem("mock-server") || "null");
+  const copies = saved?.copies || [];
+  for (const id of Object.keys(groups)) delete groups[id];
+  Object.assign(groups, saved?.groups || {10: [alpha], 20: [beta, push(alpha)]});
+  directory.splice(0, directory.length, ...["10", "20"].map(id => ({
+    id, name: "群" + id, session: "bot:GroupMessage:0_" + id, platform: "bot",
+  })));
+  const persist = () => sessionStorage.setItem("mock-server", JSON.stringify({groups, copies}));
+  f.changeRoles = () => {
+    Object.assign(groups, {10: [push(alpha)], 20: [beta, alpha]});
+    persist();
+  };
+  function snapshot(id) {
+    const summary = {id, valid: true, version: 1, group_count: 2, player_count: 2,
+      created_at: "2026-12-20T22:00:0" + copies.length + "Z"};
+    copies.unshift({summary, groups: structuredClone(groups)});
+    persist();
+    return structuredClone(summary);
+  }
+  const view = (primary, push) => ({primary, push, registered: true, session: true,
+    monitor: null, achievement: null});
+  const preview = {
+    changed: true, issues: [],
+    players: [{steamid: x, before: {primary: "20", routes: ["10"]}, after: {primary: "10", routes: ["20"]},
+      added: ["20"], removed: ["10"], bindings: {added: 0, removed: 0, renamed: 0, nickname: "private-fixture"}}],
+    groups: [
+      {group_id: "10", before: view([], [x]), after: view([x], []), session_changed: false},
+      {group_id: "20", before: view([y, x], []), after: view([y], [x]), session_changed: false},
+    ],
+    high_impact: {removed_groups: 0, switched: 1, stopped: 0, removed_routes: 1, removed_bindings: 0, changed_sessions: 0},
+  };
+  let ticket, sequence = 0;
+  const denied = {status: 403, error: "private-fixture"};
+  return {
+    list() {
+      if (f.denyList) throw denied;
+      if (f.failRead) throw Error("private-fixture");
+      return {backups: [...copies.map(c => ({...c.summary, session: "private-fixture"})),
+        {id: "d".repeat(32), valid: false, error: "private-fixture"}]};
+    },
+    post(key, data) {
+      if (key === "groups/backups") return {ok: true, backup: snapshot("a".repeat(32))};
+      const target = copies.find(c => c.summary.id === data.backup_id);
+      if (!target) throw {status: 409};
+      if (key === "groups/backups/preview") {
+        ticket = String(++sequence).padStart(64, "c");
+        return {ok: true, preview: structuredClone(preview), token: ticket, expires_in: 180};
+      }
+      if (!ticket || data.token !== ticket) throw {status: 409};
+      ticket = null;
+      if (key === "groups/backups/cancel") return {ok: true};
+      if (key !== "groups/backups/confirm" || data.confirmed !== true) throw {status: 400};
+      if (f.denyConfirm) throw denied;
+      const before_backup = snapshot("e".repeat(32));
+      Object.assign(groups, structuredClone(target.groups));
+      persist();
+      return {ok: true, before_backup, preview: structuredClone(preview)};
+    },
+  };
+}
+
 function center(selector) {
   const e = document.querySelector(selector);
   e.scrollIntoView({block: "center", behavior: "instant", inline: "nearest"});
@@ -181,13 +290,24 @@ function center(selector) {
   return {x, y};
 }
 
-test("offline group management in Chrome", {timeout: 90000}, async t => {
-  const {call, handlers, evaluate: ev, wait, errors} = await chrome(t);
+async function browserControls(t, scenario) {
+  const {call, handlers, evaluate: ev, wait, errors} = await chrome(t, scenario);
   const el = selector => "document.querySelector(" + JSON.stringify(selector) + ")";
   const get = (selector, prop = "textContent") => ev(el(selector) + "." + prop);
   const ready = selector => wait("!!" + el(selector));
   const writes = () => ev("fixture.posts");
   const count = async n => assert.equal((await writes()).length, n);
+  async function fits(...selectors) {
+    for (const selector of selectors) {
+      const layout = await ev(`(() => {
+        const e = ${el(selector)}, r = e.getBoundingClientRect();
+        return {visible: e.checkVisibility() && r.height > 0 && r.width > 0,
+          onScreen: r.left >= 0 && r.right <= innerWidth, overflow: e.scrollWidth - e.clientWidth};
+      })()`);
+      assert.ok(layout.visible && layout.onScreen && layout.overflow <= 1,
+        selector + " layout: " + JSON.stringify(layout));
+    }
+  }
   async function click(selector, twice = false) {
     await ready(selector);
     const position = "(" + center.toString() + ")(" + JSON.stringify(selector) + ")";
@@ -208,9 +328,6 @@ test("offline group management in Chrome", {timeout: 90000}, async t => {
         "'change'" : "'input'") + ", {bubbles:true}))");
   }
   const nav = page => click('[data-page="' + page + '"]');
-  const box = id => '#route-list input[value$="_' + id + '"]';
-  const row = id => '.relation-row:has(input[value$="_' + id + '"])';
-  const pick = id => click('#joined-groups input[value$="_' + id + '"]');
   const player = id => '.monitor-player[data-sid="' + id + '"]';
   const yes = twice => click("#page-dialog.show .btn-primary", twice);
   const no = () => click("#page-dialog.show button:not(.btn-primary)");
@@ -223,6 +340,21 @@ test("offline group management in Chrome", {timeout: 90000}, async t => {
     return entry.data;
   };
 
+  return {call, handlers, ev, wait, errors, el, get, ready, writes, count, fits, click, input, nav,
+    player, yes, no, submit, settled, last};
+}
+
+// The benchmark imports the offline harness without registering the interaction suite.
+module.exports = {chrome, bridgeSource, notificationScenario};
+
+if (require.main === module) test("offline group management in Chrome", {timeout: 90000}, async t => {
+  const {call, handlers, ev, wait, errors, el, get, ready, writes, count, fits, click, input, nav,
+    player, yes, no, submit, settled, last} = await browserControls(t);
+  const healthReads = () => ev('fixture.reads.filter(k => k === "groups/health").length');
+  const preview = sid => get('#draft-items [data-sid="' + sid + '"] > div:first-child');
+  const box = id => '#route-list input[value$="_' + id + '"]';
+  const row = id => '.relation-row:has(input[value$="_' + id + '"])';
+  const pick = id => click('#joined-groups input[value$="_' + id + '"]');
   await nav("groups");
   await input("#group-search", "群A");
   await pick("A");
@@ -256,6 +388,13 @@ test("offline group management in Chrome", {timeout: 90000}, async t => {
   await click("#keep-old");
   assert.match(await get("#draft-items"), /自动补齐/);
   assert.match(await get("#draft-items"), /移除原主群/);
+  await click("#draft-summary");
+  assert.match(await get("#draft-summary"), /切主 2 人.*1 人移除原主群/);
+  assert.match(await get("#draft-items .draft-warning"), /Beta.*移除原主群 B.*不再接收/);
+  await click("#draft-submit");
+  assert.match(await get("#page-dialog-title"), /切主 2 人.*1 人移除原主群/);
+  assert.ok((await get("#page-dialog-title")).includes(await preview(y)));
+  await no();
   await click("#draft-clear");
   await yes();
   await count(0);
@@ -269,14 +408,76 @@ test("offline group management in Chrome", {timeout: 90000}, async t => {
   await input("#monitor-search", "Beta");
   await click(player(y) + " button");
   await click(box("E"));
+  const beforeStop = await get("#draft-items");
+  await click("#remove-players");
+  assert.match(await get("#draft-items .draft-warning"), /Beta.*原主群 B，分发 C → 无监控，无分发.*清理绑定/);
+  await click("#draft-submit");
+  assert.match(await get("#page-dialog-title"), /停止监控 1 人（同时清理绑定）/);
+  await no();
+  await click("#draft-undo");
+  assert.equal(await get("#draft-items"), beforeStop);
+  assert.match(await get("#draft-summary"), /停止监控 0 人/);
+  assert.equal(await ev('document.querySelectorAll("#draft-items .draft-warning").length'), 0);
   await click('[onclick="refreshGroupNames()"]');
   await wait('fixture.reads.filter(k=>k==="groups/names").length===2');
   const draft = await get("#draft-items");
+  assert.equal(draft, beforeStop);
   assert.match(draft, /筛选外.*Alpha.*移除分发.*B.*切主至.*D.*原主群转分发/s);
   assert.match(draft, /Beta.*新增分发.*E/s);
+  const alphaLine = await preview(x), betaLine = await preview(y);
+  assert.match(alphaLine, /筛选外.*Alpha.*原主群 A，分发 B → 主群 D，分发 A/);
+  assert.match(betaLine, /Beta.*原主群 B，分发 C → 主群 B，分发 C、E/);
+  assert.match(await get("#draft-count"), /2 位玩家.*筛选外 1 位/);
+  t.diagnostic("Drop-primary and full-stop warnings, cancel, undo and directory refresh checked");
+
+  assert.equal(await healthReads(), 0);
+  const issues = [
+    {code: "directory_unknown", group_id: "A"},
+    {code: "left_group", group_id: "C"},
+    {code: "duplicate_push", group_id: "B", steamid: x},
+    {code: "capacity_full", group_id: "B", size: 1, limit: 1},
+  ];
+  await ev("fixture.issues=" + JSON.stringify(issues));
+  await click("#health-check");
+  await ready("#health-report[open]:not([hidden])");
+  assert.match(await get("#health-status"), /已保存.*不含草稿.*3 个群.*2 位玩家.*4 项/);
+  const healthLines = await ev('Array.from(document.querySelectorAll("#health-items li"), e => e.innerText)');
+  assert.equal(healthLines.length, 4);
+  assert.match(healthLines[0], /目录未知.*尚未确认.*群 A/s);
+  assert.doesNotMatch(healthLines[0], /已退群/);
+  assert.match(healthLines[1], /已退群.*群 C/s);
+  assert.match(healthLines[2], /重复分发.*群 B.*玩家 Alpha/s);
+  assert.match(healthLines[3], /容量已满.*主监控 1 \/ 1/s);
+  const panels = ["#health-check", "#health-status", "#health-items", "#draft-summary", "#draft-items"];
+  await fits(...panels);
+  await call("Emulation.setDeviceMetricsOverride", {width: 720, height: 800, deviceScaleFactor: 1, mobile: false});
+  assert.equal(await ev("innerWidth"), 720);
+  await fits(...panels);
+  await click("#health-report summary");
+  assert.equal(await get("#health-report", "open"), false);
+  await ev("fixture.healthError=true");
+  await click("#health-check");
+  await ready("#health-check:enabled");
+  assert.match(await get("#health-status"), /失败.*重试/);
+  assert.doesNotMatch(await get("#health-status"), /fixture-internal-error/);
+  assert.ok(await get("#health-report", "hidden"));
+  assert.equal(await get("#health-items", "childElementCount"), 0);
+  await ev("fixture.healthError=false;fixture.issues=[]");
+  await click("#health-check");
+  await ready("#health-check:enabled");
+  assert.match(await get("#health-status"), /未发现异常/);
+  assert.equal(await healthReads(), 3);
+  assert.equal(await get("#draft-items"), draft);
+  assert.equal(await get("#monitor-search", "value"), "Beta");
+  await count(0);
+  t.diagnostic("Desktop and 720px review/health layout, diagnosis, failure and refresh: 3 GET, 0 POST");
   await click("#draft-submit");
-  assert.match(await get("#page-dialog-title"), /Alpha.*Beta/s);
+  await fits("#page-dialog-title");
+  const confirmation = await get("#page-dialog-title");
+  assert.match(confirmation, /筛选外 1 位.*切主 1 人/s);
+  assert.ok(confirmation.includes(alphaLine) && confirmation.includes(betaLine));
   await no();
+  await call("Emulation.clearDeviceMetricsOverride");
   await nav("push");
   await no();
   const dialogs = [];
@@ -305,6 +506,8 @@ test("offline group management in Chrome", {timeout: 90000}, async t => {
   await settled();
   await input("#monitor-search", "");
   assert.match(await get(player(x)), /主群：D/);
+  assert.match(await get("#health-status"), /重新检查/);
+  assert.equal(await healthReads(), 3);
   assert.equal(await get("#draft-items", "childElementCount"), 0);
   await count(1);
   t.diagnostic("Mixed double confirmation: 1 groups/change-batch; exact pairs and read-back checked");
@@ -430,4 +633,300 @@ test("offline group management in Chrome", {timeout: 90000}, async t => {
   assert.deepEqual(errors, []);
   await count(11);
   t.diagnostic("25:60 rejected: 0; 00:00 and 23:59 saved/reopened: 1 each. Total 11 simulated POSTs.");
+});
+
+if (require.main === module) test("offline monitoring backup and confirmed restore in Chrome", {timeout: 90000}, async t => {
+  const {call, handlers, ev, wait, errors, get, ready, count, fits, click, input, nav,
+    player, no, submit, settled, last} = await browserControls(t, backupScenario);
+  const endpoint = "groups/backups";
+  const backup_id = "a".repeat(32);
+  const target = '#backup-items button[aria-label="预览恢复备份 #aaaaaaaa"]';
+  const listReads = () => ev('fixture.reads.filter(k => k === "groups/backups").length');
+  const redacted = async () => {
+    assert.equal(await ev('/private-fixture|c{63}|a{32}|e{32}/.test(document.body.innerHTML)'), false);
+    assert.equal(await ev('/c{63}/.test(JSON.stringify([localStorage,sessionStorage]))'), false);
+  };
+  const openList = async () => {
+    await click("#backup-panel summary");
+    await ready("#backup-create:enabled");
+  };
+  const preview = async n => {
+    await click(target);
+    await ready("#draft-review[open]:not([hidden])");
+    assert.deepEqual(await last(n, endpoint + "/preview"), {backup_id});
+    assert.match(await get("#draft-count"), /恢复预览 #aaaaaaaa.*未写入/);
+    assert.match(await get("#draft-items .draft-warning"), /切主 1.*移除分发 1/);
+    assert.match(await get("#draft-items"), /主群 20，分发 10 → 主群 10，分发 20/);
+    assert.ok(await get("#backup-create", "disabled"));
+    assert.ok(await get("#draft-clear", "hidden"));
+    await redacted();
+  };
+  const checkTicket = async (n, action, sequence) => {
+    const data = await last(n, endpoint + "/" + action);
+    assert.equal(data.token === String(sequence).padStart(64, "c"), true);
+    delete data.token;
+    assert.deepEqual(data, action === "cancel" ? {backup_id} : {backup_id, confirmed: true});
+  };
+
+  await nav("groups");
+  await ready(player(x));
+  assert.equal(await listReads(), 0);
+  await openList();
+  assert.match(await get("#backup-items"), /校验失败/);
+  assert.equal(await ev("document.querySelectorAll('#backup-items button').length"), 0);
+  await click("#backup-create");
+  await ready(target);
+  assert.deepEqual(await last(1, endpoint), {});
+  assert.equal(await listReads(), 2);
+  assert.match(await get("#backup-status"), /已创建备份 #aaaaaaaa.*共 2 份/);
+  await fits("#backup-items", target, "#backup-status");
+  await redacted();
+
+  await click("#quick-input summary");
+  await input("#quick-ids", x);
+  assert.ok(await get(target, "disabled"));
+  await ev("fixture.denyList=true");
+  await click("#backup-refresh");
+  await ready("#backup-refresh:enabled");
+  assert.match(await get("#backup-status"), /有权限的管理账号/);
+  assert.equal(await get("#backup-items", "childElementCount"), 0);
+  assert.equal(await get("#quick-ids", "value"), x);
+  await redacted();
+  await input("#quick-ids", "");
+  await count(1);
+  t.diagnostic("Create + list read-back; invalid row disabled; 403 clears stale rows and retains input");
+
+  // Simulate an intervening change to the server, then reopen the real editor.
+  await nav("dashboard");
+  await ready("#dash-tabs");
+  await ev("fixture.denyList=false;fixture.changeRoles()");
+  await nav("groups");
+  await ready(player(x));
+  assert.match(await get(player(x)), /主群：20.*分发：10/);
+  await openList();
+  await preview(2);
+  await fits("#draft-summary", "#draft-items");
+  await call("Emulation.setDeviceMetricsOverride", {width: 412, height: 915, deviceScaleFactor: 1, mobile: true});
+  assert.equal(await ev("innerWidth"), 412);
+  await fits("#backup-items", target, "#backup-guard", "#draft-items", "#draft-submit", "#draft-undo");
+  const lines = await get("#draft-items .draft-item");
+  await click("#draft-submit");
+  await ready("#page-dialog.show");
+  await fits("#page-dialog-title", "#page-dialog .btn-primary");
+  const dialog = await get("#page-dialog-title");
+  assert.match(dialog, /先保存恢复前备份.*高影响：切主 1/s);
+  for (const line of lines.split("\n")) assert.ok(dialog.includes(line));
+  await redacted();
+  await no();
+  await count(2);
+  assert.equal(await get("#draft-items .draft-item"), lines);
+  await click("#draft-undo");
+  await settled();
+  await checkTicket(3, "cancel", 1);
+  assert.match(await get("#draft-status"), /已取消恢复预览/);
+  assert.match(await get(player(x)), /主群：20.*分发：10/);
+  await call("Emulation.clearDeviceMetricsOverride");
+  t.diagnostic("Desktop and 412px mobile review; declined dialog preserves preview, cancel consumes ticket");
+
+  await preview(4);
+  await ev("fixture.denyConfirm=true");
+  await submit();
+  await ready("#draft-read:not([hidden]):enabled");
+  await checkTicket(5, "confirm", 2);
+  assert.match(await get("#draft-status"), /恢复被拒绝.*有权限/);
+  assert.ok(await get("#draft-submit", "disabled"));
+  await redacted();
+  await ev("fixture.denyConfirm=false");
+  await click("#draft-read");
+  await settled();
+  assert.match(await get("#draft-status"), /原预览已失效/);
+  assert.match(await get(player(x)), /主群：20.*分发：10/);
+  await count(5);
+
+  await preview(6);
+  await ev("fixture.failRead=true");
+  await submit();
+  await ready("#draft-read:not([hidden]):enabled");
+  await checkTicket(7, "confirm", 3);
+  assert.match(await get("#draft-status"), /恢复已提交.*回读失败.*勿重复提交/);
+  assert.ok(await get("#draft-submit", "disabled"));
+  assert.ok(await get("#backup-create", "disabled"));
+  await redacted();
+  const start = await ev("fixture.reads.length");
+  await ev("fixture.failRead=false");
+  await click("#draft-read");
+  await settled();
+  const reads = await ev("fixture.reads.slice(" + start + ")");
+  for (const key of ["groups", "bindings", endpoint, "groups/names"])
+    assert.equal(reads.filter(k => k === key).length, 1, key);
+  assert.match(await get("#draft-status"), /恢复完成.*恢复前备份 #eeeeeeee/);
+  assert.match(await get(player(x)), /主群：10.*分发：20/);
+  assert.ok(await get("#draft-read", "hidden"));
+  await count(7);
+  await redacted();
+  assert.deepEqual(await ev("fixture.unexpected"), []);
+  t.diagnostic("403 confirmation rejected; fresh confirmation followed by failed read-back, GET-only recovery");
+
+  const loaded = new Promise(resolve => handlers.set("Page.loadEventFired", resolve));
+  await call("Page.reload");
+  await loaded;
+  await ready("#dash-tabs");
+  await nav("groups");
+  await ready(player(x));
+  assert.match(await get(player(x)), /主群：10.*分发：20/);
+  assert.ok(await get("#draft-review", "hidden"));
+  await openList();
+  assert.match(await get("#backup-items"), /#eeeeeeee.*#aaaaaaaa/s);
+  await redacted();
+  await count(0);
+  assert.deepEqual(await ev("fixture.unexpected"), []);
+  assert.deepEqual(errors, []);
+  t.diagnostic("Full reload: restored primary and route, protection and target visible, no replay");
+});
+
+if (require.main === module) test("offline notification preferences in Chrome", {timeout: 90000}, async t => {
+  const {call, handlers, ev, wait, errors, get, ready, count, fits, click, input, nav,
+    player, yes, no, submit, settled, last} = await browserControls(t, notificationScenario);
+  const endpoint = "groups/notifications";
+  const reads = () => ev('fixture.reads.filter(k => k === "groups/notifications").length');
+  const review = () => get("#draft-items .draft-item");
+  const value = id => get("#notify-" + id, "value");
+  const load = async gid => {
+    await input("#notify-target", gid);
+    await click("#notify-load");
+    await ready("#notify-editor:not([hidden]):not([inert])");
+  };
+  const open = async () => {
+    await nav("groups");
+    await ready(player(x));
+    await click("#notify-panel summary");
+    assert.equal(await reads(), 0);
+    await load("B");
+    assert.equal(await reads(), 1);
+    assert.equal(await get("#notify-scope", "childElementCount"), 3);
+  };
+  const layout = async columns => {
+    await fits("#notify-panel", "#notify-target", "#notify-load", "#notify-scope",
+      "#notify-quiet", "#notify-hours", "#notify-kind-end", "#notify-reset");
+    assert.equal(await ev('getComputedStyle(document.querySelector("#notify-row-end").parentElement)' +
+      '.gridTemplateColumns.split(" ").length'), columns);
+  };
+  const redacted = async () => {
+    assert.equal(await ev('/mock-revision-|private-fixture/.test(document.body.innerHTML)'), false);
+    assert.deepEqual(await ev("fixture.unexpected"), []);
+    assert.deepEqual(errors, []);
+  };
+
+  await open();
+  await layout(2);
+  assert.match(await get("#notify-effective"), /23:00 至 次日 8:00/);
+  await input("#notify-kind-online", "on");
+  const stale = await review();
+  await ev("fixture.changePreferences()");
+  await submit();
+  await ready("#draft-read:not([hidden]):enabled");
+  assert.deepEqual(await last(1, endpoint), {
+    group_id: "B", revision: "mock-revision-0", settings: {types: {online: true}},
+  });
+  assert.ok(await get("#draft-submit", "disabled"));
+  assert.match(await get("#draft-status"), /已变化/);
+  await click("#draft-read");
+  await ready("#draft-read[hidden]");
+  assert.equal(await reads(), 2);
+  assert.equal(await review(), stale);
+  assert.match(await get("#draft-summary"), /已过期/);
+  assert.ok(await get("#draft-submit", "disabled") && await get("#notify-editor", "inert"));
+  await click("#draft-undo");
+  await settled();
+  assert.equal(await value("kind-rank"), "off");
+  assert.equal(await value("kind-online"), "");
+  await count(1);
+  await redacted();
+  t.diagnostic("Desktop: 409 retains the stale preview, read-only until discarded, no replay");
+
+  await input("#notify-quiet", "window");
+  await input("#notify-start-hour", "22");
+  await input("#notify-kind-end", "off");
+  await input("#notify-scope", x);
+  assert.ok(await get("#notify-row-rank", "hidden"));
+  assert.match(await get("#notify-kind-end option"), /继承.*关闭/);
+  assert.match(await get("#notify-effective"), /22:00 至 次日 8:00/);
+  assert.ok(await get("#monitored-panel", "inert") && await get("#notify-load", "disabled"));
+  await call("Emulation.setDeviceMetricsOverride", {width: 412, height: 915, deviceScaleFactor: 1, mobile: true});
+  assert.equal(await ev("innerWidth"), 412);
+  await layout(1);
+  await input("#notify-kind-end", "on");
+  await input("#notify-quiet", "off");
+  await click("#draft-undo");
+  assert.equal(await value("quiet"), "");
+  assert.equal(await value("kind-end"), "on");
+  await input("#notify-quiet", "off");
+  const lines = await review();
+  assert.match(lines, /群默认.*22:00 至 次日 8:00.*结束游戏：继承 → 关闭/);
+  assert.match(lines, /Alpha.*不静默.*结束游戏：继承 → 开启/);
+  await fits("#draft-items", "#draft-submit", "#draft-undo");
+  await click("#draft-submit");
+  await ready("#page-dialog.show");
+  await fits("#page-dialog-title", "#page-dialog .btn-primary");
+  assert.ok((await get("#page-dialog-title")).includes(lines));
+  await redacted();
+  await no();
+  await count(1);
+  const payload = {group_id: "B", revision: "mock-revision-1", settings: {
+    notify_quiet_hours: "22,8", types: {rank: false, end: false},
+    players: {[x]: {notify_quiet_hours: "0,0", types: {end: true}}},
+  }};
+  await ev("fixture.fail=true");
+  await submit();
+  await ready("#draft-submit:enabled");
+  assert.deepEqual(await last(2, endpoint), payload);
+  assert.match(await get("#draft-status"), /失败.*保留草稿/);
+  assert.equal(await review(), lines);
+  assert.equal(await value("scope"), x);
+  assert.equal(await reads(), 2);
+  t.diagnostic("412px: inherited group and player edits, undo, cancel and rejected write preserve preview");
+
+  await ev("fixture.fail=false;fixture.hold=true;fixture.failRead=true");
+  await click("#draft-submit");
+  await yes(true);
+  await wait("!!fixture.release");
+  assert.ok(await get("#draft-submit", "disabled"));
+  assert.deepEqual(await last(3, endpoint), payload);
+  await ev("fixture.hold=false;fixture.release()");
+  await ready("#draft-read:not([hidden]):enabled");
+  assert.match(await get("#draft-status"), /回读失败/);
+  assert.ok(await get("#draft-submit", "disabled"));
+  assert.equal(await reads(), 3);
+  await ev("fixture.failRead=false");
+  await click("#draft-read");
+  await settled();
+  assert.match(await get("#draft-status"), /已保存并回读/);
+  assert.equal(await reads(), 4);
+  await count(3);
+  await redacted();
+  t.diagnostic("Double confirmation writes once; read-back failure permits GET-only recovery");
+
+  await call("Emulation.clearDeviceMetricsOverride");
+  const loaded = new Promise(resolve => handlers.set("Page.loadEventFired", resolve));
+  await call("Page.reload");
+  await loaded;
+  await ready("#dash-tabs");
+  await open();
+  assert.ok(await get("#draft-review", "hidden"));
+  assert.equal(await value("kind-end"), "off");
+  assert.equal(await value("kind-rank"), "off");
+  assert.match(await get("#notify-effective"), /22:00 至 次日 8:00/);
+  await input("#notify-scope", x);
+  assert.equal(await value("kind-end"), "on");
+  assert.equal(await value("quiet"), "off");
+  await input("#notify-scope", y);
+  assert.equal(await value("kind-end"), "");
+  assert.match(await get("#notify-effective"), /22:00 至 次日 8:00/);
+  await load("A");
+  await input("#notify-scope", x);
+  assert.equal(await value("kind-end"), "");
+  assert.match(await get("#notify-effective"), /23:00 至 次日 8:00/);
+  await count(0);
+  await redacted();
+  t.diagnostic("Reload restores group B and its routed player override, not group A; zero POST");
 });

@@ -51,6 +51,7 @@ class SteamStatusMonitorV3(
             logger.error("当前插件已在运行中。请重启astrbot而非重载插件")
             return
         self._ssm_running = True
+        self._poll_stopping = False
         self._plugin_version = "4.14.0"
         self.context = context
         # 分群管理：所有状态数据均以 group_id 为 key
@@ -112,16 +113,14 @@ class SteamStatusMonitorV3(
         self.group_monitor_enabled = {}      # {group_id: bool} 监控开关
         self.group_achievement_enabled = {}  # {group_id: bool} 成就推送开关
         self._load_group_switches()
+        self._load_notification_overrides()
         self._qq_menu_lock = asyncio.Lock()
         self._platform_id = None  # 记录消息平台ID，用于WebUI自动补全通知目标
         # --- WebUI 群自动补全 notify_sessions ---
         self._auto_fill_notify_sessions()
-        # --- 新增：重启后自动恢复所有群的轮询 ---
-        if hasattr(self, 'notify_sessions') and self.notify_sessions and self.API_KEY and self.group_steam_ids:
-            logger.info(f"[SteamStatusMonitor] 检测到 notify_sessions={self.notify_sessions}，自动启动监控轮询")
-            for group_id in self.notify_sessions:
-                if group_id in self.group_steam_ids and self.group_monitor_enabled.get(group_id, True):
-                    self.running_groups.add(group_id)
+        self.running_groups.update(self.monitor_admin.pollable_groups(self.notify_sessions))
+        if self.running_groups:
+            logger.info(f"[SteamStatusMonitor] 自动恢复 {len(self.running_groups)} 个主监控群的轮询")
         # --- 新增：全局日志收集与统一输出 ---
         self._last_round_logs = []  # [(group_id, logstr)]
         # --- 新增：持久化数据脏标志 + 节流保存，避免高频写盘拖慢主循环 ---
@@ -172,11 +171,13 @@ class SteamStatusMonitorV3(
 
     async def terminate(self):
         '''插件被卸载/停用时取消所有后台任务并保存持久化数据'''
+        self._poll_stopping = True
         # 取消主轮询循环和初始化任务，防止重载/禁用后残留多实例并发
         pending = []
         for t in (
             getattr(self, '_poll_loop_task', None),
             getattr(self, '_init_poll_task', None),
+            getattr(self, '_manual_poll_task', None),
             getattr(self, '_font_pack_task', None),
             getattr(self, '_achievement_blacklist_verify_task', None),
             getattr(self, '_itad_http_client_task', None),

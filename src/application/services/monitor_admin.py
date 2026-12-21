@@ -4,9 +4,13 @@ from functools import partial
 from typing import Any, Dict, List, Optional
 
 from ...domain.monitoring import MonitorStateStore
+from ...domain.monitoring.notification_policy import normalize_notification_overrides
+from ...domain.ranking.push_scopes import build_rank_push_scopes
 from ...infrastructure.persistence.monitor_write import monitor_mutation
 from ...shared.logging import logger
-from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session, is_valid_group_id
+from ...shared.utils.notify_session import (
+    bound_group_platform, extract_group_session_id, is_sendable_group_session, is_valid_group_id,
+)
 from .monitor_groups import MonitorGroups
 
 
@@ -51,6 +55,32 @@ class MonitorAdminService:
     @property
     def max_group_size(self) -> int:
         return self._plugin.max_group_size
+
+    @monitor_mutation
+    def set_notification_overrides(self, group_id: str, settings: dict) -> GroupMutationResult:
+        """替换单个实际接收群的完整偏好；空对象恢复继承，不创建监控关系。"""
+        if not isinstance(group_id, str):
+            raise ValueError("通知接收群标识无效。")
+        entry = normalize_notification_overrides({group_id: settings}).get(group_id, {})
+        plugin = self._plugin
+        current = plugin.notification_overrides
+        previous = current.get(group_id, {})
+        if entry == previous:
+            return GroupMutationResult(False)
+        if entry:
+            members = MonitorGroups(plugin).members
+            if group_id not in members and not any(
+                gid == group_id for gid, _ in build_rank_push_scopes(getattr(plugin, "rank_push_groups", []))
+            ):
+                raise ValueError("接收群已不存在，请刷新后重试。")
+            for sid, prefs in entry.get("players", {}).items():
+                if sid not in members.get(group_id, {}) and prefs != previous.get("players", {}).get(sid):
+                    raise ValueError("玩家不在该群的接收范围内，请刷新后重试。")
+            current[group_id] = entry
+        else:
+            current.pop(group_id, None)
+        self._batch.save(plugin._save_notification_overrides)
+        return GroupMutationResult(True)
 
     def _remember_notify_session(self, group_id: str, notify_session: Optional[str] = None) -> None:
         if not notify_session or not is_sendable_group_session(notify_session):
@@ -216,10 +246,10 @@ class MonitorAdminService:
             return f"群 {gid} 已关闭监控"
         if final_size > self.max_group_size:
             return f"群 {gid} 将超过监控上限 {self.max_group_size}"
-        if (not isinstance(session, str) or not session.partition(":")[0].strip()
-                or not is_sendable_group_session(session) or extract_group_session_id(session) != gid):
+        platform = bound_group_platform(session, gid)
+        if not platform:
             return f"群 {gid} 缺少有效推送会话，请先在该群执行 /steam on"
-        joined = (membership or {}).get(session.partition(":")[0].strip())
+        joined = (membership or {}).get(platform)
         if joined is not None and gid not in joined:
             return f"机器人已不在群 {gid}，请刷新群列表"
         return None
@@ -407,10 +437,8 @@ class MonitorAdminService:
         push_groups.pop(steam_id, None)
         self._batch.save(self._plugin._save_group_steam_ids)
         self._batch.save(self._plugin._save_push_groups)
-        self._plugin.session_service.discard_player(steam_id)
-        self._clear_runtime_state(steam_id)
+        self._discard_player_runtime(steam_id)
         self._remove_bindings(steam_id)
-        self._batch.after_commit.append(partial(self._forget_owned_games, steam_id))
         return GroupMutationResult(True, "removed primary monitor and all push routes")
     
     @monitor_mutation
@@ -478,7 +506,43 @@ class MonitorAdminService:
                    for targets in (getattr(self._plugin, "push_groups", {}) or {}).values()
                    for target in targets)
 
-    def _migrate_state_data(self, old_group: str, new_group: str, steam_id: str) -> None:
+    def pollable_groups(self, candidates):
+        """重载与恢复使用同一规则：空群及纯分发群不独立轮询。"""
+        plugin = self._plugin
+        if not getattr(plugin, "API_KEY", None):
+            return set()
+        return {
+            gid for gid in candidates
+            if self.groups.get(gid) and plugin.group_monitor_enabled.get(gid, True)
+            and plugin.notify_sessions.get(gid)
+        }
+
+    def restore_runtime(self, transitions, affected_groups):
+        """关系已替换，按最终主群迁移现有状态；不重放增删或创建新游戏会话。"""
+        plugin = self._plugin
+        batch = self._batch
+        active = self.pollable_groups(affected_groups)
+        for sid, (old, new) in transitions.items():
+            if old is None:
+                continue
+            if new is None:
+                self._discard_player_runtime(sid)
+            else:
+                self._migrate_state_data(old, new, sid, restart_achievement=new in active)
+                batch.save(plugin._save_persistent_data, force=True)
+
+        # 先迁走玩家及其待发消息，再停旧群；纯分发群不产生轮询。
+        for gid in affected_groups - active:
+            plugin.monitor_control.stop_runtime(gid)
+        plugin.running_groups.update(active)
+
+    def _discard_player_runtime(self, steam_id):
+        self._plugin.session_service.discard_player(steam_id)
+        self._clear_runtime_state(steam_id)
+        self._batch.after_commit.append(partial(self._forget_owned_games, steam_id))
+
+    def _migrate_state_data(self, old_group: str, new_group: str, steam_id: str, *,
+                            restart_achievement=True) -> None:
         """迁移状态数据从原主群到新主群。"""
         state = self._state
         
@@ -534,7 +598,8 @@ class MonitorAdminService:
                 snapshots[new_task_key] = snapshots.pop(key)
             task = tasks.pop(key, None)
             if task and not task.done():
-                self._batch.after_commit.append(partial(self._restart_achievement, task, new_task_key))
+                callback = partial(self._restart_achievement, task, new_task_key) if restart_achievement else task.cancel
+                self._batch.after_commit.append(callback)
 
     def _restart_achievement(self, task, key):
         plugin = self._plugin

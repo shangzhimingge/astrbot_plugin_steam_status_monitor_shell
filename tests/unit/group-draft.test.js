@@ -17,6 +17,73 @@ const batch = (draft, ...actions) => apply(draft, players, actions);
 const stage = (...actions) => batch(create(), ...actions);
 const build = draft => request(draft, players, directory);
 
+test("preview: retained routes are not additions and keeping the old primary is reversible", () => {
+  const added = stage(action(x, "add", D));
+  const [row] = details(added);
+  assert.deepEqual([row.primary, row.routes, row.added, row.effect], [A, [B], [D], "unchanged"]);
+  assert.deepEqual(row.after, {primary: A, routes: [B, D.id], candidates: []});
+  assert.deepEqual(build(added), {path: "/api/groups/edit-routes", payload: {
+    owners: {[x]: A}, edits: {[D.id]: {enabled: true, platform: "bot", add_only: [x]}},
+  }});
+
+  const switched = batch(added, action(x, "promote", B, false));
+  const kept = batch(switched, action(x, "keep", undefined, true));
+  for (const [draft, keep] of [[switched, false], [kept, true]]) {
+    const [item] = details(draft);
+    const {payload} = build(draft);
+    assert.deepEqual([item.effect, item.preferred, item.keepOld], ["switch", B, keep]);
+    assert.deepEqual(item.after, {primary: B, routes: keep ? [D.id, A] : [D.id], candidates: []});
+    assert.deepEqual(payload.snapshot, {[x]: {primary: A, routes: [B]}});
+    assert.deepEqual(payload.preferred, {[x]: B});
+    assert.deepEqual(payload.keep_old_by_player, {[x]: keep});
+    assert.deepEqual(payload.additions, {[D.id]: {platform: "bot", players: [x]}});
+  }
+  assert.deepEqual(details(undo(kept)), details(switched));
+  assert.deepEqual(build(undo(switched)), build(added));
+});
+
+test("preview: a sole new successor stays automatic even alongside a full stop", () => {
+  const stopped = stage(action(x, "stop"), action(y, "stop"));
+  const mixed = batch(stopped, action(x, "add", D));
+  const [auto, stop] = details(mixed);
+  assert.deepEqual([auto.sid, auto.effect, auto.removed, auto.added, auto.preferred],
+    [x, "auto", [A, B], [D], null]);
+  assert.deepEqual([stop.sid, stop.effect, stop.removed, stop.keepOld], [y, "stop", [B, C], null]);
+  assert.deepEqual(auto.after, {primary: null, routes: [], candidates: [D.id]});
+  assert.deepEqual(stop.after, {primary: null, routes: [], candidates: []});
+  const {path, payload} = build(mixed);
+  assert.equal(path, "/api/groups/change-batch");
+  assert.equal(payload.preferred, undefined);
+  assert.deepEqual(payload.per_player, {[x]: [A, B], [y]: [B, C]});
+  assert.deepEqual(payload.keep_old_by_player, {[x]: false});
+  assert.deepEqual(payload.additions, {[D.id]: {platform: "bot", players: [x]}});
+  assert.deepEqual(details(undo(mixed)).map(row => row.effect), ["stop", "stop"]);
+});
+
+test("preview: automatic candidates exclude removed routes and the retained old primary", () => {
+  const live = new Map([[x, player(A, B, C)]]);
+  const draft = apply(create(), live, [
+    action(x, "remove", A), action(x, "remove", B), action(x, "add", D),
+    action(x, "keep", undefined, true),
+  ]);
+  const [item] = details(draft);
+  const expected = {primary: null, routes: [A], candidates: [C, D.id]};
+  assert.deepEqual(item.after, expected);
+  const original = request(draft, live, directory);
+  assert.equal(original.payload.preferred, undefined);
+  assert.deepEqual(original.payload.snapshot, {[x]: {primary: A, routes: [B, C]}});
+
+  // Mutating a rendered preview must not change the snapshot, wire payload or undo history.
+  item.after.candidates.pop();
+  item.after.routes.push(E.id);
+  assert.deepEqual(item.routes, [B, C]);
+  const chosen = apply(draft, live, [action(x, "promote", C)]);
+  assert.deepEqual(details(chosen)[0].after, {primary: C, routes: [D.id, A], candidates: []});
+  const restored = undo(chosen);
+  assert.deepEqual(details(restored)[0].after, expected);
+  assert.deepEqual(request(restored, live, directory), original);
+});
+
 test("G2: fill, remove and restore half selection, excluding primary owners", () => {
   const filled = stage(action(x, "fill", joined(C)), action(y, "fill", joined(C)),
     action(y, "fill", joined(B)), action(y, "unshare", B));
@@ -35,6 +102,10 @@ test("G3: per-player overrides retract only automatic additions, not manual ones
   const bulk = batch(start, action(x, "promote", D), action(y, "promote", D));
   const changed = batch(bulk, action(x, "promote", E), action(y, "promote", C, false));
   assert.deepEqual(details(changed).map(r => r.autoAdded), [E.id, null]);
+  assert.deepEqual(details(changed).map(r => r.after), [
+    {primary: E.id, routes: [B, D.id, A], candidates: []},
+    {primary: C, routes: [], candidates: []},
+  ]);
   const {path, payload} = build(changed);
   assert.equal(path, "/api/groups/change-batch");
   assert.deepEqual(payload.additions, {
@@ -55,6 +126,10 @@ test("G4: hidden edits survive a changed selection and directory refresh in one 
   selected.clear();
   selected.add(y);
   const all = apply(mixed, players, Array.from(selected, id => action(id, "add", E)));
+  assert.deepEqual(details(all).map(r => r.after), [
+    {primary: D.id, routes: [A], candidates: []},
+    {primary: B, routes: [C, E.id], candidates: []},
+  ]);
   const refreshed = new Map([[y, player(B, C)], [x, player(A, B)]]);
   assert.deepEqual(request(all, refreshed, [E, {...D, name: "renamed"}]), {
     path: "/api/groups/change-batch", payload: {
@@ -88,6 +163,7 @@ test("G5: existing successor, explicit removal and auto promotion use delete-bat
   assert.equal(build(batch(promoted, action(x, "promote", A))), null);
   const auto = batch(promoted, action(x, "remove", A), action(x, "automatic"));
   assert.equal(details(auto)[0].effect, "auto");
+  assert.deepEqual(details(auto)[0].after, {primary: null, routes: [], candidates: [B]});
   assert.deepEqual(build(auto).payload.keep_old_by_player, {[x]: false});
   const keep = batch(auto, action(x, "keep", undefined, true));
   assert.deepEqual(build(keep).payload.keep_old_by_player, {[x]: true});

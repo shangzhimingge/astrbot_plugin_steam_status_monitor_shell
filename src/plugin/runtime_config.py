@@ -3,6 +3,7 @@ import subprocess
 import sys
 
 from ..infrastructure.clients.itad import ITADClient
+from ..infrastructure.clients.status_keys import sync_status_keys
 from ..shared.logging import logger, register_sensitive_values
 from ..shared.network import configure_tls
 from ..shared.paths import CONFIG_PATH
@@ -116,8 +117,7 @@ def sync_keys(plugin):
     from .shell_import import keys
     config = plugin.config
     pool = keys(config.get("steam_api_key"))
-    plugin.steam_api_keys = pool
-    plugin.steam_key_cursor = 0
+    sync_status_keys(plugin, pool)
     plugin.API_KEY = pool[0] if pool else ""
     plugin.SGDB_API_KEY = config.get("sgdb_api_key", "")
     register_sensitive_values(*pool, plugin.SGDB_API_KEY, config.get("itad_api_key", ""),
@@ -209,6 +209,8 @@ def apply_hot_update(plugin, key, value):
         return False, f"无效参数: {key}"
     if key == "steam_group_mapping":
         return False, "请在插件配置或群聊管理页添加监控映射"
+    if key == "poll_alert_session":
+        return False, "请在宿主插件配置中设置轮询提醒私聊会话"
     old = plugin.config.get(key)
     if key in OWNED_GAMES_HOT_KEYS:
         # 游戏库新入库相关配置：老配置尚未合并新键时也允许热更新；

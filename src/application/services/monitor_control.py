@@ -32,8 +32,18 @@ class MonitorControlService:
     def stop(self, group_id: str) -> MonitorControlResult:
         plugin = self._plugin
         plugin.group_monitor_enabled[group_id] = False
-        plugin.running_groups.discard(group_id)
         plugin._save_group_switches()
+        self.stop_runtime(group_id)
+        return MonitorControlResult(
+            True,
+            "stopped",
+            "已为本群彻底关闭Steam监控，轮询已停止。使用 /steam on 可重新启动。",
+        )
+
+    def stop_runtime(self, group_id: str) -> None:
+        """在当前批次停轮询，保留游戏会话，不改恢复目标中的开关。"""
+        plugin = self._plugin
+        plugin.running_groups.discard(group_id)
         plugin.next_poll_time.pop(group_id, None)
         getattr(plugin, "_pending_end_notifications", {}).pop(group_id, None)
         tasks = getattr(plugin, "achievement_poll_tasks", {})
@@ -41,11 +51,6 @@ class MonitorControlService:
             task = tasks.pop(key, None)
             if task:
                 plugin._monitor_batch.after_commit.append(task.cancel)
-        return MonitorControlResult(
-            True,
-            "stopped",
-            "已为本群彻底关闭Steam监控，轮询已停止。使用 /steam on 可重新启动。",
-        )
 
     @monitor_mutation
     def ensure_running(self, group_id: str, notify_session: Optional[str] = None) -> bool:

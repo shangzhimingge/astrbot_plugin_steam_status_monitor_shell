@@ -4,10 +4,13 @@ import ast
 import asyncio
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
-from src.application.services.notification_queue import enqueue_notifications, trim_notifications
+from src.application.services.notification_queue import (
+    QUEUE_KINDS, enqueue_notifications, target_allows, trim_notifications,
+)
 from src.domain.monitoring.presence import presence_transition
 from src.presentation.formatters.status import format_play_duration
 from src.shared.utils.notify_session import is_sendable_group_session
@@ -60,6 +63,9 @@ def _load_notification_methods(names):
     module = ast.Module(body=methods, type_ignores=[])
     namespace = {
         "asyncio": asyncio,
+        "datetime": datetime,
+        "QUEUE_KINDS": QUEUE_KINDS,
+        "target_allows": target_allows,
         "time": time,
         "logger": _StubLogger(),
         "Plain": _Plain,
@@ -410,7 +416,7 @@ class PresenceNotifyTests(unittest.IsolatedAsyncioTestCase):
 
 class PresenceSendTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.plugin = _build_send_plugin()
+        self.plugin = _enable_presence(_build_send_plugin())
 
     async def test_presence_lines_sent_as_merged_text(self):
         failed = await self.plugin._send_merged_notification(

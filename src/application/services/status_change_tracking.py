@@ -10,7 +10,7 @@ from ...domain.monitoring.presence import (
     is_online,
     presence_transition,
 )
-from .notification_queue import enqueue_notifications
+from .notification_queue import enqueue_notifications, has_enabled_recipient
 from ...presentation.formatters.status import format_player_status
 
 _STATUS_UNSET = object()
@@ -36,11 +36,11 @@ class StatusChangeTrackingMixin:
         for sid in steam_ids:
             # 检测循环只消费本轮批量结果；没有覆盖值就跳过，禁止打网单查。
             if not single_sid or status_override is _STATUS_UNSET:
-                logs.append(f"{sid}: 获取失败")
+                logs.append("玩家状态获取失败：缺少批查结果")
                 continue
             status = status_override
             if not status:
-                logs.append(f"{sid}: 获取失败")
+                logs.append("玩家状态获取失败：本轮未返回")
                 continue
             current_gameid = status.get("gameid")
             current_game = status.get("gameextrainfo")
@@ -141,7 +141,7 @@ class StatusChangeTrackingMixin:
                 return
             if any(event.kind == "started" for event in events):
                 return
-            if not self.config.get("enable_user_online_notify", False):
+            if not has_enabled_recipient(self, group_id, sid, "online"):
                 return
             # 用全局 online_since 作事件键：多群/联动推送共用同一去重键
             self._enqueue_presence(
@@ -151,7 +151,7 @@ class StatusChangeTrackingMixin:
 
         # 下线转换：进入 180 秒防抖待定（多群合并，不覆盖已有时长/截止时间）
         existing = pending.get(key)
-        if not self.config.get("enable_user_offline_notify", False):
+        if not self._offline_notify_enabled(key, group_id):
             # 开关关闭：不建待定，已有待定也直接取消
             if existing is not None:
                 pending.pop(key, None)
@@ -203,6 +203,19 @@ class StatusChangeTrackingMixin:
         self._save_presence_state()
         self._clamp_recheck_poll(key, now, next_poll)
 
+    def _offline_notify_enabled(self, sid, group_id=None):
+        """一名玩家只维护一个防抖窗口，旧多主群数据也不能由一个静音群取消其他群的待定。"""
+        if not getattr(self, "notification_overrides", None):
+            return has_enabled_recipient(self, group_id, sid, "offline")
+        groups = {str(group_id)} if group_id is not None else set()
+        groups.update(str(gid) for gid, players in self.group_steam_ids.items()
+                      if any(str(player) == sid for player in players))
+        return any(
+            self.group_monitor_enabled.get(gid, True)
+            and has_enabled_recipient(self, gid, sid, "offline")
+            for gid in groups
+        )
+
     def _clamp_recheck_poll(self, key, now, next_poll):
         """防抖窗口内把该玩家的下次轮询钳到 60 秒，确保窗口结束前有新鲜快照。"""
         pending = self._presence_pending_offline
@@ -242,7 +255,7 @@ class StatusChangeTrackingMixin:
             if now < item.get("deadline", 0):
                 continue
 
-            if not self.config.get("enable_user_offline_notify", False):
+            if not self._offline_notify_enabled(key):
                 pending.pop(key, None)
                 online_since.pop(key, None)
                 settled_at[key] = now

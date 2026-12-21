@@ -153,7 +153,8 @@ async def group_directory(plugin, refresh=False, *, platform_id=None, include_na
                 session = build_group_notify_session(pid, gid)
                 conflict = False
                 if bound:
-                    if _platform(plugin, bound) is platform and extract_group_session_id(bound) == gid:
+                    if (isinstance(bound, str) and _platform(plugin, bound) is platform
+                            and extract_group_session_id(bound) == gid):
                         session = bound
                     else:
                         conflict = True

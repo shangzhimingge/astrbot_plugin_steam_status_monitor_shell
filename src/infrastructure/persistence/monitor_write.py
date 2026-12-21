@@ -19,7 +19,9 @@ class MonitorWriteError(OSError):
 _FAILURE = "监控关系保存失败，请检查数据目录写入权限和磁盘空间后重试。"
 _RECOVERY = "监控关系保存失败，存在未恢复的批次。请检查目录权限和磁盘空间后重载插件。"
 _JOURNAL = ".monitor-rollback.json"
+NOTIFICATION_OVERRIDES_FILE = "notification_overrides.json"
 _FILES = {
+    NOTIFICATION_OVERRIDES_FILE,
     "steam_groups.json", "push_groups.json", "notify_sessions.json",
     "group_switches.json", "bind_data.json", "playing_sessions.json",
     "presence_online_since.json", "presence_pending_offline.json", ".shell_mapping.json",
@@ -135,6 +137,7 @@ def save_monitor_json(plugin, name, value):
 # Keep references held by the poller and SessionService valid on rollback.
 _RUNTIME = (
     "push_groups", "notify_sessions", "running_groups", "group_monitor_enabled",
+    "notification_overrides",
     "group_achievement_enabled", "_bind_data", "_session_meta", "_platform_id",
     "_presence_online_since", "_presence_pending_offline", "_presence_settled_offline_at",
     "achievement_snapshots", "achievement_fail_count", "achievement_poll_tasks",

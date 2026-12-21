@@ -1,10 +1,14 @@
 from datetime import datetime, timedelta
 import json
 import os
+from pathlib import Path
 import time
 
+from ...domain.monitoring.notification_policy import normalize_notification_overrides
 from ...shared.logging import logger
-from .monitor_write import MonitorWriteError, recover_monitor_files, save_monitor_json
+from .monitor_write import (
+    NOTIFICATION_OVERRIDES_FILE, MonitorWriteError, recover_monitor_files, save_monitor_json,
+)
 from ...shared.utils.notify_session import (
     build_group_notify_session,
     is_sendable_group_session,
@@ -12,6 +16,13 @@ from ...shared.utils.notify_session import (
 )
 
 _STALE_STATE_THRESHOLD = 3600
+
+
+def _unique_settings(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("重复的通知配置字段。")
+    return obj
 
 
 class PersistenceMixin:
@@ -344,6 +355,37 @@ class PersistenceMixin:
             },
         }
         save_monitor_json(self, "group_switches.json", payload)
+
+    def _load_notification_overrides(self):
+        """不回写旧数据；损坏或读取失败时禁止后续整表覆盖原文件。"""
+        path = Path(self.data_dir) / NOTIFICATION_OVERRIDES_FILE
+        self._notification_overrides_readonly = False
+        try:
+            if path.is_symlink():
+                raise ValueError("通知配置路径异常。")
+            with path.open(encoding="utf-8") as stream:
+                raw = json.load(stream, object_pairs_hook=_unique_settings)
+            if not isinstance(raw, dict):
+                raise ValueError("通知配置格式异常。")
+        except FileNotFoundError:
+            self.notification_overrides = {}
+        except (OSError, ValueError, RecursionError):
+            self.notification_overrides = getattr(self, "notification_overrides", {})
+            self._notification_overrides_readonly = True
+            logger.warning("通知配置读取失败，保留原有偏好。请检查文件格式及权限后重载。")
+        else:
+            try:
+                self.notification_overrides = normalize_notification_overrides(raw)
+            except ValueError:
+                self.notification_overrides = normalize_notification_overrides(raw, strict=False)
+                self._notification_overrides_readonly = True
+                logger.warning("通知配置存在无效字段，已按上层偏好继承。请修复文件后重载。")
+
+    def _save_notification_overrides(self):
+        if getattr(self, "_notification_overrides_readonly", True):
+            raise MonitorWriteError("通知配置未完整加载，请检查文件格式及权限后重载。")
+        payload = normalize_notification_overrides(self.notification_overrides)
+        save_monitor_json(self, NOTIFICATION_OVERRIDES_FILE, payload)
 
     # ========== 排行榜功能：游玩时长记录持久化 ==========
 

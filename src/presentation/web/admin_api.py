@@ -2,6 +2,7 @@
 """AstrBot Plugin Pages API for the Steam Monitor dashboard."""
 import asyncio
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -17,7 +18,16 @@ from .qqofficial_settings import (
 )
 from .response_cache import AsyncTTLCache
 from ...application.services.monitor_admin import MonitorAdminService
+from ...application.services.monitor_backup import MonitorBackupError, project_monitor_payload
 from ...application.services.monitor_groups import MonitorGroups
+from ...application.services.monitor_health import build_monitor_health
+from ...application.services.monitor_restore import RestoreConfirmations
+from ...domain.monitoring.notification_policy import (
+    is_notification_group, normalize_notification_overrides, notification_defaults,
+)
+from ...domain.ranking.push_scopes import build_rank_push_scopes
+from ...infrastructure.clients.status_keys import probe_status_key, status_key_report
+from ...infrastructure.persistence.monitor_backup_store import MonitorBackupStore
 from ...infrastructure.persistence.monitor_write import MonitorWriteError, monitor_batch
 from ...plugin.runtime_config import ConfigSaveError, rank_push_patch, save_settings_patch, sync_keys
 from ...shared.network import configure_tls, httpx_client_kwargs
@@ -126,6 +136,14 @@ class _PluginPageRequest:
     """Expose the subset of aiohttp's request API used by the legacy handlers."""
 
     @property
+    def username(self):
+        # Only the identity bound by Dashboard is trusted, never request parameters.
+        try:
+            return getattr(request, "username", None)
+        except RuntimeError:  # No Plugin Pages request context.
+            return None
+
+    @property
     def query(self):
         return request.query
 
@@ -157,6 +175,25 @@ def safe_api(handler):
             return error_response(str(e), status_code=500)
 
     return wrapper
+
+
+def _dashboard_api(failure_message):
+    """在解析请求和访问敏感资源前验证 Dashboard 身份，不让异常进入通用回显。"""
+    def decorate(handler):
+        @wraps(handler)
+        async def wrapper(self, req):
+            headers = {"Cache-Control": "no-store"}
+            try:
+                username = getattr(req, "username", None)
+                if not isinstance(username, str) or not username.strip():
+                    return error_response("请先登录 AstrBot 管理后台", status_code=401, headers=headers)
+                return await handler(self, req, headers=headers)
+            except Exception:
+                logger.error(f"[WebAdmin] {failure_message}")
+                return error_response(failure_message, status_code=500, headers=headers)
+
+        return wrapper
+    return decorate
 
 
 def _report_write_failure(handler):
@@ -194,6 +231,7 @@ class WebAdminAPI:
         self.plugin = plugin_instance
         self.admin = admin_service or MonitorAdminService(plugin_instance)
         self._response_cache = AsyncTTLCache()
+        self._restore_confirmations = None
 
     async def _cached_response(self, key, ttl, builder):
         payload = await self._response_cache.get_or_create(
@@ -218,6 +256,8 @@ class WebAdminAPI:
 
         # Plugin-local endpoints. The Page bridge adds the plugin prefix.
         r("GET", "/dashboard/stats", self._api_dashboard_stats)
+        r("GET", "/poll/diagnostics", self._api_poll_diagnostics)
+        r("POST", "/poll/refresh", self._api_poll_refresh)
         r("GET", "/dashboard/rank-image", self._api_dashboard_rank_image)
         r("GET", "/gantt/data", self._api_gantt_data)
         r("GET", "/heatmap/data", self._api_heatmap_data)
@@ -225,6 +265,14 @@ class WebAdminAPI:
         r("GET", "/heatmap/activity", self._api_heatmap_activity)
         r("GET", "/groups", self._api_groups_list)
         r("GET", "/groups/names", self._api_groups_names)
+        r("GET", "/groups/health", self._api_groups_health)
+        r("GET", "/groups/notifications", self._api_notification_preferences)
+        r("POST", "/groups/notifications", self._api_save_notification_preferences)
+        r("GET", "/groups/backups", self._api_groups_backups)
+        r("POST", "/groups/backups", self._api_groups_create_backup)
+        r("POST", "/groups/backups/preview", self._api_restore_preview)
+        r("POST", "/groups/backups/cancel", self._api_restore_cancel)
+        r("POST", "/groups/backups/confirm", self._api_restore_confirm)
         r("POST", "/groups/add", self._api_groups_add)
         r("POST", "/groups/delete", self._api_groups_delete)
         r("POST", "/groups/delete-batch", self._api_groups_delete_batch)
@@ -256,6 +304,8 @@ class WebAdminAPI:
         r("GET", "/players/info/<steamid>", self._api_player_info)
         r("GET", "/games/cover/<gameid>", self._api_game_cover)
         r("GET", "/test/steam", self._api_test_steam)
+        r("GET", "/test/steam/keys", self._api_status_keys)
+        r("POST", "/test/steam/keys", self._api_probe_status_key)
         r("GET", "/test/cover", self._api_test_cover)
         r("GET", "/test/steamid/<steamid>", self._api_test_steamid)
 
@@ -726,6 +776,185 @@ class WebAdminAPI:
             ("group_names", routes), 60, lambda: group_directory(self.plugin, refresh)
         )
         return json_response(directory)
+
+    async def _api_groups_health(self, request):
+        headers = {"Cache-Control": "no-store"}
+        username = getattr(request, "username", None)
+        if not isinstance(username, str) or not username.strip():
+            return error_response("请先登录 AstrBot 管理后台", status_code=401, headers=headers)
+        try:
+            # Refresh membership per check; the names cache is not proof of membership.
+            membership = await promotion_membership(self.plugin)
+            report = build_monitor_health(self.plugin, membership)
+            return json_response(report, headers=headers)
+        except Exception:
+            # Do not pass raw directory or plugin data errors to safe_api.
+            logger.error("[WebAdmin] 监控健康检查失败")
+            return error_response("监控健康检查失败，请稍后重试", status_code=500, headers=headers)
+
+    def _notification_view(self, gid):
+        """只投影当前接收群；不复用群列表缓存，也不返回账号会话或完整配置。"""
+        plugin = self.plugin
+        members = MonitorGroups(plugin).members
+        subscribed = any(
+            target == gid for target, _ in build_rank_push_scopes(getattr(plugin, "rank_push_groups", []))
+        )
+        if gid not in members and not subscribed:
+            return None
+        players = {sid for sid in members.get(gid, {}) if len(sid) == 17 and sid.isascii() and sid.isdigit()}
+        settings = normalize_notification_overrides(
+            {gid: plugin.notification_overrides.get(gid, {})}, strict=False,
+        ).get(gid, {})
+        visible = {sid: prefs for sid, prefs in settings.pop("players", {}).items() if sid in players}
+        if visible:
+            settings["players"] = visible
+        view = {
+            "group_id": gid, "players": sorted(players), "rank_subscribed": subscribed,
+            "readonly": getattr(plugin, "_notification_overrides_readonly", True),
+            "defaults": notification_defaults(
+                plugin.config, gid, getattr(plugin, "group_achievement_enabled", None)
+            ),
+            "settings": settings,
+        }
+        # 版本仅用于识别过期草稿，覆盖群、可编辑玩家、偏好和继承基线。
+        view["revision"] = hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()
+        return view
+
+    @_dashboard_api("读取通知偏好失败，请刷新后重试。")
+    async def _api_notification_preferences(self, request, *, headers):
+        gid = request.query.get("group_id")
+        if not is_notification_group(gid):
+            return error_response("请指定有效的接收群。", status_code=400, headers=headers)
+        view = self._notification_view(gid)
+        if view is None:
+            return error_response("接收群不存在，请刷新后重新选择。", status_code=404, headers=headers)
+        return json_response(view, headers=headers)
+
+    @_dashboard_api("保存通知偏好结果待核实，请刷新回读，勿重复提交。")
+    async def _api_save_notification_preferences(self, request, *, headers):
+        try:
+            data = await request.json()
+        except ValueError:
+            data = None
+        if (not isinstance(data, dict) or data.keys() != {"group_id", "revision", "settings"}
+                or not is_notification_group(data["group_id"]) or not isinstance(data["settings"], dict)
+                or not isinstance(data["revision"], str) or not data["revision"].strip()):
+            return error_response("通知偏好请求参数无效，请重新读取。", status_code=400, headers=headers)
+
+        # 从检查最新快照到同步事务提交之间不让出事件循环。
+        gid = data["group_id"]
+        view = self._notification_view(gid)
+        if view is None or view["revision"] != data["revision"]:
+            return error_response("接收范围或通知偏好已变化，请刷新后核对。", status_code=409, headers=headers)
+        if view["readonly"]:
+            return error_response("通知配置只读，请检查文件格式及权限后重载。", status_code=409, headers=headers)
+
+        settings = dict(data["settings"])
+        players = settings.get("players", {})
+        active = set(view["players"])
+        if not isinstance(players, dict) or not players.keys() <= active:
+            return error_response("玩家不在该群接收范围内。", status_code=400, headers=headers)
+        # 未投递到该群的历史偏好不显示，也不随当前草稿的清空而删除。
+        previous = self.plugin.notification_overrides.get(gid, {}).get("players", {})
+        retained = {sid: prefs for sid, prefs in previous.items() if sid not in active}
+        if retained:
+            settings["players"] = {**retained, **players}
+        try:
+            result = self.admin.set_notification_overrides(gid, settings)
+        except ValueError:
+            return error_response("请检查静默整点、播报类型及布尔开关，榜单仅支持群级设置。",
+                                  status_code=400, headers=headers)
+        except MonitorWriteError:
+            return error_response("通知偏好保存失败，请检查数据目录权限、磁盘空间及未恢复批次后重载核对。",
+                                  status_code=500, headers=headers)
+        return json_response({"ok": True, "changed": result.changed, **self._notification_view(gid)},
+                             headers=headers)
+
+    @_dashboard_api("读取监控备份列表失败，请检查备份目录、链接和读取权限。")
+    async def _api_groups_backups(self, request, *, headers):
+        store = MonitorBackupStore(self.plugin.data_dir)
+        items = store.list_backups(max_group_size=self.plugin.max_group_size)
+        return json_response({"backups": items}, headers=headers)
+
+    @_dashboard_api("创建监控备份异常，请先刷新列表核对结果，再检查目录权限和磁盘空间。")
+    async def _api_groups_create_backup(self, request, *, headers):
+        try:
+            data = await request.json()
+        except ValueError:
+            data = None
+        if data != {}:
+            return error_response("创建备份仅接受空 JSON 对象，数据由服务端读取。", status_code=400, headers=headers)
+
+        plugin = self.plugin
+        store = MonitorBackupStore(plugin.data_dir)
+        # 只备份已提交且与磁盘一致的关系。核对到发布保持同步，不接收客户端快照。
+        try:
+            current = project_monitor_payload(plugin)
+        except MonitorBackupError:
+            return error_response("监控关系无效或尚未提交，请先完成编辑并检查监控健康状态。",
+                                  status_code=409, headers=headers)
+        try:
+            store.verify_baseline(plugin, current)
+        except MonitorBackupError:
+            return error_response("监控数据校验失败，可能存在未恢复批次或磁盘数据不一致，请检查数据目录并重载插件。",
+                                  status_code=409, headers=headers)
+        item = store.create(current, max_group_size=plugin.max_group_size)
+        return json_response({"ok": True, "backup": item}, headers=headers)
+
+    @_dashboard_api("恢复预览异常，请检查备份和群目录后重新预览。")
+    async def _api_restore_preview(self, request, *, headers):
+        return await self._restore_action(request, "preview", headers)
+
+    @_dashboard_api("取消恢复预览异常，请刷新页面并重新预览。")
+    async def _api_restore_cancel(self, request, *, headers):
+        return await self._restore_action(request, "cancel", headers)
+
+    @_dashboard_api("恢复结果待核实，请先刷新监控关系并检查备份和存储状态，勿重复提交。")
+    async def _api_restore_confirm(self, request, *, headers):
+        return await self._restore_action(request, "confirm", headers)
+
+    async def _restore_action(self, request, action, headers):
+        # 操作由注册路由指定。禁止客户端提交身份、目录、快照或预览结果。
+        fields = {
+            "preview": {"backup_id"},
+            "cancel": {"backup_id", "token"},
+            "confirm": {"backup_id", "token", "confirmed"},
+        }[action]
+        username = request.username
+        try:
+            data = await request.json()
+        except ValueError:
+            data = None
+        if (not isinstance(data, dict) or data.keys() != fields
+                or any(not isinstance(data[k], str) or not data[k].strip() for k in fields - {"confirmed"})):
+            return error_response("恢复请求参数无效，请重新预览。", status_code=400, headers=headers)
+        if action == "confirm" and data["confirmed"] is not True:
+            return error_response("请明确确认恢复操作。", status_code=400, headers=headers)
+
+        if self._restore_confirmations is None:
+            self._restore_confirmations = RestoreConfirmations(self.plugin, MonitorBackupStore(self.plugin.data_dir))
+        service = self._restore_confirmations
+        try:
+            if action == "cancel":
+                service.cancel(username=username, **data)
+                return json_response({"ok": True}, headers=headers)
+
+            # 两次独立查验归属；最后一次查验至提交之间不得让出事件循环。
+            membership = await promotion_membership(self.plugin)
+            if action == "preview":
+                result = service.preview(username=username, membership=membership, **data)
+            else:
+                try:
+                    result = service.commit(username=username, membership=membership, **data)
+                finally:
+                    # 写后回读或清理失败时关系也可能已落盘，刷新时必须读取新状态。
+                    self._invalidate_statistics_cache()
+        except MonitorBackupError:
+            return error_response(
+                "恢复预览无效、已过期或数据冲突，请核对备份、监控关系和群归属后重新预览。",
+                status_code=409, headers=headers,
+            )
+        return json_response({"ok": True, **result}, headers=headers)
 
     @_report_write_failure
     async def _api_groups_add(self, request):
@@ -1376,6 +1605,7 @@ class WebAdminAPI:
             if config.get(key):
                 config[key] = "******"
         config.pop("steam_api_keys", None)
+        config.pop("poll_alert_session", None)
         config.pop("web_port", None)
         return json_response(config)
 
@@ -1390,6 +1620,8 @@ class WebAdminAPI:
         skip_keys = {"steam_api_key", "sgdb_api_key", "itad_api_key", "qq_official_secret"}
         if not isinstance(data, dict):
             return error_response("需要配置对象", status_code=400)
+        if "poll_alert_session" in data:
+            return error_response("请在宿主插件配置中设置轮询提醒私聊会话", status_code=400)
         if "steam_group_mapping" in data:
             entries = data["steam_group_mapping"]
             if not isinstance(entries, list) or not all(isinstance(v, str) for v in entries):
@@ -1670,33 +1902,90 @@ class WebAdminAPI:
             logger.warning(f"[WebAdmin] 读取游戏封面失败 gameid={gameid}: {e}")
         return json_response({"gameid": gameid, "data_url": ""})
 
+    @_dashboard_api("读取轮询诊断失败，请稍后刷新页面。")
+    async def _api_poll_diagnostics(self, request, *, headers):
+        # 只读本地快照，不沿用统计缓存；手动冷却与 Key 退避是独立的限制。
+        return json_response({
+            **self.plugin.poll_diagnostics(),
+            "wait_seconds": self.plugin.manual_poll_wait(),
+        }, headers=headers)
+
+    @_dashboard_api("刷新结果待核实，请查看轮询记录，勿重复提交。")
+    async def _api_poll_refresh(self, request, *, headers):
+        try:
+            data = await request.json()
+        except ValueError:
+            data = None
+        if data != {}:
+            return error_response("刷新仅接受空 JSON 对象。", status_code=400, headers=headers)
+        reason, result = await self.plugin.manual_poll()
+        if reason != "accepted":
+            status, message = {
+                "busy": (409, "正在初始化、轮询或停用，请稍后核对。"),
+                "empty": (409, "没有运行中的监控玩家。"),
+                "disabled": (409, "请求次数上限为零，刷新已停用。"),
+                "no_key": (409, "请先配置 Steam API Key。"),
+                "key_busy": (409, "可用 Key 正在检测，请稍后核对。"),
+                "all_cooling": (429, "全部 Key 冷却中，请查看 Key 状态。"),
+                "waiting": (429, "手动刷新间隔未结束，请稍后核对。"),
+            }[reason]
+            return error_response(message, status_code=status, headers=headers)
+        self._invalidate_statistics_cache()
+        return json_response({
+            "ok": result["outcome"] == "success", "result": result,
+            "wait_seconds": self.plugin.manual_poll_wait(),
+        }, headers=headers)
+
     # ────── Test APIs ──────
 
-    async def _api_test_steam(self, request):
+    @_dashboard_api("读取 Key 状态失败，请刷新页面。")
+    async def _api_status_keys(self, request, *, headers):
+        return json_response(status_key_report(self.plugin), headers=headers)
+
+    @_dashboard_api("检测结果待核实，请刷新 Key 状态，勿重复提交。")
+    async def _api_probe_status_key(self, request, *, headers):
+        try:
+            data = await request.json()
+        except ValueError:
+            data = None
+        if (not isinstance(data, dict) or data.keys() != {"number", "revision"}
+                or type(data["number"]) is not int or not isinstance(data["revision"], str)):
+            return error_response("请使用最新列表中的 Key 序号检测。", status_code=400, headers=headers)
+        result = await probe_status_key(self.plugin, **data)
+        rejected = {
+            "missing": (400, "Key 序号无效，请刷新列表。"),
+            "changed": (409, "Key 配置已变化，请刷新列表核对结果。"),
+            "disabled": (409, "请求次数上限为零，检测已停用。"),
+            "busy": (409, "检测或目标 Key 请求正在进行，请稍后刷新。"),
+            "waiting": (429, "Key 冷却或检测间隔尚未结束，请刷新查看剩余时间。"),
+        }
+        if result in rejected:
+            status, message = rejected[result]
+            return error_response(message, status_code=status, headers=headers)
+        return json_response({
+            "ok": result == "ok", "result": result, "number": data["number"],
+            **status_key_report(self.plugin),
+        }, headers=headers)
+
+    @_dashboard_api("连通性检测异常，请刷新状态后核对结果。")
+    async def _api_test_steam(self, request, *, headers):
         """测试 Steam API、Steam Store（横版封面）、SGDB（竖版封面）连通性"""
         p = self.plugin
         import httpx
         results = {"steam_api": "unknown", "steam_store": "unknown", "cover_horizontal": "unknown", "sgdb": "unknown", "sgdb_cover": "unknown"}
         proxy = getattr(p, "proxy", None)
-        ak = getattr(p, "API_KEY", "")
         sgdb_k = getattr(p, "SGDB_API_KEY", "")
         log = []
 
         # Steam API
         log.append("[Steam API] 开始测试...")
-        if not ak:
+        report = status_key_report(p)
+        if not report["keys"]:
             results["steam_api"] = "no_key"
             log.append("[Steam API] 未配置 API Key")
         else:
-            try:
-                url = f"{p.STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v2/?key={ak}&steamids=0"
-                async with httpx.AsyncClient(timeout=10, **httpx_client_kwargs(proxy)) as c:
-                    r = await c.get(url)
-                    results["steam_api"] = "ok" if r.status_code == 200 else f"http_{r.status_code}"
-                    log.append(f"[Steam API] HTTP {r.status_code}")
-            except Exception as e:
-                results["steam_api"] = f"error: {e}"
-                log.append(f"[Steam API] 异常: {e}")
+            results["steam_api"] = await probe_status_key(p, 1, report["revision"])
+            log.append(f"[Steam API] {results['steam_api']}")
 
         # Steam Store + 横版封面
         log.append("[Steam Store] 开始测试...")
@@ -1705,22 +1994,22 @@ class WebAdminAPI:
                 r = await c.get(f"{p.STEAM_STORE_BASE}/api/appdetails?appids=730")
                 results["steam_store"] = "ok" if r.status_code == 200 else f"http_{r.status_code}"
                 log.append(f"[Steam Store] HTTP {r.status_code}")
-        except Exception as e:
-            results["steam_store"] = f"error: {e}"
-            log.append(f"[Steam Store] 异常: {e}")
+        except Exception:
+            results["steam_store"] = "error"
+            log.append("[Steam Store] 请求异常")
         log.append("[横版封面] 开始测试...")
         if hasattr(p, "get_game_cover_url"):
             try:
                 path = await p.get_game_cover_url("730")
                 if path and os.path.exists(str(path)):
                     results["cover_horizontal"] = "ok"
-                    log.append(f"[横版封面] 成功: {path}")
+                    log.append("[横版封面] 成功")
                 else:
                     results["cover_horizontal"] = "not_found"
-                    log.append(f"[横版封面] 未找到本地缓存, 尝试下载: {path}")
-            except Exception as e:
-                results["cover_horizontal"] = f"error: {e}"
-                log.append(f"[横版封面] 异常: {e}")
+                    log.append("[横版封面] 未找到本地缓存")
+            except Exception:
+                results["cover_horizontal"] = "error"
+                log.append("[横版封面] 请求异常")
         else:
             log.append("[横版封面] get_game_cover_url 方法不存在")
 
@@ -1735,29 +2024,29 @@ class WebAdminAPI:
                     r = await c.get(f"{p.SGDB_API_BASE}/api/v2/games/steam/385800", headers={"Authorization": f"Bearer {sgdb_k}"})
                     results["sgdb"] = "ok" if r.status_code == 200 else f"http_{r.status_code}"
                     log.append(f"[SGDB API] HTTP {r.status_code}, url=games/steam/385800")
-            except Exception as e:
-                results["sgdb"] = f"error: {e}"
-                log.append(f"[SGDB API] 异常: {e}")
+            except Exception:
+                results["sgdb"] = "error"
+                log.append("[SGDB API] 请求异常")
             log.append("[竖版封面] 开始测试...")
             try:
                 from ..renderers.game_start import get_sgdb_vertical_cover
                 sgdb_url = await get_sgdb_vertical_cover("NEKOPARA Vol. 0", sgdb_api_key=sgdb_k, appid="385800", proxy=proxy)
                 if sgdb_url:
                     results["sgdb_cover"] = "ok"
-                    log.append(f"[竖版封面] 成功: {sgdb_url}")
+                    log.append("[竖版封面] 成功")
                 else:
                     results["sgdb_cover"] = "not_found"
                     log.append("[竖版封面] SGDB 未收录或下载失败")
-            except Exception as e:
-                results["sgdb_cover"] = f"error: {e}"
-                log.append(f"[竖版封面] 异常: {e}")
+            except Exception:
+                results["sgdb_cover"] = "error"
+                log.append("[竖版封面] 请求异常")
 
         # 打印日志
         for line in log:
             logger.info(f"[WebAdmin] 测试: {line}")
             print(f"  [测试] {line}")
 
-        return json_response(results)
+        return json_response(results, headers=headers)
 
     async def _api_test_cover(self, request):
         """测试游戏封面获取"""

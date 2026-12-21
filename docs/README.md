@@ -22,6 +22,11 @@
 
 - [命令层拆分看法与修正](design/command-layer-split.md)
 - [价格查询依赖与排行榜状态持有](design/price-and-ranking-ownership.md)
+- [群聊管理的草稿、预览与撤销](design/group-management-draft.md)
+- [监控关系备份与恢复](design/monitor-backup.md)
+- [群聊管理大列表性能对比](design/group-page-performance.md)
+- [状态轮询的 Key 调度与失败提醒](design/status-keys.md)
+- [按接收群和玩家解析通知偏好](design/notification-policy.md)
 
 ## 复盘
 

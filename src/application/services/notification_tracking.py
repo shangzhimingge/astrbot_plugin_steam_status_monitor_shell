@@ -6,7 +6,9 @@ import time
 from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Plain, Image
 
-from .notification_queue import enqueue_notifications, trim_notifications, TTL_SECONDS
+from .notification_queue import (
+    QUEUE_KINDS, TTL_SECONDS, enqueue_notifications, target_allows, trim_notifications,
+)
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
 from ...shared.utils.notify_session import is_sendable_group_session
@@ -210,19 +212,26 @@ class NotificationTrackingMixin:
     async def _send_merged_notification(self, group_id, notifications):
         if not notifications:
             return []
-        if in_quiet_hours(getattr(self, "config", {}) or {}):
-            # 静默时段：只跳过播报，不打断轮询/记账；返回空失败列表等于「已消费」，
-            # pending 队列（含 owned_games 持久化队列）不会在静默结束后补发。
-            logger.info(
-                "静默时段跳过播报 (group_id=%s, 共 %s 条)", group_id, len(notifications)
-            )
+        global_quiet = in_quiet_hours(getattr(self, "config", {}) or {})
+        if global_quiet and not getattr(self, "notification_overrides", None):
             return []
+        local_time = datetime.now()
         session_notifications = {}
         for notification in notifications:
+            # 游戏库沿用自己的持久化重试，详细和合并模式共用 owned 策略。
+            scoped = notification["type"] in QUEUE_KINDS or (
+                notification["type"] in ("owned", "owned_batch")
+                and (getattr(self, "notification_overrides", None)
+                     or "enable_owned_games_notify" in self.config)
+            )
+            if not scoped and global_quiet:
+                continue
             targets = self._get_notify_sessions(group_id, notification["sid"])
             if "_target_session" in notification:
                 targets = [session for session in targets if session == notification["_target_session"]]
             for session in targets:
+                if scoped and not target_allows(self, session, notification, local_time):
+                    continue
                 if not self._should_send_notification(notification, session):
                     continue
                 session_notifications.setdefault(session, []).append(notification)
@@ -300,7 +309,10 @@ class NotificationTrackingMixin:
             if not msg_chain:
                 return retry
             try:
-                await self.context.send_message(session, MessageChain(msg_chain))
+                result = await self.context.send_message(session, MessageChain(msg_chain))
+                if result is False and all(n["type"] in ("owned", "owned_batch") for n in included):
+                    # 宿主明确拒绝：由游戏库持久化队列重试，不占用普通通知的退避。
+                    return included + retry
             except Exception:
                 for notification in matched_notifications:
                     self._finish_notification(notification, session, success=False)

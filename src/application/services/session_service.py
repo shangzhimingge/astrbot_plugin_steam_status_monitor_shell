@@ -1,11 +1,12 @@
 import asyncio
 import time
 from collections import defaultdict
+from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
 from ...domain.monitoring.game_filter import should_skip_game
 from ...domain.monitoring.session import PlayingSession, apply
-from .notification_queue import enqueue_notifications
+from .notification_queue import enqueue_notifications, has_enabled_recipient, target_allows
 from ...presentation.formatters.status import format_play_duration
 from ...shared.utils.quiet_hours import in_quiet_hours
 
@@ -339,7 +340,8 @@ class SessionService:
             achievement_monitor.clear_game_achievements(session.group_id, session.sid, session.gameid)
 
         monitor_on = getattr(plugin, "group_monitor_enabled", {}).get(session.group_id, True)
-        if not skip_push and monitor_on and not self._skip_game(session.gameid) and plugin.config.get("enable_game_end_notify", True):
+        if (not skip_push and monitor_on and not self._skip_game(session.gameid)
+                and has_enabled_recipient(plugin, session.group_id, session.sid, "end")):
             last_state = plugin.group_last_states.get(session.group_id, {}).get(session.sid) or {}
             enqueue_notifications(plugin, session.group_id, [{
                 "type": "end",
@@ -383,7 +385,9 @@ class SessionService:
             if len(recent) > 8:
                 recent.pop(0)
         monitor_on = getattr(plugin, "group_monitor_enabled", {}).get(session.group_id, True)
-        if not skip_push and monitor_on and not self._skip_game(session.gameid) and plugin.config.get("enable_game_start_notify", True) and not self._duplicate_start(session):
+        if (not skip_push and monitor_on and not self._skip_game(session.gameid)
+                and has_enabled_recipient(plugin, session.group_id, session.sid, "start")
+                and not self._duplicate_start(session)):
             enqueue_notifications(plugin, session.group_id, [{
                 "type": "start",
                 "name": player_name or session.sid,
@@ -426,15 +430,22 @@ class SessionService:
 
     def _on_resumed(self, session: PlayingSession, *, player_name, skip_push):
         plugin = self._plugin
-        if skip_push or not plugin.config.get("enable_network_fluctuation_notify", True):
+        if skip_push or self._skip_game(session.gameid):
             return
-        if in_quiet_hours(getattr(plugin, "config", {}) or {}):
-            # 静默时段：网络波动直发（见下方 _notify）同样不推，避免夜间反复响铃
+        # 无覆盖时保留旧配置的快速退出；有覆盖时不能在展开分发群前截断。
+        overrides = getattr(plugin, "notification_overrides", None)
+        if not overrides and (
+            not plugin.config.get("enable_network_fluctuation_notify", True)
+            or in_quiet_hours(plugin.config)
+        ):
             return
-        # 黑白名单过滤：网络波动提示与游戏开始/结束播报一致，黑名单游戏不再推送波动提示
-        if self._skip_game(session.gameid):
-            return
+        event = {"type": "network", "sid": session.sid}
         notify_sessions = plugin._get_notify_sessions(session.group_id, session.sid)
+        if overrides:
+            now = datetime.now()
+            notify_sessions = [
+                target for target in notify_sessions if target_allows(plugin, target, event, now)
+            ]
         if not notify_sessions:
             return
         # 取当前游戏名（来自开始会话时缓存的 meta）
@@ -448,6 +459,9 @@ class SessionService:
             name = player_name or session.sid
             for session_key in notify_sessions:
                 try:
+                    # 前一个目标发送期间可能进入静默或关闭播报，已筛掉的目标不补发。
+                    if not target_allows(plugin, session_key, event, datetime.now()):
+                        continue
                     await plugin.context.send_message(
                         session_key,
                         MessageChain([Plain(f"📡 网络波动：{name} 在游玩 {game_name} 时重启游戏/网络波动了")]),
