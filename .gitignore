@@ -1,20 +1,18 @@
-# Python related
-__pycache__
-.mypy_cache
-.venv*
-.conda/
-uv.lock
-.coverage
+__pycache__/
+venv/
+.vscode/
+.github/
+.git-rewrite/
+.codebuddy/
+*.lnk
+test_line.txt
+/data/steam_status_monitor/
+/dist/
+# 插件运行期产物（预览图、临时渲染输出等），不入库
+/data/
+/docs/self/
 
-# IDE and editors
-.vscode
-.idea
-
-# Logs and temporary files
-botpy.log
-logs/
-temp
-cookies.json
-
-
-# Other
+# 运行时下载的 CJK 字体（商店包 / Git 不跟踪）
+assets/fonts/*.otf
+assets/fonts/*.ttf
+assets/fonts/*.ttc
