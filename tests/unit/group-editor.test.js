@@ -2685,6 +2685,54 @@ test("G8: group detail prefills the one input and single removal merges into rel
   assert.equal(p.get("quick-ids").value, y);
 });
 
+test("first use: the next step and counts follow the same parser as staging",async()=>{
+  const p=await page();
+  assert.match(p.get("quick-target").textContent,/先勾选/);
+  p.input("quick-ids",x+"，"+x+"; "+y);
+  assert.match(p.get("quick-target").textContent,/2 项输入.*目标群/);
+  p.pick("D");
+  assert.match(p.get("quick-target").textContent,/群D.*2 项输入.*暂存添加/);
+  p.select("quick-mode","lines");
+  p.input("quick-ids","# comments\n \n  # row");
+  assert.match(p.get("quick-target").textContent,/没有可用/);
+  p.input("quick-ids","# skip\n"+x+" 10001 nickname");
+  assert.match(p.get("quick-target").textContent,/1 行待导入/);
+  assert.ok(p.get("delete-monitors").hidden);
+  p.get("add-monitors").onclick();
+  assert.equal(p.get("jump-draft").hidden,false);
+  assert.match(p.get("draft-notice").textContent,/第 3 步/);
+  p.get("draft-undo").onclick();
+  assert.ok(p.get("jump-draft").hidden);
+  p.input("quick-group","223344");
+  assert.match(p.get("quick-target").textContent,/手动目标：223344.*1 行/);
+  assert.equal(p.get("selected-groups").children.length,0);
+  assert.deepEqual(p.posts,[]);
+});
+
+test("guidance: hidden selections and broad fill are explicit; reading routes is not an edit",async()=>{
+  const p=await page();
+  const a={sid:x,steam_name:"Alpha"}, b={sid:y,steam_name:"Beta"};
+  p.server.groups={A:[a,b],...Object.fromEntries([..."BCDE"].map(id=>[id,[{...a,is_push_group:true}]]))};
+  await p.render();
+  const row=p.player(x), more=row.children.at(-1);
+  assert.equal(more["aria-expanded"],"false");
+  more.onclick();
+  assert.equal(more["aria-expanded"],"true");
+  assert.match(row.children[0].children[1].children[2].textContent,/B、C、D、E/);
+  assert.equal(row.selectionBox.checked,false);
+  p.check(y);
+  p.input("monitor-search","Alpha");
+  assert.equal(p.get("hidden-selection").hidden,false);
+  assert.equal(p.get("stop-impact").hidden,false);
+  assert.match(p.get("route-impact").textContent,/全部可选群.*4 条/);
+  p.input("route-search","D");
+  assert.match(p.get("route-impact").textContent,/匹配页.*1 条/);
+  p.input("monitor-search","");
+  assert.ok(p.get("hidden-selection").hidden);
+  assert.deepEqual(p.draft(),[]);
+  assert.deepEqual(p.posts,[]);
+});
+
 test("directory: active or new first, natural ID and name, exact search and pinned click order", async () => {
   const p=await page();
   const named=(id,name)=>({...group(id),name});

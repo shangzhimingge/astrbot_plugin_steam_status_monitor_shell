@@ -352,6 +352,34 @@ textarea.form-input { resize:vertical; min-height:80px; }
 }
 #health-items span, #backup-items span { color:var(--text-secondary); }
 .group-heading .page-title { margin:0; }
+.group-jumps { display:flex; flex-wrap:wrap; margin-left:auto; gap:2px 6px; }
+.group-jumps button {
+  background:none; border:0; border-radius:var(--border-radius); font:inherit;
+  font-size:13px; color:var(--text-secondary); padding:7px 8px; cursor:pointer;
+}
+.group-jumps button:is(:hover,:focus-visible), #jump-draft { color:var(--accent); background:var(--bg-tertiary); }
+.group-intro, .group-help, #group-maintenance .form-help, #advanced-import .form-help {
+  font-size:14px; line-height:1.7; color:var(--text-secondary); margin-top:8px; overflow-wrap:anywhere;
+}
+.group-help summary, #advanced-import summary { cursor:pointer; }
+.group-help summary { color:var(--accent); padding:3px 0; }
+.group-help[open] { padding:8px 12px 12px; background:var(--bg-primary); border-radius:var(--border-radius); }
+.group-help p + p { margin-top:6px; }
+.group-help b { color:var(--text-bright); font-weight:600; }
+#joined-status, #route-impact { overflow-wrap:anywhere; }
+#route-impact:empty { display:none; }
+#draft-notice { color:var(--text-primary); }
+#monitored-panel #hidden-selection, #monitored-panel #stop-impact { color:var(--text-bright); border-left:3px solid var(--accent-orange); padding-left:10px; }
+.route-expand {
+  flex-basis:100%; text-align:left; padding:4px 0 4px 24px; font-size:13px; color:var(--accent);
+  cursor:pointer; border:0; background:none; text-decoration:underline; text-underline-offset:3px;
+}
+#bind-title, #monitored-panel, #group-maintenance, #notify-panel, #advanced-import, #draft-panel { scroll-margin-top:14px; }
+.group-jumps button:focus-visible, .group-help summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+@media (max-width:1050px) {
+  .group-jumps { width:100%; margin:0; }
+  .group-jumps button { padding:6px 4px; }
+}
 #monitor-group-count, #monitor-scope { color:var(--text-secondary); font-weight:400; font-size:13px; }
 #group-filters .card-title, #monitored-panel .card-title { font-size:17px; }
 .group-step {
@@ -359,6 +387,8 @@ textarea.form-input { resize:vertical; min-height:80px; }
   margin-right:8px; background:rgba(90,169,214,.15); color:var(--accent); font-size:13px; font-weight:600;
 }
 #group-filters .settings-grid > *, .player-filters > *, .groups-layout > * { min-width:0; }
+#monitor-players .monitor-player strong { font-size:14px; color:var(--text-bright); }
+#group-filters :is(.form-label,.form-input), #monitored-panel :is(.form-label,.form-input) { font-size:14px; }
 #group-filters label[for="group-search"], #quick-input > summary {
   font-size:14px; color:var(--text-bright); font-weight:500; margin-bottom:10px;
 }
@@ -369,7 +399,10 @@ textarea.form-input { resize:vertical; min-height:80px; }
 #quick-mode { flex:1; min-width:0; }
 #group-sort { width:auto; padding:5px 8px; font-size:12px; margin-right:auto; }
 #group-filters button:disabled, #group-filters[inert], #monitored-panel select:disabled { opacity:.62; }
-#group-filters #quick-target { overflow-wrap:anywhere; color:var(--accent); }
+#group-filters #quick-target {
+  padding:7px 10px; background:var(--bg-primary); border-radius:var(--border-radius);
+  overflow-wrap:anywhere; color:var(--text-bright);
+}
 #delete-monitors { margin-left:auto; font-size:12px; background:transparent; border-color:transparent; }
 #delete-monitors:hover { border-color:currentColor; }
 #selected-groups { max-height:96px; overflow:auto; }

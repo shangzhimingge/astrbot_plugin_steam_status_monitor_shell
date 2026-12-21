@@ -347,6 +347,49 @@ async function browserControls(t, scenario) {
 // The benchmark imports the offline harness without registering the interaction suite.
 module.exports = {chrome, bridgeSource, notificationScenario};
 
+if (require.main === module) test("new user guidance, navigation and first preview in Chrome", async t => {
+  const {call,ev,wait,errors,ready,fits,click,input,nav,get,count,no}=await browserControls(t,
+    function empty(f,groups) { for(const key of Object.keys(groups)) delete groups[key]; });
+  await nav("groups");
+  await ready("#joined-groups input");
+  assert.match(await get("#monitor-players"),/还没有监控玩家/);
+  await click("#first-use summary");
+  await fits("#first-use",".group-jumps");
+  assert.match(await get("#first-use"),/主群.*分发群/s);
+  await call("Emulation.setDeviceMetricsOverride",{width:375,height:812,deviceScaleFactor:1,mobile:true});
+  await ev('document.documentElement.dataset.theme="light"');
+  await fits("#first-use","#group-filters",".group-jumps","#quick-mode","#quick-target");
+  await click("#jump-players");
+  await click("#scope-guide summary");
+  await click("#edit-guide summary");
+  await fits("#scope-guide","#edit-guide");
+  await click("#jump-bind");
+  assert.equal(await ev("document.activeElement.id"),"bind-title");
+  await click("#jump-notify");
+  await fits("#notify-load","#notify-panel");
+  await click("#jump-maintain");
+  await fits("#group-maintenance","#health-check");
+  await click("#jump-import");
+  await ready("#cfg-mapping:enabled");
+  await fits("#cfg-mapping");
+  await input("#quick-ids",x);
+  assert.match(await get("#quick-target"),/还差目标群/);
+  await click('#joined-groups input[value$="_A"]');
+  await click("#add-monitors");
+  await click("#jump-draft");
+  await fits("#draft-notice","#draft-submit");
+  assert.match(await get("#draft-notice"),/第 3 步/);
+  await click("#draft-submit");
+  await no();
+  await wait('!document.querySelector("#draft-undo").disabled');
+  await click("#draft-undo");
+  assert.equal(await get("#quick-ids","value"),x);
+  await count(0);
+  assert.deepEqual(await ev("fixture.unexpected"),[]);
+  assert.deepEqual(errors,[]);
+  t.diagnostic("Zero players, desktop and 375px: open help, jump to sections, preview, cancel and resume, no POST");
+});
+
 if (require.main === module) test("offline group management in Chrome", {timeout: 90000}, async t => {
   const {call, handlers, ev, wait, errors, el, get, ready, writes, count, fits, click, input, nav,
     player, yes, no, submit, settled, last} = await browserControls(t);
