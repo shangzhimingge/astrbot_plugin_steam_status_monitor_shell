@@ -250,26 +250,44 @@ class MonitorBackupStore:
             raise MonitorBackupError(_READ_ERROR) from None
         return sorted(summaries, key=lambda item: (item.get("created_at", ""), item["id"]), reverse=True)
 
-    def daily(self, plugin, day, keep):
-        """Persist intent before publishing, and retain cleanup debt until deletion succeeds."""
-        if type(keep) is not int or not 1 <= keep <= 30:
-            raise MonitorBackupError(_UNSAFE)
+    def _read_index(self):
         _check_entry(self._data)
         manifest = self._data / ".daily-monitor.json"
         try:
             info = _check_entry(manifest, directory=False)
         except FileNotFoundError:
-            index = {"ids": []}
-        else:
-            index = decode_monitor_object(_read_bytes(manifest, info))
-
-        def persist():
-            _atomic_write(manifest, json.dumps(index).encode())
-
+            return {"ids": []}
+        index = decode_monitor_object(_read_bytes(manifest, info))
         ids = index.get("ids")
         if (not isinstance(ids, list) or not all(isinstance(i, str) and _ID.fullmatch(i) for i in ids)
                 or len(ids) != len(set(ids))):
             raise MonitorBackupError(_UNSAFE)
+        return index
+
+    def verify_latest(self, day, limit):
+        """Explicit health check, independent of the once-per-day scheduler."""
+        index = self._read_index()
+        if index.get("day") != day or not index["ids"]:
+            raise MonitorBackupError(_UNSAFE)
+        ident = index["ids"][0]
+        body = self.load(ident, max_group_size=limit)
+        if self._origin(self._root / ident, body) not in ("legacy", "automatic"):
+            raise MonitorBackupError(_UNSAFE)
+        return body["created_at"]
+
+    def daily(self, plugin, day, keep):
+        """Persist intent before publishing, and retain cleanup debt until deletion succeeds."""
+        if type(keep) is not int or not 1 <= keep <= 30:
+            raise MonitorBackupError(_UNSAFE)
+        self.latest = None
+        self.isolated = 0
+        manifest = self._data / ".daily-monitor.json"
+        index = self._read_index()
+        ids = index["ids"]
+
+        def persist():
+            _atomic_write(manifest, json.dumps(index).encode())
+
         if "pending" in index:
             pending = index.pop("pending")
             if not isinstance(pending, str) or not _ID.fullmatch(pending) or pending in ids:
@@ -287,14 +305,7 @@ class MonitorBackupStore:
                 index["day"] = index["pending_day"]
             index.pop("pending_day", None)
             persist()
-        if index.get("day") == day:
-            if not ids:
-                raise MonitorBackupError(_UNSAFE)
-            body = self.load(ids[0], max_group_size=plugin.max_group_size)
-            # Older unmarked snapshots remain readable but are never deletion candidates.
-            if self._origin(self._root / ids[0], body) not in ("legacy", "automatic"):
-                raise MonitorBackupError(_UNSAFE)
-        else:
+        if index.get("day") != day:
             from ...application.services.monitor_backup import project_monitor_payload
 
             current = project_monitor_payload(plugin)
@@ -308,7 +319,7 @@ class MonitorBackupStore:
             index = {"day": day, "ids": ids}
             persist()
 
-        latest = self.load(ids[0], max_group_size=plugin.max_group_size)["created_at"]
+        latest = self.latest = self.verify_latest(day, plugin.max_group_size)
         if len(ids) <= keep:
             return latest
         _check_entry(self._root)
@@ -326,13 +337,22 @@ class MonitorBackupStore:
                     continue
                 if entries != {file, marker}:
                     raise MonitorBackupError(_UNSAFE)
-                body = _read(folder, MAX_BACKUP_BYTES)
-                if self._origin(folder, body) != "automatic":
+                try:
+                    body = _read(folder, MAX_BACKUP_BYTES)
+                    if self._origin(folder, body) != "automatic":
+                        continue
+                except MonitorBackupError:
+                    # Detach damaged files from rotation; preserve the directory for inspection.
+                    self.isolated += 1
                     continue
                 file.unlink()
             if marker in entries:
                 # Interrupted deletion: still require a matching automatic marker.
-                meta = decode_monitor_object(_read_bytes(marker, _check_entry(marker, directory=False)))
+                try:
+                    meta = decode_monitor_object(_read_bytes(marker, _check_entry(marker, directory=False)))
+                except MonitorBackupError:
+                    self.isolated += 1
+                    continue
                 if meta.get("source") != "automatic" or meta.get("id") != ident:
                     continue
                 marker.unlink()

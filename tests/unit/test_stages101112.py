@@ -193,7 +193,7 @@ def test_backup_retry_bounded_and_status(tmp_path):
         for _ in range(5):
             PollingTrackingMixin._schedule_backup(p, datetime(2026, 1, 2))
         assert daily.call_count == 3 and p._backup_status["state"] == "failed"
-        assert p._backup_day == "2026-01-01"
+        assert p._backup_status["day"] == "2026-01-02" and "latest" not in p._backup_status
 
 
 def test_cleanup_debt_retried_without_republishing(tmp_path):

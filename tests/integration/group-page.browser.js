@@ -87,7 +87,7 @@ async function chrome(t, scenario = null) {
   const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true});
   const call = (method, params) => send(method, params, sessionId);
   const resources = new Map();
-  for (const name of ["index.html", "style.css", "group-draft.js", "management.js", "app.js"]) {
+  for (const name of ["index.html", "style.css", "group-draft.js", "management.js", "diagnostics.js", "app.js"]) {
     const mime = name.endsWith(".html") ? "text/html" : name.endsWith(".css") ? "text/css" : "text/javascript";
     resources.set(origin + "/" + name, [mime, fs.readFileSync(path.join(root, name))]);
   }
@@ -145,7 +145,7 @@ function mockBridge(x, y, scenario) {
       f.reads.push(key);
       if (api?.list && key === "groups/backups") return api.list();
       if (api?.preferences && key === "groups/notifications") return api.preferences(params.group_id);
-      if (key === "groups") return structuredClone({groups});
+      if (key === "groups") return structuredClone(f.compact || {groups});
       if (key === "groups/health") {
         if (f.healthError) throw new Error("fixture-internal-error");
         return structuredClone({group_count: 3, player_count: 2, issues: f.issues});

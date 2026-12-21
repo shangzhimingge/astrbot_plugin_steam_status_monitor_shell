@@ -156,6 +156,8 @@ def apply_repairs(plugin, plan):
 
 def runtime_issues(plugin, members):
     """运行态诊断不参与快照校验；只返回有效标识，不输出配置、路径或平台会话。"""
+    if getattr(plugin, "_invalid_runtime_settings", None):
+        yield {"code": "invalid_settings"}
     if getattr(plugin, "_shell_incomplete", False):
         yield {"code": "migration_pending"}
     if getattr(plugin, "_backup_status", {}).get("state") in ("retry", "failed"):

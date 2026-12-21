@@ -49,8 +49,9 @@ class StatusChangeTrackingMixin:
             def stale():
                 return hasattr(self, "monitor_admin") and (
                     sid not in self.group_steam_ids.get(group_id, ())
-                    or (not skip_push and (group_id not in self.running_groups
-                                           or not self.group_monitor_enabled.get(group_id, True))))
+                    or not self.group_monitor_enabled.get(group_id, True)
+                    or getattr(self, "_poll_stopping", False)
+                    or (not skip_push and group_id not in self.running_groups))
 
             if stale():
                 continue

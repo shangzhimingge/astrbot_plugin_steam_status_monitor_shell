@@ -132,12 +132,9 @@ class SessionService:
             for sid, games in (pending_sids or {}).items():
                 if self.get(group_id, sid) is not None:
                     continue
-                info = None
-                if isinstance(games, dict):
-                    for gameid, payload in games.items():
-                        if payload and not payload.get("notified"):
-                            info = (gameid, payload)
-                            break
+                if not isinstance(games, dict) or not all(isinstance(v, dict) for v in games.values()):
+                    raise ValueError("旧版待退出会话格式异常")
+                info = next(((k, v) for k, v in games.items() if v and not v.get("notified")), None)
                 if not info:
                     continue
                 gameid, payload = info
@@ -151,6 +148,8 @@ class SessionService:
                 if not started_at:
                     continue
                 quit_time = int(payload.get("quit_time") or started_at)
+                if quit_time < started_at:
+                    raise ValueError("退出时间早于开始时间")
                 session = PlayingSession(
                     sid=str(sid),
                     gameid=str(gameid),
@@ -168,6 +167,8 @@ class SessionService:
                 }
         for group_id, sid_times in start_all.items():
             for sid, games in (sid_times or {}).items():
+                if type(games) not in (dict, int, str, float):
+                    raise ValueError("旧版游戏时间格式异常")
                 if self.get(group_id, sid) is not None:
                     continue
                 last = (last_all.get(group_id) or {}).get(sid) or {}
@@ -217,6 +218,8 @@ class SessionService:
     def load(self, payload: Optional[Dict[str, Any]]):
         restored, meta = {}, {}
         for group_id, sids in (payload or {}).items():
+            if not isinstance(sids, dict):
+                raise ValueError("群会话格式异常")
             for sid, item in sids.items():
                 if not isinstance(item, dict):
                     raise ValueError("游戏会话格式异常")

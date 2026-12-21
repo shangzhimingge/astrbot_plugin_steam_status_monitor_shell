@@ -17,6 +17,7 @@ class StatusKeyState:
     auxiliary: dict = field(default_factory=dict)
     auxiliary_busy: int = 0
     auxiliary_limits: int = 0
+    auxiliary_error: str = ""
     requests: int = 0
     successes: int = 0
     failures: int = 0
@@ -150,6 +151,7 @@ def status_key_report(owner):
         if state.auxiliary:
             row["auxiliary"] = dict(state.auxiliary)
             row["auxiliary_limits"] = state.auxiliary_limits
+            row["auxiliary_error"] = state.auxiliary_error
     return {
         "revision": owner._status_key_revision,
         "keys": rows,

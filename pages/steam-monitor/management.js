@@ -29,7 +29,7 @@ function bindMaintenance({byId,panel,queueBatch,renderDraft,playerLabel,groupLab
       if(!Array.isArray(data.lines)||(data.lines.length&&!data.token))throw new Error();
       if(!data.lines.length){toast("没有可自动处理的变更");return}
       if(hasDraft()||quickInput()||mappingEdit)return;
-      queueBatch({kind:"maintenance",label,lines:data.lines,
+      queueBatch({kind:"maintenance",expected:data.expected,label,lines:data.lines,
         request:{path:maintenance,payload:{...payload,token:data.token,confirmed:true}}},"请在 3 分钟内核对并提交。");
     }catch{toast("检查失败，请确认文件格式、完整性和管理权限。","error")}
     finally{groupCommit.busy=false;if(panel.isConnected)renderDraft()}
@@ -48,7 +48,7 @@ function bindMaintenance({byId,panel,queueBatch,renderDraft,playerLabel,groupLab
     if(!out.hidden){out.hidden=true;return}
     try{
       const {history,backup}=await API.post(maintenance,{kind:"history"});
-      const states={disabled:"已关闭",waiting:"等待调度",retry:"快照或清理失败，下分钟重试",failed:"多次失败，请检查健康、权限与磁盘",ok:"完成"};
+      const states={damaged:"核验异常",disabled:"已关闭",waiting:"等待调度",retry:"快照或清理失败，下分钟重试",failed:"多次失败，请检查健康、权限与磁盘",ok:"完成"};
       const status="自动备份："+(states[backup?.state]||"未知")+" "+(backup?.day||"")+(backup?.attempts?" · 尝试 "+backup.attempts+" 次":"");
       out.textContent=status+(backup?.latest?" · 快照 "+backup.latest:"")+(backup?.reason?" · "+backup.reason:"")+"\n"+(history.map(item=>new Date(item.at*1000).toLocaleString()+" · "+item.action).join("\n")||"本次运行暂无变更");
       out.hidden=false;
@@ -68,7 +68,7 @@ function bindMaintenance({byId,panel,queueBatch,renderDraft,playerLabel,groupLab
         "游戏会话 "+(info.game||"无")+" · 退出确认期限 "+stamp(info.exit_deadline)];
       for(const [gid,policies] of Object.entries(info.policies)){
         const names={global:"全局",group:"群",player:"玩家"};
-        const rules=Object.entries(policies).map(([kind,item])=>prefs.kinds[kind]+"："+(!item.enabled?"关":item.allowed?"开":"静默")+"（"+names[item.source]+"）");
+        const rules=Object.entries(policies).map(([kind,item])=>prefs.kinds[kind]+"："+(item.eligible===false?"群停用或会话无效":!item.enabled?"关":item.allowed?"开":"静默")+"（"+names[item.source]+"）");
         lines.push(groupLabel(gid)+" · "+rules.join(" "));
       }
       const ready=info.running&&!info.wait;
@@ -269,8 +269,8 @@ function expandGroupSnapshot(data){
   return groups;
 }
 
-async function verifyMaintenance({kind,raw}){
-  const result=await API.post("/api/groups/maintenance",{kind,raw,verify_only:true});
+async function verifyMaintenance({kind,raw,expected}){
+  const result=await API.post("/api/groups/maintenance",{kind,raw,target_digest:expected,verify_only:true});
   if(typeof result?.matches!=="boolean")throw new Error("维护结果未确认，请重新读取，勿重复提交");
   return result.matches;
 }

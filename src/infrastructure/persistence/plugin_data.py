@@ -45,6 +45,15 @@ def _sessions(raw):
     return data
 
 
+def _bindings(raw):
+    bindings = _object(raw)
+    for row in bindings.values():
+        if (not isinstance(row, dict) or not isinstance(row.get("sid"), str)
+                or not row["sid"].strip() or not isinstance(row.get("nickname", ""), str)):
+            raise ValueError("绑定记录格式异常")
+    return bindings
+
+
 def _switches(raw):
     data = _object(raw)
     if (data.keys() - {"monitor", "achievement"} or
@@ -133,7 +142,10 @@ class PersistenceMixin:
                         self.session_service.hydrate_from_legacy(
                             pending_all=legacy_pending_quit, start_all=legacy_start_play_times,
                             last_all=self.group_last_states)
-                        save_monitor_json(self, name, self.session_service.dump())
+                        # Apply exactly the same validation as the next boot before publishing.
+                        converted = self.session_service.dump()
+                        self.session_service.load(converted)
+                        save_monitor_json(self, name, converted)
                     except Exception:
                         self.session_service.load(before)
                         raise
@@ -160,10 +172,17 @@ class PersistenceMixin:
             data = decode_json(raw)
             if not isinstance(data, kind):
                 raise ValueError
+            if filename.endswith("_states.json"):
+                for row in data.values():
+                    if not isinstance(row, dict) or any(
+                        row.get(k) is not None and not isinstance(row[k], str)
+                        for k in ("name", "personaname", "gameextrainfo", "avatar", "avatarfull")
+                    ) or type(row.get("gameid")) not in (str, int, type(None)):
+                        raise ValueError("玩家状态格式异常")
             return data
 
-        # High-frequency state files guard failed reads, without rehashing all histories per tick.
-        return guarded_load(self, filename, default, decode, default, track=False)
+        # Keep a baseline for writes (including shutdown); no polling-time scan.
+        return guarded_load(self, filename, default, decode, default)
 
     def _save_plain_json(self, filename, data):
         """保存 data 目录下的全局 JSON 文件。"""
@@ -414,7 +433,7 @@ class PersistenceMixin:
     # ========== QQ-SteamID 绑定系统 ==========
 
     def _load_bind_data(self):
-        self._bind_data = guarded_load(self, "bind_data.json", {}, _object, getattr(self, "_bind_data", {}))
+        self._bind_data = guarded_load(self, "bind_data.json", {}, _bindings, getattr(self, "_bind_data", {}))
 
     def _save_bind_data(self):
         save_monitor_json(self, "bind_data.json", self._bind_data)

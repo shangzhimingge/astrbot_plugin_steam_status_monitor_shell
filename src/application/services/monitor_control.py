@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from typing import Optional
+import asyncio
 import time
 
 from ...infrastructure.persistence.monitor_write import monitor_batch, monitor_mutation
@@ -56,7 +57,9 @@ class MonitorControlService:
     def ensure_running(self, group_id: str, notify_session: Optional[str] = None) -> bool:
         """addid 自动启动：开开关并加入 running，不水合。已在跑则 False。"""
         plugin = self._plugin
-        if group_id in plugin.running_groups or not accepts_binding(plugin, group_id, notify_session):
+        if (group_id in plugin.running_groups or not getattr(plugin, "API_KEY", "")
+                or not plugin.group_steam_ids.get(group_id)
+                or not accepts_binding(plugin, group_id, notify_session)):
             return False
         plugin.group_monitor_enabled[group_id] = True
         plugin._save_group_switches()
@@ -71,6 +74,16 @@ class MonitorControlService:
         return True
 
     async def start(self, group_id: str, notify_session: Optional[str] = None) -> MonitorControlResult:
+        # Same exclusion boundary as scheduled, startup and Dashboard polls.
+        gate = getattr(self._plugin, "_poll_gate", None)
+        if gate is None:
+            gate = vars(self._plugin).setdefault("_poll_execution_lock", asyncio.Lock())
+        if gate.locked() or getattr(self._plugin, "_poll_stopping", False):
+            return MonitorControlResult(False, "busy", "轮询或停机处理中，请稍后重试。")
+        async with gate:
+            return await self._start_locked(group_id, notify_session)
+
+    async def _start_locked(self, group_id, notify_session):
         plugin = self._plugin
         if not is_valid_group_id(group_id):
             return MonitorControlResult(False, "invalid_group", "请在群聊中使用该命令，私聊无法启动群监控。")
@@ -95,10 +108,14 @@ class MonitorControlService:
         status_map = await plugin.fetch_player_statuses_batch(steam_ids) if steam_ids else {}
         now = int(time.time())
         for sid in steam_ids:
-            if group_id not in plugin.running_groups or sid not in plugin.group_steam_ids.get(group_id, ()):
+            if (getattr(plugin, "_poll_stopping", False) or group_id not in plugin.running_groups
+                    or sid not in plugin.group_steam_ids.get(group_id, ())):
                 continue
             status = status_map.get(sid)
             if not status:
+                continue
+            if hasattr(plugin, "check_status_change"):
+                await plugin.check_status_change(group_id, single_sid=sid, status_override=status, skip_push=True)
                 continue
             plugin.group_last_states[group_id][sid] = status
             await plugin.session_service.handle(

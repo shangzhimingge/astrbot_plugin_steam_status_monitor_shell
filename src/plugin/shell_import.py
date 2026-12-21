@@ -205,6 +205,10 @@ def import_rows(plugin, legacy=(), *, startup=False):
                 if gid not in blocked and gid not in plugin.notify_sessions:
                     plugin.notify_sessions[gid] = session
                     batch.save(plugin._save_notify_session)
+            options = {}
+            if len(pending) > 1:
+                from ..application.services.monitor_groups import MonitorGroups
+                options["primary_index"] = MonitorGroups(plugin).primary
             for row in pending:
                 try:
                     sid, gid, session = mapping(row)
@@ -213,7 +217,7 @@ def import_rows(plugin, legacy=(), *, startup=False):
                     continue
                 if gid in blocked:
                     continue
-                result = plugin.monitor_admin.add_player(gid, sid)
+                result = plugin.monitor_admin.add_player(gid, sid, **options)
                 if not result.changed and result.message not in ("already exists", "already push group"):
                     logger.warning(f"[Shell] 群 {gid} 导入失败: {result.message}，调整群容量后重载")
                     continue
@@ -240,8 +244,11 @@ def import_rows(plugin, legacy=(), *, startup=False):
     if startup:
         plugin._shell_progress = progress
         plugin._shell_pending = {mapping(row)[:2] for row in hydrate}
-        plugin._shell_incomplete = not legacy_complete or not done.issuperset(configured)
-    return legacy_complete and done.issuperset(configured)
+    complete = legacy_complete and done.issuperset(configured)
+    if startup:
+        plugin._shell_legacy_incomplete = not legacy_complete
+    plugin._shell_incomplete = not complete or getattr(plugin, "_shell_legacy_incomplete", False)
+    return complete
 
 
 def finish_startup(plugin):

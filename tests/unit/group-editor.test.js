@@ -91,7 +91,7 @@ async function page(extra = []) {
       reads.push(endpoint);
       if (endpoint === "groups") {
         if (server.readError) throw new Error(server.readError);
-        return {groups: server.groups};
+        return {groups: server.groups, graph_revision:server.revision};
       }
       if (endpoint === "bindings") return {bindings: [{steamid: y, nickname: "备注乙"}]};
       if (endpoint === "push/settings") return {...server.push};
@@ -2954,4 +2954,27 @@ test("paged subscriptions select every matching page",async()=>{
   await p.confirm("push-enable");
   assert.deepEqual(p.posts,[{endpoint:"push/groups/add",payload:{group_ids:all}}]);
   assert.deepEqual(p.errors,[]);
+});
+
+test("destructive text draft pins the graph revision across navigation",async()=>{
+  const p=await page();
+  p.server.revision="a".repeat(64);
+  await p.render();
+  p.pick("A");
+  p.get("quick-ids").value=x;
+  p.get("delete-monitors").onclick();
+  p.server.revision="b".repeat(64);
+  await p.render();
+  p.server.save=()=>({ok:false,error:"监控关系已变化",status:409});
+  await p.confirm();
+  assert.equal(p.posts.length,1);
+  assert.equal(p.posts[0].payload.graph_revision,"a".repeat(64));
+  assert.match(p.get("draft-status").textContent,/已变化/);
+});
+
+test("repair check keeps the expected digest and sends no ticket",async()=>{
+  const p=await page();
+  p.server.save=()=>({matches:true});
+  assert.equal(await p.ui.verifyMaintenance({kind:"repair",expected:"abc",token:"old"}),true);
+  assert.deepEqual(p.posts[0].payload,{kind:"repair",target_digest:"abc",verify_only:true});
 });

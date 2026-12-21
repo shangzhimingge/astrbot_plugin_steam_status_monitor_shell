@@ -194,22 +194,25 @@ class NotificationTrackingMixin:
         global_quiet = in_quiet_hours(getattr(self, "config", {}) or {})
         if global_quiet and not getattr(self, "notification_overrides", None):
             return []
-        local_time = datetime.now()
-        session_notifications = {}
-        for notification in notifications:
-            # 游戏库沿用自己的持久化重试，详细和合并模式共用 owned 策略。
+        def permitted(notification, session, now):
+            # Both initial selection and last-mile recheck use recipient policy.
             scoped = notification["type"] in QUEUE_KINDS or (
                 notification["type"] in ("owned", "owned_batch")
                 and (getattr(self, "notification_overrides", None)
                      or "enable_owned_games_notify" in self.config)
             )
-            if not scoped and global_quiet:
-                continue
+            if scoped:
+                return target_allows(self, session, notification, now)
+            return not in_quiet_hours(self.config)
+
+        local_time = datetime.now()
+        session_notifications = {}
+        for notification in notifications:
             targets = self._get_notify_sessions(group_id, notification["sid"])
             if "_target_session" in notification:
                 targets = [session for session in targets if session == notification["_target_session"]]
             for session in targets:
-                if scoped and not target_allows(self, session, notification, local_time):
+                if not permitted(notification, session, local_time):
                     continue
                 if not self._should_send_notification(notification, session):
                     continue
@@ -236,6 +239,17 @@ class NotificationTrackingMixin:
                     key = id(notification)
                     if key not in images:
                         images[key] = await self._render_notification_image(notification)
+            # Finish all rendering first. No await between rechecking each item
+            # and handing this batch to the adapter; never add new recipients.
+            now = datetime.now()
+            for notification in matched_notifications:
+                sid = notification["sid"]
+                if ((hasattr(self, "monitor_admin") and sid not in self.group_steam_ids.get(group_id, ()))
+                        or session not in self._get_notify_sessions(group_id, sid)
+                        or not permitted(notification, session, now)):
+                    self._finish_notification(notification, session, success=False)
+                    continue
+                key = id(notification)
                 before = len(msg_chain)
                 if notification["type"] == "start":
                     line = f"🟢【{notification['name']}】开始游玩 {notification['game']}\n"
@@ -289,8 +303,9 @@ class NotificationTrackingMixin:
                 return retry
             try:
                 result = await self.context.send_message(session, MessageChain(msg_chain))
-                if result is False and all(n["type"] in ("owned", "owned_batch") for n in included):
-                    # 宿主明确拒绝：由游戏库持久化队列重试，不占用普通通知的退避。
+                if result is False:
+                    for notification in included:
+                        self._finish_notification(notification, session, success=False)
                     return included + retry
             except Exception:
                 for notification in matched_notifications:

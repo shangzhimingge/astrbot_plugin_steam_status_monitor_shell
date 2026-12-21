@@ -373,16 +373,22 @@ class PollingTrackingMixin:
             return
         from ...infrastructure.persistence.monitor_backup_store import MonitorBackupStore
         status = {"day": day, "keep": keep, "attempts": attempts + 1}
+        store = MonitorBackupStore(self.data_dir)
         try:
-            status["latest"] = MonitorBackupStore(self.data_dir).daily(self, day, keep)
+            status["latest"] = store.daily(self, day, keep)
         except Exception as exc:
             status["state"] = "failed" if attempts >= 2 else "retry"
             status["reason"] = ("目录权限或磁盘写入失败" if isinstance(exc, OSError)
                                 else "快照、来源索引或监控基线校验失败")
+            if getattr(store, "latest", None):
+                status["latest"] = store.latest
+                status["reason"] = "新快照已核实，旧备份清理失败，请检查目录权限"
             logger.warning("[监控备份] 快照或清理失败（%s），请检查监控健康、目录权限和磁盘空间", type(exc).__name__)
         else:
-            self._backup_day = day
             status["state"] = "ok"
+            if getattr(store, "isolated", 0):
+                status["isolated"] = store.isolated
+                status["reason"] = f"已保留 {store.isolated} 份异常旧副本，请检查备份列表"
         self._backup_status = status
 
     async def daily_rank_loop(self):

@@ -29,8 +29,8 @@ def rank_push_patch(data):
 
 
 def _sync_rank_push_time(plugin):
-    plugin.rank_push_hour = plugin.config.get("rank_push_hour", 8)
-    plugin.rank_push_minute = plugin.config.get("rank_push_minute", 30)
+    for key in RANK_PUSH_LIMITS:
+        setattr(plugin, key, _runtime_value(plugin, key))
 
 
 class ConfigSaveError(Exception):
@@ -50,6 +50,7 @@ def save_settings_patch(plugin, updates):
         config.update(before)
         raise ConfigSaveError("插件配置保存失败，请检查文件权限") from exc
     if RANK_PUSH_LIMITS.keys() & updates.keys():
+        getattr(plugin, "_invalid_runtime_settings", set()).difference_update(updates)
         _sync_rank_push_time(plugin)
 
 
@@ -127,6 +128,16 @@ def sync_keys(plugin):
                               config.get("qq_official_secret", ""))
 
 
+def _runtime_value(plugin, key):
+    default = SETTINGS_SCHEMA[key]["default"]
+    try:
+        return validated_patch({key: plugin.config.get(key, default)})[key]
+    except (ValueError, TypeError, OverflowError):
+        vars(plugin).setdefault("_invalid_runtime_settings", set()).add(key)
+        logger.warning("配置 %s 无效，运行时使用默认值，请在设置中修正", key)
+        return default
+
+
 def apply_runtime_config(plugin, config=None):
     """把配置写到插件运行时属性，不拉任务、不落盘。"""
     config = migrate_legacy_steam_ids(load_config_dict(config))
@@ -143,7 +154,9 @@ def apply_runtime_config(plugin, config=None):
     plugin.STEAM_STORE_BASE = (config.get("steam_store_base", "") or "https://store.steampowered.com").rstrip("/")
     plugin.SGDB_API_BASE = (config.get("sgdb_api_base", "") or "https://www.steamgriddb.com").rstrip("/")
     plugin.group_steam_ids = config.get("group_steam_ids", {})
-    plugin.RETRY_TIMES = config.get("retry_times", 3)
+    plugin._invalid_runtime_settings = set()
+
+    plugin.RETRY_TIMES = _runtime_value(plugin, "retry_times")
     plugin.ENABLE_PROXY = config.get("enable_proxy", False)
     plugin.PROXY_URL = config.get("proxy_url", "")
     plugin.proxy = plugin.PROXY_URL if plugin.ENABLE_PROXY and plugin.PROXY_URL else None
@@ -152,15 +165,14 @@ def apply_runtime_config(plugin, config=None):
         proxy=plugin.proxy,
         base_url=config.get("itad_api_base", ""),
     )
-    plugin.max_group_size = config.get("max_group_size", 20)
+    plugin.max_group_size = _runtime_value(plugin, "max_group_size")
     plugin.GROUP_ID = None
-    plugin.fixed_poll_interval = config.get("fixed_poll_interval", 0)
-    plugin.poll_interval_mid_sec = config.get("poll_interval_mid_sec", 600)
-    plugin.poll_interval_long_sec = config.get("poll_interval_long_sec", 1800)
-    plugin.detailed_poll_log = config.get("detailed_poll_log", True)
+    plugin.fixed_poll_interval = _runtime_value(plugin, "fixed_poll_interval")
+    plugin.detailed_poll_log = _runtime_value(plugin, "detailed_poll_log")
     try:
         plugin.smart_poll_intervals = parse_smart_poll_intervals(config.get("smart_poll_intervals", DEFAULT_POLL_INTERVALS))
     except ValueError:
+        plugin._invalid_runtime_settings.add("smart_poll_intervals")
         logger.warning("智能轮询间隔无效，本次使用默认六档，请核对配置")
         plugin.smart_poll_intervals = list(DEFAULT_POLL_INTERVALS)
     config["smart_poll_intervals"] = ",".join(str(x) for x in plugin.smart_poll_intervals)
@@ -335,9 +347,16 @@ def publish_patch(p, updates):
                       ("detailed_poll_log", "detailed_poll_log")):
         if key in updates:
             setattr(p, attr, p.config[key])
-    for name in ("poll_interval_mid_sec", "poll_interval_long_sec", "max_achievement_notifications"):
-        if name in updates:
-            setattr(p, name, updates[name])
+    if "max_achievement_notifications" in updates:
+        p.max_achievement_notifications = updates["max_achievement_notifications"]
+    getattr(p, "_invalid_runtime_settings", set()).difference_update(updates)
+    if {"fixed_poll_interval", "smart_poll_intervals"} & updates.keys():
+        # Drop obsolete deadlines without touching presence/session state. The
+        # next normal minute tick will establish a fresh plan; no extra job.
+        getattr(p, "next_poll_time", {}).clear()
+        for item in getattr(p, "_player_poll", {}).values():
+            item.pop("schedule", None)
+            item.pop("interval", None)
 
 
 def apply_hot_update(plugin, key, value):

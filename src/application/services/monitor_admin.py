@@ -107,6 +107,7 @@ class MonitorAdminService:
         steam_id: str,
         *,
         notify_session: Optional[str] = None,
+        primary_index=None,
     ) -> GroupMutationResult:
         if not is_valid_group_id(group_id):
             return GroupMutationResult(False, "invalid group_id")
@@ -117,7 +118,8 @@ class MonitorAdminService:
         if steam_id in steam_ids:
             return GroupMutationResult(False, "already exists")
 
-        if self.primary_group_of(steam_id) is not None:
+        owner = self.primary_group_of(steam_id) if primary_index is None else primary_index.get(steam_id)
+        if owner is not None:
             if new_group:
                 # Persist empty push-only rows for the same baseline before and after reload.
                 self._batch.save(self._plugin._save_group_steam_ids)
@@ -131,6 +133,8 @@ class MonitorAdminService:
                 f"group limit reached ({self.max_group_size})",
             )
         steam_ids.append(steam_id)
+        if primary_index is not None:
+            primary_index[steam_id] = group_id
         self._batch.save(self._plugin._save_group_steam_ids)
         return GroupMutationResult(True, "added as primary monitor")
 
@@ -154,8 +158,9 @@ class MonitorAdminService:
         binding_updated = []
         pushed_primary_groups = {}
         limit = self.max_group_size
+        owners = MonitorGroups(self._plugin).primary
         for sid in steam_ids:
-            result = self.add_player(group_id, sid, notify_session=notify_session)
+            result = self.add_player(group_id, sid, notify_session=notify_session, primary_index=owners)
             if result.changed or result.message in ("already exists", "already push group"):
                 accepted.append(sid)
             if result.message == "already exists":
@@ -165,11 +170,11 @@ class MonitorAdminService:
                 continue
             if result.message == "already push group":
                 already_pushed.append(sid)
-                pushed_primary_groups[sid] = self.primary_group_of(sid)
+                pushed_primary_groups[sid] = owners[sid]
                 continue
             if result.message == "added as push group":
                 pushed.append(sid)
-                pushed_primary_groups[sid] = self.primary_group_of(sid)
+                pushed_primary_groups[sid] = owners[sid]
                 continue
             if result.message == "added as primary monitor":
                 added.append(sid)
@@ -261,8 +266,9 @@ class MonitorAdminService:
         plan = {}
         sizes = {gid: len(ids) for gid, ids in self.groups.items()}
         candidates = {}
+        owners = MonitorGroups(plugin).primary if len(removals) > 1 else None
         for sid, removed in removals.items():
-            old = self.primary_group_of(sid)
+            old = owners.get(sid) if owners is not None else self.primary_group_of(sid)
             if sid not in preferred and (role == "push" or old not in removed):
                 continue
             if not old:
@@ -366,8 +372,7 @@ class MonitorAdminService:
                 self._transfer_primary(old, new, sid, keep_old=keep)
                 if not keep:
                     counts.setdefault(old, {"removed": 0, "skipped": 0})["removed"] += 1
-                if not self.groups[old]:
-                    self._plugin.running_groups.discard(old)
+                self._retire_empty(old, retain_record=True)
                 promoted[sid] = new
         if promoted:
             self._batch.save(self._plugin._save_group_steam_ids)
@@ -460,7 +465,7 @@ class MonitorAdminService:
         if not changes:
             return changes
         sessions = getattr(plugin, "notify_sessions", {})
-        if target_session and sessions.get(target) not in (None, "", target_session):
+        if not accepts_binding(plugin, target, target_session):
             raise ValueError("目标群已绑定其他会话")
         self.plan_successors(
             dict.fromkeys(changes, target), {sid: [] for sid in changes},
@@ -476,8 +481,7 @@ class MonitorAdminService:
             self._remember_notify_session(target, target_session)
         for sid, old in changes.items():
             self._transfer_primary(old, target, sid, keep_old=keep_old)
-            if not self.groups[old]:
-                plugin.running_groups.discard(old)
+            self._retire_empty(old, retain_record=True)
         self._batch.save(plugin._save_group_steam_ids)
         self._batch.save(plugin._save_push_groups)
         self._batch.save(plugin._save_persistent_data, force=True)
@@ -500,12 +504,14 @@ class MonitorAdminService:
         if getattr(plugin, "API_KEY", None):
             plugin.running_groups.add(new)
 
-    def _retire_empty(self, gid):
-        if self.groups[gid] or self._has_push_target(gid):
+    def _retire_empty(self, gid, *, retain_record=False):
+        if self.groups[gid]:
             return
-        del self.groups[gid]
         plugin = self._plugin
         getattr(plugin, "running_groups", set()).discard(gid)
+        if retain_record or self._has_push_target(gid):
+            return
+        del self.groups[gid]
         getattr(plugin, "group_monitor_enabled", {}).pop(gid, None)
         getattr(plugin, "notify_sessions", {}).pop(gid, None)
         self._batch.save(plugin._save_notify_session)
@@ -695,8 +701,9 @@ class MonitorAdminService:
         """Validate a snapshot, then update only explicitly edited distribution edges."""
         plugin = self._plugin
         routes = plugin.push_groups
+        current_owners = MonitorGroups(plugin).primary
         for sid, owner in owners.items():
-            if self.primary_group_of(sid) != owner:
+            if current_owners.get(sid) != owner:
                 raise ValueError(f"{sid} 主监控群已变化，请刷新后重选")
         additions, removals = [], []
         for gid, edit in edits.items():
@@ -712,7 +719,7 @@ class MonitorAdminService:
                 session = sessions.get(gid)
                 if (not is_sendable_group_session(session)
                         or extract_group_session_id(session) != gid
-                        or plugin.notify_sessions.get(gid) not in (None, "", session)):
+                        or not accepts_binding(plugin, gid, session)):
                     raise ValueError(f"群 {gid} 未加入或会话冲突，请刷新群列表")
                 additions.extend((gid, sid) for sid in eligible - current)
             else:
@@ -721,7 +728,7 @@ class MonitorAdminService:
         # No await between validation and mutation. Reuse the single-route
         # operations without writing the whole routing table for every player.
         for gid, sid in additions:
-            self.add_push_route(gid, sid, persist=False)
+            self._link_route(gid, sid, None, persist=False)
         for gid, sid in removals:
             self.remove_push_route(gid, sid, persist=False)
         bindings = {gid: sessions[gid] for gid, _ in additions if not plugin.notify_sessions.get(gid)}

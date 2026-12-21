@@ -104,6 +104,11 @@ class SteamStatusMonitorV3(
                 import_rows(self, legacy, startup=True)
         except (OSError, ValueError, TypeError) as exc:
             logger.warning(f"[Shell] 映射未完全导入，请检查文件后重载：{type(exc).__name__}")
+        largest = max(map(len, self.group_steam_ids.values()), default=0)
+        if self.max_group_size < largest:
+            self._invalid_runtime_settings.add("max_group_size")
+            self.max_group_size = largest
+            logger.warning("现有群人数超过配置容量，运行时按现有人数保护，请核对设置")
         self._load_persistent_data()
         if getattr(self, "_storage_errors", None):
             self._shell_incomplete |= bool(getattr(self, "_shell_pending", None) or getattr(self, "_shell_finish", False))

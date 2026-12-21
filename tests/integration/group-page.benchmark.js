@@ -24,6 +24,15 @@ function largeDirectory(f, groups, directory, alpha, beta, push) {
       groups[group(i)].push(p);
       for(let j=1;j<=fanout;j++)groups[group(i+j)].push(push(p));
     }
+    // Generate the compact wire representation outside the measured render.
+    const players={},links={};
+    for(const [gid,rows] of Object.entries(groups)){
+      links[gid]=rows.map(({is_push_group,...player})=>{
+        players[player.sid]=player;
+        return [player.sid,!!is_push_group];
+      });
+    }
+    f.compact={format:"groups-v1",graph_revision:"a".repeat(64),players,groups:links};
   };
 }
 

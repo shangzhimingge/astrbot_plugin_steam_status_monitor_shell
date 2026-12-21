@@ -2,6 +2,7 @@ import traceback
 
 from ...application.services.rank_view import parse_rank_period
 from ...shared.logging import logger
+from ...shared.utils.notify_session import BINDING_CONFLICT, accepts_binding
 
 
 async def render_and_send(plugin, event, group_id, days, period_label, is_all=False):
@@ -34,7 +35,11 @@ async def allrank(plugin, event, period: str = ""):
 
 
 async def rank_on(plugin, event, param: str = ""):
-    result = plugin.rank_view.configure_push(param, event.get_group_id() or "default")
+    group = str(event.get_group_id() or "default")
+    if group != "default" and not accepts_binding(plugin, group, getattr(event, "unified_msg_origin", None)):
+        yield event.plain_result(BINDING_CONFLICT)
+        return
+    result = plugin.rank_view.configure_push(param, group)
     yield event.plain_result(result.message)
     if result.should_push:
         await plugin.rank_view.push_daily()

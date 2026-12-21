@@ -36,7 +36,7 @@ from ...plugin.runtime_config import (
 from ...shared.network import httpx_client_kwargs
 from ...shared.logging import logger
 from ...application.services.rank_view import update_rank_push
-from ...shared.utils.notify_session import is_valid_group_id
+from ...shared.utils.notify_session import accepts_binding, bound_group_platform, compatible_session, is_valid_group_id
 from .group_names import promotion_membership
 from .statistics import (
     MAX_PROFILE_DAYS,
@@ -187,11 +187,17 @@ def _dashboard_api(failure_message):
     return decorate
 
 
+class _GraphConflict(Exception):
+    """A confirmation no longer identifies the same relationships."""
+
+
 def _report_write_failure(handler):
     @wraps(handler)
     async def wrapper(*args, **kwargs):
         try:
             return await handler(*args, **kwargs)
+        except _GraphConflict:
+            return _monitor_error("群绑定、玩家关系或监控配置已变化，请撤销旧草稿并重新核对。")
         except MonitorWriteError as exc:
             return _monitor_error(str(exc), status_code=500)
 
@@ -742,14 +748,34 @@ class WebAdminAPI:
 
     # ────── Groups ──────
 
+    async def _graph_request(self, request):
+        from .maintenance import graph_revision
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError
+        # Older integrations are pinned at request time, before any remote lookups.
+        revision = data["graph_revision"] if "graph_revision" in data else graph_revision(self.plugin)
+        return data, revision
+
+    def _check_graph(self, revision):
+        from .maintenance import graph_revision
+        if revision != graph_revision(self.plugin):
+            self._invalidate_statistics_cache()
+            raise _GraphConflict
+
     async def _api_groups_list(self, request):
         compact = getattr(request, "query", {}).get("compact") == "1"
-        groups = await self._response_cache.get_or_create(
-            ("groups", compact),
-            10,
-            lambda: asyncio.to_thread(build_groups, self.plugin, compact=True)
-            if compact else asyncio.to_thread(build_groups, self.plugin),
-        )
+        async def snapshot():
+            if not compact:
+                return await asyncio.to_thread(build_groups, self.plugin)
+            from .maintenance import graph_revision
+            revision = graph_revision(self.plugin)
+            result = await asyncio.to_thread(build_groups, self.plugin, compact=True)
+            if graph_revision(self.plugin) != revision:
+                raise ValueError("读取期间监控关系已变化，请刷新")
+            return {**result, "graph_revision": revision}
+
+        groups = await self._response_cache.get_or_create(("groups", compact), 10, snapshot)
         return json_response(groups if compact else {"groups": groups})
 
     async def _api_groups_names(self, request):
@@ -792,6 +818,12 @@ class WebAdminAPI:
             report = build_monitor_health(self.plugin, membership)
             members = MonitorGroups(self.plugin).members
             report["issues"].extend(runtime_issues(self.plugin, members))
+            from .maintenance import backup_status
+            status = await backup_status(self.plugin)
+            if status["state"] == "damaged":
+                report["issues"].append({"code": "backup_damaged"})
+            if status.get("isolated"):
+                report["issues"].append({"code": "backup_isolated"})
             suggest = getattr(request, "query", {}).get("suggest") == "1"
             suggestions = []
             for issue in report["issues"] if suggest else ():
@@ -811,7 +843,7 @@ class WebAdminAPI:
             if suggestions:
                 report["suggestions"] = suggestions
             for gid in getattr(self.plugin, "rank_push_groups", ()):
-                if gid not in members:
+                if not members.get(gid):
                     report["issues"].append({"code": "stale_subscription", "group_id": gid})
             now = datetime.now().timestamp()
             for gid in getattr(self.plugin, "running_groups", ()):
@@ -1038,7 +1070,7 @@ class WebAdminAPI:
         from .group_names import group_directory
 
         try:
-            data = await request.json()
+            data, revision = await self._graph_request(request)
         except Exception:
             return error_response("无效请求", status_code=400)
         owners = data.get("owners") if isinstance(data, dict) else None
@@ -1071,6 +1103,7 @@ class WebAdminAPI:
                 gid = group["id"]
                 if not group["conflict"] and edits.get(gid, {}).get("platform") == group["platform"]:
                     sessions[gid] = group["session"]
+        self._check_graph(revision)
         try:
             added, removed = self.admin.edit_push_routes(owners, edits, sessions)
         except ValueError as exc:
@@ -1082,7 +1115,7 @@ class WebAdminAPI:
     @_report_write_failure
     async def _api_groups_promote(self, request):
         try:
-            data = await request.json()
+            data, revision = await self._graph_request(request)
         except Exception:
             return error_response("无效请求", status_code=400)
         target = data.get("target") if isinstance(data, dict) else None
@@ -1121,6 +1154,7 @@ class WebAdminAPI:
                     return _monitor_error("目标群不可用或会话冲突，请刷新机器人群列表。本批未切换。")
         else:
             membership = await promotion_membership(self.plugin)
+        self._check_graph(revision)
         added = sum(old != target and target not in self.plugin.push_groups.get(sid, ())
                     for sid, old in expected.items())
         try:
@@ -1143,7 +1177,7 @@ class WebAdminAPI:
     async def _api_groups_delete_batch(self, request, *, mixed=False):
         from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session
         try:
-            data = await request.json()
+            data, revision = await self._graph_request(request)
         except Exception:
             return error_response("无效请求", status_code=400)
         if not isinstance(data, dict):
@@ -1203,6 +1237,7 @@ class WebAdminAPI:
         elif preferred or data.get("role") != "push":
             membership = await promotion_membership(self.plugin)
 
+        self._check_graph(revision)
         sessions = getattr(self.plugin, "notify_sessions", {}) or {}
         groups = {}
         for raw in targets:
@@ -1211,7 +1246,8 @@ class WebAdminAPI:
             gid = extract_group_session_id(session) if session else target
             if not is_valid_group_id(gid):
                 return error_response("目标群无效，本批未删除", status_code=400)
-            if groups.get(gid, session) != session or (session and sessions.get(gid, session) != session):
+            if (not compatible_session(gid, groups.get(gid), session)
+                    or not accepts_binding(self.plugin, gid, session)):
                 return error_response(f"群 {gid} 会话冲突，请刷新群列表", status_code=400)
             groups[gid] = session
 
@@ -1238,8 +1274,9 @@ class WebAdminAPI:
             if not isinstance(snapshot, dict) or set(snapshot) != players:
                 return error_response("玩家选择无效，请刷新后重选", status_code=400)
             confirmed_groups = set()
+            current_owners = MonitorGroups(self.plugin).primary
             for sid in players:
-                owner = self.admin.primary_group_of(sid) or ""
+                owner = current_owners.get(sid, "")
                 routes = {str(gid) for gid in self.plugin.push_groups.get(sid, ())}
                 row = snapshot[sid]
                 if not (isinstance(row, dict) and row.get("primary") == owner
@@ -1268,6 +1305,19 @@ class WebAdminAPI:
             if per_player is None and role == "all" and set(groups) != confirmed_groups:
                 return error_response("群聊范围与确认内容不一致，本批未删除", status_code=409)
 
+        if "graph_revision" not in data:
+            # A legacy request has no preview-time account fingerprint. Do not
+            # silently discard bindings or act on a target outside the known account directory.
+            for gid, session in groups.items():
+                pid = bound_group_platform(sessions.get(gid), gid)
+                if not session and pid and membership and pid not in membership:
+                    return _monitor_error("目标账号未核实，请刷新群列表并重新确认。")
+            if "snapshot" not in data:
+                bound = {b.get("sid") for b in getattr(self.plugin, "_bind_data", {}).values()}
+                for sid in bound & players:
+                    if (self.admin.primary_group_of(sid) in groups
+                            and not set(self.plugin.push_groups.get(sid, ())).difference(groups)):
+                        return _monitor_error("删除最后一个监控会清除绑定，请刷新并核对当前快照。")
         policies = data.get("keep_old_by_player", {})
         if not isinstance(policies, dict) or any(
             per_player is None or sid not in players or not isinstance(keep, bool)
@@ -1314,7 +1364,7 @@ class WebAdminAPI:
     async def _api_groups_delete(self, request):
         p = self.plugin
         try:
-            data = await request.json()
+            data, revision = await self._graph_request(request)
         except Exception:
             return json_response({"error": "invalid JSON"}, status_code=400)
         gid = str(data.get("group_id", ""))
@@ -1325,6 +1375,7 @@ class WebAdminAPI:
                 status_code=400,
             )
         membership = await promotion_membership(p) if self.admin.primary_group_of(sid) == gid else {}
+        self._check_graph(revision)
         with monitor_batch(p):
             result = self.admin.remove_player(gid, sid, membership=membership)
             if result.changed:
@@ -1360,13 +1411,14 @@ class WebAdminAPI:
         """删除一个群聊及其所有 SteamID"""
         p = self.plugin
         try:
-            data = await request.json()
+            data, revision = await self._graph_request(request)
         except Exception:
             return json_response({"error": "invalid JSON"}, status_code=400)
         gid = str(data.get("group_id", "")).strip()
         if not gid:
             return json_response({"error": "invalid group_id"}, status_code=400)
         membership = await promotion_membership(p)
+        self._check_graph(revision)
         # Older callers send only the group ID. The staged editor also confirms
         # the full affected set. Check it after the last await, before mutation.
         if "snapshot" in data:
@@ -1394,7 +1446,7 @@ class WebAdminAPI:
         """批量导入：每行 steamid/链接 [qq] [备注]，空格分隔"""
         p = self.plugin
         try:
-            data = await request.json()
+            data, revision = await self._graph_request(request)
         except Exception:
             return json_response({"error": "invalid JSON"}, status_code=400)
         from ...shared.utils.notify_session import extract_group_session_id, is_sendable_group_session
@@ -1409,7 +1461,8 @@ class WebAdminAPI:
             gid = extract_group_session_id(session) if session else target
             if not is_valid_group_id(gid):
                 return error_response("无效的群号或会话", status_code=400)
-            if gid in targets and targets[gid] != session:
+            if gid in targets and (not compatible_session(gid, targets[gid], session)
+                                   or bool(targets[gid]) != bool(session)):
                 return error_response(f"群 {gid} 命中多个会话，请只选一个平台", status_code=400)
             targets[gid] = session
 
@@ -1433,15 +1486,17 @@ class WebAdminAPI:
         if not seen:
             return error_response("请填写玩家", status_code=400)
 
+        self._check_graph(revision)
         # Recheck after asynchronous resolution. Do not overwrite another account.
         sessions = getattr(p, "notify_sessions", {}) or {}
         for gid, session in targets.items():
-            if session and sessions.get(gid, session) != session:
+            if not accepts_binding(p, gid, session):
                 return error_response(f"群 {gid} 已绑定其他会话，请确认目标平台", status_code=400)
 
+        owners = MonitorGroups(p).primary
         # A stale player selection must never recreate a deleted primary monitor.
         if data.get("existing_only") and (errors or any(
-            self.admin.primary_group_of(sid) is None for sid in players
+            sid not in owners for sid in players
         )):
             return error_response("所选玩家已失去主监控或解析失败，请刷新后重选。本批未添加。", status_code=409)
 
@@ -1452,7 +1507,7 @@ class WebAdminAPI:
                 order = sorted(targets, key=lambda g: len(self.admin.groups.get(g, ())) >= self.admin.max_group_size)
                 changed = False
                 for gid in order:
-                    result = self.admin.add_player(gid, sid)
+                    result = self.admin.add_player(gid, sid, primary_index=owners)
                     if result.changed:
                         kind = "primary" if result.message == "added as primary monitor" else "push"
                         counts[gid][kind] += 1
@@ -1469,7 +1524,7 @@ class WebAdminAPI:
             if imported:
                 for gid, session in targets.items():
                     if session and (counts[gid]["primary"] or counts[gid]["push"]):
-                        p.notify_sessions[gid] = session
+                        p.notify_sessions.setdefault(gid, session)
                 if any(targets.values()):
                     batch.save(p._save_notify_session)
                 resume_groups(p)
@@ -1560,7 +1615,7 @@ class WebAdminAPI:
 
     async def _api_push_settings(self, request):
         p = self.plugin
-        members = list(MonitorGroups(p).members)
+        members = [g for g, players in MonitorGroups(p).members.items() if players]
         subscriptions = getattr(p, "rank_push_groups", [])
         return json_response({
             "rank_push_hour": getattr(p, "rank_push_hour", 8),
@@ -1608,6 +1663,10 @@ class WebAdminAPI:
         except (AttributeError, ValueError, TypeError):
             return error_response("请选择有效的群聊", status_code=400)
         try:
+            if enabled:
+                members = MonitorGroups(self.plugin).members
+                if any(not members.get(g) and g not in self.plugin.rank_push_groups for g in gids):
+                    return _monitor_error("请先为目标群添加监控，或刷新后重新选择。")
             update_rank_push(self.plugin, add=gids if enabled else (), remove=() if enabled else gids)
         except OSError as exc:
             return _monitor_error(str(exc), status_code=500)
@@ -1669,7 +1728,7 @@ class WebAdminAPI:
             for index, row in enumerate(entries, 1):
                 try:
                     _, gid, session = mapping(row)
-                    if session and sessions.setdefault(gid, session) != session:
+                    if session and not compatible_session(gid, sessions.setdefault(gid, session), session):
                         return _monitor_error(f"第{index}行群 {gid} 会话冲突，请核对平台后重试。")
                 except ValueError as exc:
                     return error_response(f"第{index}行：{exc}", status_code=400)
@@ -1687,6 +1746,7 @@ class WebAdminAPI:
                 logger.warning("[Shell] 配置已保存，映射导入失败：%s", type(exc).__name__)
                 imported = False
             if not imported:
+                p._shell_incomplete = True
                 warning = "配置已保存，部分映射未导入，请检查账号绑定、群容量及文件权限后重载"
             self._invalidate_statistics_cache()
             resume_groups(p)
@@ -1874,11 +1934,14 @@ class WebAdminAPI:
         policies = {}
         for gid in [owner, *p.push_groups.get(sid, ())]:
             policies[gid] = {}
+            eligible = bool(p.group_monitor_enabled.get(gid, True)
+                            and bound_group_platform(p.notify_sessions.get(gid), gid))
             for kind in ("start", "end", "network", "online", "offline", "owned", "achievement"):
                 rule = resolve_notification_policy(p.config, recipient_group_id=gid, sid=sid, kind=kind,
                                                    overrides=p.notification_overrides,
                                                    group_achievement_enabled=p.group_achievement_enabled)
-                policies[gid][kind] = {"enabled": rule.enabled, "allowed": rule.allows(),
+                policies[gid][kind] = {"enabled": rule.enabled, "allowed": eligible and rule.allows(),
+                                       "eligible": eligible,
                                        "source": rule.enabled_source, "quiet": rule.quiet_hours}
         return json_response({
             "primary": owner, "running": owner in p.running_groups,

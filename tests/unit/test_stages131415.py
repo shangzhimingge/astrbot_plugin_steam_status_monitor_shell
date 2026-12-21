@@ -114,8 +114,7 @@ async def test_rejected_writes_keep_previous_binding_and_session(tmp_path):
     assert previous["456"] in NotificationTrackingMixin._get_notify_sessions(p, "123", SID)
 
 
-@pytest.mark.asyncio
-async def test_late_achievement_does_not_restart_old_owner(tmp_path):
+def polling_plugin(tmp_path):
     p = configured(tmp_path)
     p.session_service = SessionService(p)
     p.achievement_poll_tasks, p.achievement_snapshots, p._startup_stale_groups = {}, {}, {}
@@ -131,6 +130,12 @@ async def test_late_achievement_does_not_restart_old_owner(tmp_path):
     p._settle_pending_offline_presence = Mock()
     p._flush_pending_end_notifications = AsyncMock()
     p._fetch_statuses_while_ticking = AsyncMock(return_value={SID: {"name": "N", "gameid": "12345", "personastate": 1}})
+    return p
+
+
+@pytest.mark.asyncio
+async def test_late_achievement_does_not_restart_old_owner(tmp_path):
+    p = polling_plugin(tmp_path)
     started, done = asyncio.Event(), asyncio.Event()
 
     async def achievements(*args, **kwargs):

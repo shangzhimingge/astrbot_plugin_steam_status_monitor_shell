@@ -224,11 +224,20 @@ async def pooled_get(owner, client, url, params, kind):
     try:
         response = await client.get(url, params={**params, "key": owner.steam_api_keys[index]})
         if _status_limited(response):
+            state.auxiliary_error = "rate_limited"
             state.auxiliary_limits += 1
             state.cool(max(1, _status_backoff(response, 60)))
         elif response.status_code == 403 or (response.status_code == 401 and kind != "achievement"):
+            state.auxiliary_error = "auth"
             state.cool(300)
+        elif response.status_code >= 500:
+            state.auxiliary_error = "http"
+        elif response.status_code == 200 and not state.cooldown_until:
+            state.auxiliary_error = ""
         return response
+    except httpx.RequestError:
+        state.auxiliary_error = "network"
+        raise
     finally:
         state.auxiliary_busy -= 1
 

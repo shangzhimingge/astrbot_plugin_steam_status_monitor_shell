@@ -27,6 +27,14 @@ def _digest(value):
     return hashlib.sha256(raw).hexdigest()
 
 
+def graph_revision(p):
+    """Exclude live presence/timers. Route order matters for automatic succession."""
+    return _digest([getattr(p, key, {}) for key in (
+        "group_steam_ids", "push_groups", "notify_sessions", "group_monitor_enabled",
+        "group_achievement_enabled", "_bind_data", "max_group_size",
+    )])
+
+
 def preferences(p):
     if getattr(p, "_notification_overrides_readonly", True):
         raise ValueError
@@ -123,6 +131,32 @@ def restore_delivery(p, target):
         batch.save(p._save_notification_overrides)
 
 
+def _repair_digest(plugin, delta):
+    routes = {**plugin.push_groups, **delta["routes"]}
+    for sid, targets in delta["routes"].items():
+        if not targets:
+            routes.pop(sid)
+    return _digest([{**plugin.group_steam_ids, **delta["groups"]}, routes,
+                    {**plugin.notify_sessions, **delta["sessions"]}])
+
+
+async def backup_status(p):
+    import asyncio
+
+    status = dict(getattr(p, "_backup_status", {}))
+    if not status:
+        return {"state": "waiting" if p.config.get("daily_monitor_backups") else "disabled"}
+    if status.get("state") == "ok" and status.get("day"):
+        try:
+            store = MonitorBackupStore(p.data_dir)
+            stamp = await asyncio.to_thread(store.verify_latest, status["day"], p.max_group_size)
+            if stamp != status.get("latest"):
+                raise ValueError
+        except (OSError, ValueError):
+            status.update(state="damaged", reason="最近自动快照与成功记录不符，请检查文件并新建快照")
+    return status
+
+
 async def maintenance(api, username, data):
     p = api.plugin
     kind = data.get("kind")
@@ -130,8 +164,7 @@ async def maintenance(api, username, data):
             kind not in ("repair", "settings", "delivery") or "token" in data or "confirmed" in data):
         raise ValueError
     if kind == "history":
-        return {"history": getattr(p, "_monitor_history", []),
-                "backup": getattr(p, "_backup_status", {"state": "waiting" if p.config.get("daily_monitor_backups") else "disabled"})}
+        return {"history": getattr(p, "_monitor_history", []), "backup": await backup_status(p)}
     if kind == "export":
         return {"file": export_settings(p)}
     if kind in ("download", "upload"):
@@ -154,19 +187,26 @@ async def maintenance(api, username, data):
         if p.push_groups and not any(p.group_steam_ids.values()):
             # A syntactically valid empty primary file may still represent wholesale loss.
             raise ValueError("主群表为空，请先核对原始数据")
-        target, lines = repair_plan(p, directory)
         before = [p.group_steam_ids, p.push_groups, p.notify_sessions]
+        if data.get("verify_only") is True:
+            return {"matches": data.get("target_digest") == _digest(before)}
+        target, lines = repair_plan(p, directory)
+        if lines:
+            result["expected"] = _repair_digest(p, target)
     elif kind in ("settings", "delivery"):
         membership = await promotion_membership(p) if kind == "delivery" else None
         before, target, lines = configuration_plan(p, kind, data["raw"], membership)
+        if kind == "delivery":
+            affected = sorted(set(target["groups"]) | target["notifications"].keys())
+            result["expected"] = _digest([target, [p.notify_sessions.get(g) for g in affected]])
     else:
         raise ValueError
     if data.get("verify_only") is True:
-        return {"matches": not lines}
+        return {"matches": not lines and (kind == "settings" or data.get("target_digest") == result["expected"])}
     revision = _digest([kind, before, target])
     if ticket is None:
         ticket = api._maintenance_tickets.issue(username, kind, revision, {"changed": bool(lines)})
-        return {"token": ticket["token"], "lines": lines}
+        return {"token": ticket["token"], "lines": lines, **result}
     if revision != ticket.revision or not lines or data.get("confirmed") is not True:
         raise ValueError
     if kind == "repair":
