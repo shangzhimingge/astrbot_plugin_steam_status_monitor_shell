@@ -413,7 +413,7 @@ textarea.form-input { resize:vertical; min-height:80px; }
 #draft-status:not(:empty) { margin-top:8px; overflow-wrap:anywhere; font-size:14px; }
 #page-dialog-title { white-space:pre-line; }
 
-#monitor-pager[hidden], #history-output[hidden] { display:none; }
+.relation-tools[hidden], #history-output[hidden] { display:none; }
 #backup-file, #upload-kind { max-width:100%; min-width:0; }
 #history-output { overflow:auto; max-height:16em; white-space:pre-wrap; overflow-wrap:anywhere; }
 #push-group-list { margin-top:12px; max-height:60vh; overflow:auto; }

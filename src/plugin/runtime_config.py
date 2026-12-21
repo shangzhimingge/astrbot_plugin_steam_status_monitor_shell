@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 
+from ..domain.monitoring.polling import DEFAULT_POLL_INTERVALS
 from ..infrastructure.clients.itad import ITADClient
 from ..infrastructure.clients.status_keys import sync_status_keys
 from ..shared.logging import logger, register_sensitive_values
@@ -54,7 +55,7 @@ def save_settings_patch(plugin, updates):
 
 def load_config_dict(config=None):
     """读 AstrBot 配置；空则回退本地 config.json。"""
-    if config:
+    if config is not None:
         return config
     try:
         with open(str(CONFIG_PATH), "r", encoding="utf-8") as f:
@@ -76,9 +77,11 @@ def migrate_legacy_steam_ids(config):
 
 
 def parse_smart_poll_intervals(raw_intervals):
-    if isinstance(raw_intervals, str):
-        return [int(x.strip()) for x in raw_intervals.split(",") if x.strip()]
-    return list(raw_intervals)
+    parts = raw_intervals.split(",") if isinstance(raw_intervals, str) else raw_intervals
+    if (not isinstance(parts, (list, tuple)) or len(parts) not in (3, 6)
+            or not all(str(x).strip().isdecimal() and int(x) > 0 for x in parts)):
+        raise ValueError("智能轮询间隔需要六个正整数（兼容旧版三项）")
+    return [int(x) for x in parts] + list(DEFAULT_POLL_INTERVALS[len(parts):])
 
 
 def ensure_socks_support(proxy):
@@ -155,9 +158,11 @@ def apply_runtime_config(plugin, config=None):
     plugin.poll_interval_mid_sec = config.get("poll_interval_mid_sec", 600)
     plugin.poll_interval_long_sec = config.get("poll_interval_long_sec", 1800)
     plugin.detailed_poll_log = config.get("detailed_poll_log", True)
-    plugin.smart_poll_intervals = parse_smart_poll_intervals(
-        config.get("smart_poll_intervals", "1,3,5,10,20,30")
-    )
+    try:
+        plugin.smart_poll_intervals = parse_smart_poll_intervals(config.get("smart_poll_intervals", DEFAULT_POLL_INTERVALS))
+    except ValueError:
+        logger.warning("智能轮询间隔无效，本次使用默认六档，请核对配置")
+        plugin.smart_poll_intervals = list(DEFAULT_POLL_INTERVALS)
     config["smart_poll_intervals"] = ",".join(str(x) for x in plugin.smart_poll_intervals)
     plugin.max_achievement_notifications = config.get("max_achievement_notifications", 5)
     _sync_rank_push_time(plugin)
@@ -245,6 +250,11 @@ def validated_patch(data, *, legacy=False):
             raise ValueError("未知设置或需要使用 QQ 专用配置页")
         field = SETTINGS_SCHEMA[key]
         value = validated.get(key, value)
+        if key == "steam_api_key":
+            from .shell_import import keys
+            if not isinstance(value, str) and not (isinstance(value, list) and all(isinstance(k, str) for k in value)):
+                raise ValueError("Steam Key 应为字符串或字符串列表")
+            value = ",".join(keys(value))
         if key in skip_keys and str(value).startswith("******"):
             continue
         if field["type"] == "int":
@@ -261,12 +271,23 @@ def validated_patch(data, *, legacy=False):
         if key.endswith("_base"):
             value = value.strip().rstrip("/")
         if key == "smart_poll_intervals":
-            parts = [x.strip() for x in value.split(",")]
-            if len(parts) not in ((3, 6) if legacy else (6,)) or not all(x.isdecimal() and int(x) > 0 for x in parts):
-                raise ValueError("智能轮询间隔需要六个正整数")
-            value = ",".join(parts)
+            value = ",".join(map(str, parse_smart_poll_intervals(value)))
         updates[key] = value
     return updates
+
+
+def resume_groups(plugin):
+    from ..application.services.monitor_admin import MonitorAdminService
+    if not hasattr(plugin, "running_groups"):
+        return
+    if not getattr(plugin, "API_KEY", None):
+        plugin.running_groups.clear()
+        return
+    if not hasattr(plugin, "notify_sessions") or getattr(plugin, "_storage_errors", set()) & {
+            "group_switches.json", "steam_groups.json", "push_groups.json", "notify_sessions.json"}:
+        return
+    plugin._auto_fill_notify_sessions()
+    plugin.running_groups.update(MonitorAdminService(plugin).pollable_groups(plugin.notify_sessions))
 
 
 def publish_patch(p, updates):
@@ -298,6 +319,8 @@ def publish_patch(p, updates):
         p.achievement_monitor.proxy = p.proxy
         p.achievement_monitor.steam_api_base = p.STEAM_API_BASE
     sync_keys(p)
+    if "steam_api_key" in updates:
+        resume_groups(p)
     for key, attr in (("fixed_poll_interval", "fixed_poll_interval"), ("retry_times", "RETRY_TIMES"), ("max_group_size", "max_group_size"),
                       ("detailed_poll_log", "detailed_poll_log")):
         if key in updates:
@@ -334,7 +357,7 @@ def apply_hot_update(plugin, key, value):
             value = int(str(value).strip())
         elif isinstance(old, float):
             value = float(value)
-        elif isinstance(old, list):
+        elif isinstance(old, list) and key != "steam_api_key":
             value = [int(x.strip()) for x in value.split(",") if x.strip()]
     except (ValueError, TypeError):
         return False, "类型错误，请检查数值格式"

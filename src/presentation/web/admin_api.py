@@ -21,16 +21,16 @@ from ...application.services.monitor_admin import MonitorAdminService
 from ...application.services.monitor_backup import MonitorBackupError, project_monitor_payload
 from ...application.services.monitor_groups import MonitorGroups
 from ...application.services.monitor_health import build_monitor_health
-from ...application.services.monitor_restore import RestoreConfirmations
+from ...application.services.monitor_restore import ConfirmationTickets, RestoreConfirmations
 from ...domain.monitoring.notification_policy import (
     is_notification_group, normalize_notification_overrides, notification_defaults,
 )
 from ...domain.ranking.push_scopes import build_rank_push_scopes
 from ...infrastructure.clients.status_keys import probe_status_key, status_key_report
 from ...infrastructure.persistence.monitor_backup_store import MonitorBackupStore
-from ...infrastructure.persistence.monitor_write import MonitorWriteError, monitor_batch
+from ...infrastructure.persistence.monitor_write import MonitorWriteError, check_storage, monitor_batch
 from ...plugin.runtime_config import (
-    ConfigSaveError, rank_push_patch, save_settings_patch, validated_patch, publish_patch,
+    ConfigSaveError, resume_groups, rank_push_patch, save_settings_patch, validated_patch, publish_patch,
     SETTINGS_SCHEMA as SETTINGS_SCHEMA, WEB_INT_RANGES as WEB_INT_RANGES,  # legacy imports
 )
 from ...shared.network import httpx_client_kwargs
@@ -206,13 +206,6 @@ def _monitor_error(message, status_code=409):
     )
 
 
-def _resume_web_groups(plugin):
-    if not getattr(plugin, "API_KEY", None) or not hasattr(plugin, "running_groups"):
-        return
-    plugin._auto_fill_notify_sessions()
-    plugin.running_groups.update(MonitorAdminService(plugin).pollable_groups(plugin.notify_sessions))
-
-
 class WebAdminAPI:
     """Backend API registered into AstrBot's authenticated Dashboard."""
 
@@ -221,7 +214,7 @@ class WebAdminAPI:
         self.admin = admin_service or MonitorAdminService(plugin_instance)
         self._response_cache = AsyncTTLCache()
         self._restore_confirmations = None
-        self._maintenance_tickets = {}
+        self._maintenance_tickets = ConfirmationTickets()
 
     async def _cached_response(self, key, ttl, builder):
         payload = await self._response_cache.get_or_create(
@@ -789,6 +782,11 @@ class WebAdminAPI:
         try:
             # Refresh membership per check; the names cache is not proof of membership.
             membership = await promotion_membership(self.plugin)
+            try:
+                check_storage(self.plugin, getattr(self.plugin, "_storage_versions", {}))
+            except MonitorWriteError as exc:
+                # check_storage marks the affected file; return a redacted issue in the report.
+                logger.warning("%s", exc)
             report = build_monitor_health(self.plugin, membership)
             members = MonitorGroups(self.plugin).members
             suggest = getattr(request, "query", {}).get("suggest") == "1"
@@ -1296,7 +1294,7 @@ class WebAdminAPI:
                     keep_old_by_player=policies,
                 )
                 if promoted:
-                    _resume_web_groups(self.plugin)
+                    resume_groups(self.plugin)
         except ValueError as exc:
             return _monitor_error(f"{exc}。本批未修改。")
         removed = sum(row["removed"] for row in counts.values())
@@ -1324,7 +1322,7 @@ class WebAdminAPI:
         with monitor_batch(p):
             result = self.admin.remove_player(gid, sid, membership=membership)
             if result.changed:
-                _resume_web_groups(p)
+                resume_groups(p)
         if not result.changed:
             if result.message == "player not found":
                 return json_response({"ok": False, "error": result.message}, status_code=404)
@@ -1471,7 +1469,7 @@ class WebAdminAPI:
                     batch.save(p._save_group_steam_ids)
                 if any(targets.values()):
                     batch.save(p._save_notify_session)
-                _resume_web_groups(p)
+                resume_groups(p)
         if imported:
             self._invalidate_statistics_cache()
         return json_response({
@@ -1655,7 +1653,7 @@ class WebAdminAPI:
             data = await request.json()
         except Exception:
             return json_response({"error": "invalid JSON"}, status_code=400)
-        from ...plugin.shell_import import mapping, import_rows, keys
+        from ...plugin.shell_import import mapping, import_rows
         if not isinstance(data, dict):
             return error_response("需要配置对象", status_code=400)
         if "poll_alert_session" in data:
@@ -1672,10 +1670,6 @@ class WebAdminAPI:
                         return _monitor_error(f"第{index}行群 {gid} 会话冲突，请核对平台后重试。")
                 except ValueError as exc:
                     return error_response(f"第{index}行：{exc}", status_code=400)
-        if "enable_failure_blacklist" in data and not isinstance(data["enable_failure_blacklist"], bool):
-            return error_response("黑名单开关应为布尔值", status_code=400)
-        if "steam_api_key" in data:
-            data["steam_api_key"] = ",".join(keys(data["steam_api_key"]))
         try:
             publish_patch(p, validated_patch(data))
         except ValueError as exc:
@@ -1684,11 +1678,15 @@ class WebAdminAPI:
             return error_response(str(exc), status_code=500)
         warning = ""
         if "steam_group_mapping" in data:
-            if not import_rows(p):
-                warning = "配置已保存，部分映射未导入，请检查群容量或文件权限后重载"
+            try:
+                imported = import_rows(p)
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning("[Shell] 配置已保存，映射导入失败：%s", type(exc).__name__)
+                imported = False
+            if not imported:
+                warning = "配置已保存，部分映射未导入，请检查账号绑定、群容量及文件权限后重载"
             self._invalidate_statistics_cache()
-        if "steam_group_mapping" in data or "steam_api_key" in data:
-            _resume_web_groups(p)
+            resume_groups(p)
         return json_response({"ok": True, "warning": warning})
 
     # ────── QQ Official Settings ──────

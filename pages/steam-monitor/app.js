@@ -469,6 +469,7 @@ const healthLabels=new Map([
   ["duplicate_push","重复分发"],
   ["primary_as_push","主群同时被设为分发群"],
   ["orphan_push","孤立分发 · 玩家没有主群"],
+  ["storage_readonly","监控文件异常 · 已保护原文件，请检查日志、格式及权限后重载"],
   ["invalid_relationships","监控关系格式异常"],
   ["invalid_group","群标识无效"],
   ["invalid_player","玩家标识无效"],
@@ -660,6 +661,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
             <button class="btn btn-sm" id="select-matches">全选搜索结果</button>
             <button class="btn btn-sm" id="clear-groups">清空已选</button>
           </div>
+          ${listPager("joined")}
           <div id="joined-groups" class="mt-8" role="group" aria-label="匹配的群聊"></div>
           <div id="selected-groups" class="relation-tools mt-8"></div>
           <p class="form-help" role="status" id="joined-status">正在获取机器人群列表…</p>
@@ -695,10 +697,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
             <button class="btn btn-sm" id="check-players">全选匹配玩家</button>
             <button class="btn btn-sm" id="clear-players">清空勾选</button>
           </div>
-          <div id="monitor-pager" class="relation-tools" hidden>
-            <button id="monitor-prev" class="btn btn-sm">上一页</button><span id="monitor-page"></span>
-            <button id="monitor-next" class="btn btn-sm">下一页</button>
-          </div>
+          ${listPager("monitor")}
           <div id="monitor-players" class="mt-8" role="group" aria-label="监控玩家"></div>
         </div>
         <div id="relation-editor">
@@ -719,7 +718,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
               <input type="search" class="form-input" id="route-search" aria-label="搜索目标群" placeholder="搜索目标群名或群号">
               <button class="btn btn-sm" id="fill-matches">补齐匹配群</button>
             </div>
-            <div id="route-list" role="group" aria-label="分发与主监控群"></div>
+            ${listPager("routes")}
+          <div id="route-list" role="group" aria-label="分发与主监控群"></div>
             <button class="btn btn-sm mt-8" id="automatic">取消指定主群</button>
           </div>
         </div>
@@ -805,8 +805,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       </div>
       <div id="quick-result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
     </section>
-    <div class="groups-layout"><div class="card" id="group-list"></div><div class="card" id="group-detail">
-      <div id="group-detail-header"></div>
+    <div class="groups-layout"><div class="card">${listPager("detail-groups")}<div id="group-list"></div></div><div class="card" id="group-detail">
+      <div id="group-detail-header"></div>${listPager("detail-players")}
       <div id="group-detail-body"><div class="empty-state">选择一个群</div></div>
     </div></div>
     <div class="modal-overlay" id="bind-modal"><div class="modal" style="max-width:360px"><div class="modal-title">绑定账号</div>
@@ -826,7 +826,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   }
   function renderList(){
     groupRows.clear();
-    list.replaceChildren(...gids.map(gid=>{
+    list.replaceChildren(...detailGroups.rows(gids).map(gid=>{
       const row=element("div","","group-list-item");
       if(gid===sel)row.classList.add("active");
       row.style.cssText="display:flex;justify-content:space-between;align-items:center";
@@ -848,6 +848,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     groupRows.get(sel)?.row.classList.remove("active");
     sel=g;
     groupRows.get(sel)?.row.classList.add("active");
+    detailPlayers.reset();
     renderDetail(g);
   };
   function renderDetailHeader(gid){
@@ -856,7 +857,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   }
   async function renderDetail(gid){
     renderDetailHeader(gid);
-    const ps=groups[gid]||[], d=detailBody;
+    const ps=detailPlayers.rows(groups[gid]||[]), d=detailBody;
     if(!ps.length){
       d.innerHTML='<div class="empty-state"><span class="mdi mdi-account-off"></span><p>暂无玩家</p></div>';
       return;
@@ -896,6 +897,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
   const roleFilter=document.getElementById("monitor-role");
   const coverageFilter=document.getElementById("monitor-coverage");
   const byId=id=>document.getElementById(id);
+  const detailGroups=listWindow(byId,"detail-groups",list,renderList);
+  const detailPlayers=listWindow(byId,"detail-players",detailBody,()=>renderDetail(sel),24);
   const routeSearch=byId("route-search"), routeList=byId("route-list");
   const keepOld=byId("keep-old");
   roleFilter.value=filters.role||"all";
@@ -1589,7 +1592,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const role=roleFilter.value, coverage=coverageFilter.value;
     const key=JSON.stringify([role,coverage,...targets().sort()]);
     if(scopeKey!==key){
-      playerPage=0;
+      playerWindow.reset();
       checked.clear();
       focusSid="";
       scopeKey=key;
@@ -1618,22 +1621,16 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     renderEditor();
   }
 
-  const pageSize=150;
-  let playerPage=0;
-  byId("monitor-prev").onclick=()=>{playerPage--;playerList.scrollTop=0;filterPlayers()};
-  byId("monitor-next").onclick=()=>{playerPage++;playerList.scrollTop=0;filterPlayers()};
+  const playerWindow=listWindow(byId,"monitor",playerList,filterPlayers);
+  const groupWindow=listWindow(byId,"joined",picker,filterGroups);
+  let showRoutes=()=>{};
+  const routeWindow=listWindow(byId,"routes",routeList,()=>showRoutes());
   function filterPlayers(){
     const query=playerSearch.value.trim().toLowerCase();
     matching=query?scopedPlayers.filter(p=>[p.sid,p.name,p.steam,binds[p.sid]?.nickname]
       .some(value=>String(value||"").toLowerCase().includes(query))):scopedPlayers;
     const nextRows=new Map();
-    const pages=Math.max(1,Math.ceil(matching.length/pageSize));
-    playerPage=Math.max(0,Math.min(pages-1,playerPage));
-    byId("monitor-pager").hidden=pages===1;
-    byId("monitor-prev").disabled=!playerPage;
-    byId("monitor-next").disabled=playerPage+1>=pages;
-    byId("monitor-page").textContent=(playerPage+1)+" / "+pages+" · 全选覆盖所有匹配页";
-    for(const p of matching.slice(playerPage*pageSize,(playerPage+1)*pageSize)){
+    for(const p of playerWindow.rows(matching)){
       nextRows.set(p.sid,playerRows.get(p.sid)||playerRow(p));
     }
     const scroll=playerList.scrollTop;
@@ -1652,48 +1649,6 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     }
     byId("player-count").textContent="匹配 "+matching.length+" / "+scopedPlayers.length+" · 已选 "+checked.size+
       (hidden?"（搜索隐藏 "+hidden+"）":"");
-  }
-
-  // 只索引编辑范围内已有的关系与草稿，不枚举所有玩家和群的组合。
-  function indexCandidates(ids,groups){
-    const index=new Map();
-    const sessions=new Map(groups.filter(g=>!g.blocked).map(g=>[g.id,g.session]));
-    function entry(id){
-      if(!index.has(id))index.set(id,{
-        existing:0,covered:new Set(),locked:new Set(),active:new Set(),edited:new Set(),
-      });
-      return index.get(id);
-    }
-    for(const sid of ids){
-      const p=players.get(sid), change=pending.get(sid);
-      const removed=change&&new Set(change.removed);
-      for(const id of [p.primary,...p.routes]){
-        if(!id)continue;
-        const item=entry(id);
-        if(item.covered.has(sid))continue;
-        item.existing++;
-        // 明确移除的原分发仍计为已覆盖，批量补齐不覆盖移除意图。
-        item.covered.add(sid);
-        if(id===p.primary||id===change?.preferred)item.locked.add(sid);
-        else if(removed?.has(id))item.edited.add(sid);
-        else item.active.add(sid);
-      }
-    }
-    for(const sid of ids){
-      const change=pending.get(sid);
-      if(!change)continue;
-      if(change.preferred)entry(change.preferred).locked.add(sid);
-      for(const g of change.added){
-        const item=entry(g.id);
-        if(item.covered.has(sid))continue;
-        item.covered.add(sid);
-        // 同号群只在草稿锁定的会话上显示新增，目录外不推断会话。
-        if(item.locked.has(sid)||sessions.get(g.id)!==g.session)continue;
-        item.active.add(sid);
-        item.edited.add(sid);
-      }
-    }
-    return index;
   }
 
   function routeRow(group,ids,fallback,item){
@@ -1756,6 +1711,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     if(key!==editKey){
       editKey=key;
       policyOverride=undefined;
+      routeWindow.reset();
       routeSearch.value="";
       routeList.scrollTop=0;
     }
@@ -1765,7 +1721,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     byId("route-panel").hidden=!ids.length;
     byId("edit-hint").textContent=!ids.length?"勾选玩家进行批量编辑，或在玩家旁选择单独编辑。":
       fallback?"未勾选玩家，可统一为待增删玩家切主。":"勾选分发群，半选时点击补齐，再点移除。切主自动补齐缺失关系。";
-    if(!ids.length)return;
+    if(!ids.length){showRoutes=()=>{};return}
     const policies=ids.map(sid=>pending.get(sid)?.keepOld??!pending.get(sid)?.removed.includes(players.get(sid).primary));
     keepOld.checked=policyOverride??policies.every(Boolean);
     keepOld.indeterminate=policyOverride===undefined&&policies.some(Boolean)&&!policies.every(Boolean);
@@ -1810,12 +1766,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const groups=available.map(g=>({...g,blocked:
       (selected.has(g.id)&&selected.get(g.id).session!==g.session)||
       (pinned.has(g.id)&&pinned.get(g.id)!==g.session)}));
-    const index=indexCandidates(ids,groups);
+    const index=indexCandidates(ids,groups,players,pending);
     for(const [id,item] of index){
       if(item.existing&&!listed.has(id))groups.push({id,name:groupNames[id],offline:true});
     }
-    const query=routeSearch.value.trim().toLowerCase();
-    const matches=groups.filter(g=>[g.id,g.name].some(v=>String(v||"").toLowerCase().includes(query)));
     const fill=(button,targets)=>{
       const incomplete=[];
       let count=0;
@@ -1843,12 +1797,17 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const count=fill(fillSelected,selected.values());
     fillSelected.hidden=fallback||!selected.size;
     fillSelected.textContent="补齐所选群 ("+count+")";
-    fill(byId("fill-matches"),matches.filter(g=>!g.offline&&!g.blocked&&
-      (platformCounts.get(g.id)===1||selected.has(g.id))));
-    const scroll=routeList.scrollTop;
-    routeList.replaceChildren(...matches.map(group=>routeRow(group,ids,fallback,index.get(group.id))));
-    if(!matches.length)routeList.textContent="没有匹配的群聊";
-    routeList.scrollTop=scroll;
+    showRoutes=()=>{
+      const query=routeSearch.value.trim().toLowerCase();
+      const matches=groups.filter(g=>[g.id,g.name].some(v=>String(v||"").toLowerCase().includes(query)));
+      fill(byId("fill-matches"),matches.filter(g=>!g.offline&&!g.blocked&&
+        (platformCounts.get(g.id)===1||selected.has(g.id))));
+      const scroll=routeList.scrollTop;
+      routeList.replaceChildren(...routeWindow.rows(matches).map(group=>routeRow(group,ids,fallback,index.get(group.id))));
+      if(!matches.length)routeList.textContent="没有匹配的群聊";
+      routeList.scrollTop=scroll;
+    };
+    showRoutes();
   }
 
   function relationLabel({primary,routes}){
@@ -1980,6 +1939,8 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
       restorePlayers=[...checked];
       scopeKey="";
       if(!gids.includes(sel))sel=gids[0]||null;
+      detailPlayers.reset();
+      byId("detail-players-pager").hidden=true;
       renderList();
       if(sel)await renderDetail(sel);
       else{
@@ -2202,9 +2163,9 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     checked.clear();
     selectionChanged();
   };
-  routeSearch.oninput=()=>{routeList.scrollTop=0;renderEditor()};
+  routeSearch.oninput=()=>{routeWindow.reset();showRoutes()};
   playerSearch.oninput=()=>{
-    playerPage=0;
+    playerWindow.reset();
     playerList.scrollTop=0;
     if(!scopeKey)return renderPlayers();
     filterPlayers();
@@ -2241,7 +2202,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     const matches=directory.filter(g=>g.id.includes(query)||g.name.toLowerCase().includes(query));
     const scroll=picker.scrollTop;
     const nextRows=new Map();
-    for(const g of matches)nextRows.set(g,pickerRows.get(g)||groupOption(g));
+    for(const g of groupWindow.rows(matches))nextRows.set(g,pickerRows.get(g)||groupOption(g));
     pickerRows=nextRows;
     picker.replaceChildren(...pickerRows.values());
     picker.scrollTop=scroll;
@@ -2273,7 +2234,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     panel.scrollIntoView({block:"start"});
     playerSearch.focus({preventScroll:true});
   };
-  search.oninput=filterGroups;
+  search.oninput=()=>{groupWindow.reset();filterGroups()};
   manual.oninput=()=>{selected.clear();renderGroupScope()};
   const targets=()=>Array.from(selected.values(),g=>g.session);
   function revealDraft(){
@@ -2735,7 +2696,7 @@ const pollSources={startup:"启动初始化",scheduled:"定时轮询",manual:"�
 const pollOutcomes={success:"成功",partial:"部分失败",failed:"失败",cancelled:"已取消"};
 const pollReasons={
   ...keyResults,no_key:"未配置 Key",disabled:"请求已停用",all_cooling:"全部 Key 冷却中",
-  key_busy:"Key 正在检测",missing_players:"部分玩家未返回",fetch:"状态查询异常",
+  key_busy:"Key 正在检测",scope_changed:"监控范围已变化，跳过旧目标",missing_players:"部分玩家未返回",fetch:"状态查询异常",
   process:"状态处理异常",settle:"会话结算或通知异常",cancelled:"操作已取消",
 };
 const pollCount=n=>Number.isSafeInteger(n)&&n>=0;
@@ -2746,6 +2707,7 @@ function validPollRound(round){
   return known(pollSources,round?.source)&&known(pollOutcomes,round.outcome)&&
     pollTime(round.started_at)&&pollTime(round.finished_at)&&
     [round.requested,round.received,round.processing_errors].every(pollCount)&&
+    (round.processed==null||(pollCount(round.processed)&&round.processed<=round.received))&&
     round.received<=round.requested&&Array.isArray(round.reasons)&&
     round.reasons.every(reason=>reason!=="ok"&&known(pollReasons,reason));
 }
@@ -2844,7 +2806,7 @@ async function renderTest(){
       pollReadyAt=performance.now()+data.wait_seconds*1000;
       const round=data.last;
       last.textContent=round?pollSources[round.source]+" · "+pollDate(round.started_at):"暂无执行记录";
-      result.textContent=round?pollOutcomes[round.outcome]+" · 返回 "+round.received+"/"+round.requested+" 人":"—";
+      result.textContent=round?pollOutcomes[round.outcome]+" · 返回 "+round.received+"/"+round.requested+" 人"+(round.processed==null?"":" · 实际处理 "+round.processed+" 人"):"—";
       result.dataset.outcome=round?.outcome||"";
       next.textContent=data.next_poll_at===null?"暂无运行中的监控玩家":pollDate(data.next_poll_at);
       reasons.textContent=round?.reasons.length?"原因："+round.reasons.map(r=>pollReasons[r]).join("；"):"";

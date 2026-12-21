@@ -20,7 +20,7 @@ class PollRound:
     requested: int
     received: int = 0
     processing_errors: int = 0
-    processed_any: bool = False
+    processed: int = 0
     finished_at: Optional[float] = None
     reasons: set = field(default_factory=set)
     stage: str = "fetch"
@@ -42,10 +42,10 @@ class PollRound:
         elif not reasons:
             outcome = "success"
         else:
-            outcome = "partial" if self.processed_any else "failed"
+            outcome = "partial" if self.processed else "failed"
         return {
             "source": self.source, "started_at": self.started_at, "finished_at": self.finished_at,
-            "requested": self.requested, "received": self.received,
+            "requested": self.requested, "received": self.received, "processed": self.processed,
             "processing_errors": self.processing_errors, "outcome": outcome, "reasons": sorted(reasons),
         }
 

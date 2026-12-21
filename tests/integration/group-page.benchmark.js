@@ -8,7 +8,7 @@ const {chrome} = require("./group-page.browser.js");
 // Serialized into the offline SDK. One primary and two routes per player;
 // checking all players exercises the full N x N candidate matrix.
 function largeDirectory(f, groups, directory, alpha, beta, push) {
-  f.populate = size => {
+  f.populate = (size,fanout) => {
     for (const key of Object.keys(groups)) delete groups[key];
     directory.length = 0;
     const group = i => String(10000 + i % size);
@@ -22,17 +22,16 @@ function largeDirectory(f, groups, directory, alpha, beta, push) {
       const name = "Player" + tag(i);
       const p = {sid: String(76561198000000001n + BigInt(i)), name, steam_name: name};
       groups[group(i)].push(p);
-      groups[group(i + 1)].push(push(p));
-      groups[group(i + 2)].push(push(p));
+      for(let j=1;j<=fanout;j++)groups[group(i+j)].push(push(p));
     }
   };
 }
 
 // Run in the page, not across a timed CDP round trip. Include layout, not paint.
 // Count list-row identity changes and DOM elements outside the timing window.
-async function sample(size) {
+async function sample(size,fanout) {
   await navigateTo("dashboard");
-  fixture.populate(size);
+  fixture.populate(size,fanout);
   const content = document.getElementById("content");
   const byId = id => document.getElementById(id);
   const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
@@ -74,8 +73,15 @@ async function sample(size) {
     byId("player-count").textContent.includes(matches(size)));
   if (byId("monitor-players").childElementCount !== Math.min(size,150))
     throw Error("Player DOM exceeds page budget");
+  if(results.open.reads.avatar>24||byId("group-list").childElementCount>150)
+    throw Error("Group detail row or avatar request budget exceeded");
   await measure("candidates", () => byId("check-players").click(), () =>
     byId("player-count").textContent.includes(selected) && !!byId("route-list").firstElementChild);
+  if(lists.some(id=>byId(id).childElementCount>150))throw Error("List DOM exceeds page budget");
+  if(size>150){
+    for(const prefix of ["joined","routes","monitor"])byId(prefix+"-next").click();
+    if(lists.some(id=>byId(id).childElementCount!==Math.min(150,size-150)))throw Error("Page navigation");
+  }
   await measure("groups", () => search("group-search", "Team000"), () =>
     byId("joined-status").textContent.includes(matches(10)));
   await measure("players", () => search("monitor-search", "Player000"), () =>
@@ -99,8 +105,8 @@ test("offline group list baseline", {timeout: 90000}, async t => {
   await call("Emulation.setDeviceMetricsOverride", {
     width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false,
   });
-  for (const size of [100, 300, 1000]) {
-    const run = () => evaluate("(" + sample.toString() + ")(" + size + ")");
+  for (const [size,fanout] of [[100,2],[300,2],[1000,2],[300,100]]) {
+    const run = () => evaluate("(" + sample.toString() + ")(" + size + "," + fanout + ")");
     await run(); // warm up each size separately
     const runs = [];
     for (let i = 0; i < 5; i++) runs.push(await run());
@@ -112,7 +118,7 @@ test("offline group list baseline", {timeout: 90000}, async t => {
         return metrics;
       });
       for (const metrics of counts) assert.deepEqual(metrics, counts[0], name + ": unstable counts");
-      t.diagnostic(JSON.stringify({size, name, medianMs: times.toSorted((a, b) => a - b)[2],
+      t.diagnostic(JSON.stringify({size, fanout, name, medianMs: times.toSorted((a, b) => a - b)[2],
         times, ...counts[0]}));
     }
   }

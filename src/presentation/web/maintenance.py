@@ -1,17 +1,15 @@
 """Dashboard-only maintenance batches. No file paths or arbitrary config patches."""
 import hashlib
 import json
-import secrets
-import time
 
 from ...application.services.monitor_backup import decode_backup, decode_monitor_object
 from ...application.services.monitor_health import apply_repairs, repair_plan
 from ...domain.monitoring.notification_policy import normalize_notification_overrides
 from ...infrastructure.persistence.monitor_backup_store import MonitorBackupStore
-from ...infrastructure.persistence.monitor_write import monitor_batch
+from ...infrastructure.persistence.monitor_write import check_storage, monitor_batch
 from ...plugin.runtime_config import SETTINGS_SCHEMA, publish_patch, validated_patch
-from ...shared.utils.notify_session import is_valid_group_id
-from .group_names import group_directory
+from ...shared.utils.notify_session import bound_group_platform, is_valid_group_id
+from .group_names import group_directory, promotion_membership
 
 
 # Explicit allow-list: no credentials, URLs, file names, user mappings or access controls.
@@ -31,6 +29,7 @@ def _digest(value):
 def preferences(p):
     if getattr(p, "_notification_overrides_readonly", True):
         raise ValueError
+    check_storage(p, {"rank_push_groups.json", "notification_overrides.json", "notify_sessions.json"})
     return {"notifications": normalize_notification_overrides(p.notification_overrides),
             "groups": list(p.rank_push_groups), "global": p.rank_push_all}
 
@@ -44,15 +43,19 @@ def settings(p):
         if (kind == "int" and type(value) is not int) or (kind == "bool" and type(value) is not bool):
             raise ValueError
         result[key] = value
-    return result
+    return validated_patch(result)
 
 
 def export_settings(p):
     body = {"format": "steam-settings-v1", "settings": settings(p), "delivery": preferences(p)}
+    body["delivery"]["accounts"] = {
+        gid: bound_group_platform(p.notify_sessions.get(gid), gid)
+        for gid in set(p.rank_push_groups) | p.notification_overrides.keys()
+    }
     return {**body, "sha256": _digest(body)}
 
 
-def configuration_plan(p, kind, raw):
+def configuration_plan(p, kind, raw, membership=None):
     data = decode_monitor_object(raw.encode())
     if (data.pop("sha256", "") != _digest(data) or data.get("format") != "steam-settings-v1"
             or data.keys() != {"format", "settings", "delivery"}):
@@ -70,6 +73,9 @@ def configuration_plan(p, kind, raw):
         lines = [f"{k}：{before[k]} → {v}" for k, v in target.items() if before[k] != v]
     else:
         before = preferences(p)
+        accounts = target.pop("accounts", None)
+        if accounts is not None and not isinstance(accounts, dict):
+            raise ValueError
         if (target.keys() != before.keys() or type(target["global"]) is not bool
                 or not isinstance(target["groups"], list)
                 or not all(isinstance(g, str) and is_valid_group_id(g) for g in target["groups"])
@@ -85,6 +91,20 @@ def configuration_plan(p, kind, raw):
         for gid in sorted(old.keys() | new.keys()):
             if old.get(gid) != new.get(gid):
                 lines.append(f"群 {gid} 偏好：{old.get(gid, {})} → {new.get(gid, {})}")
+        routes = {}
+        subscriptions = set(target["groups"])
+        changed = subscriptions - set(before["groups"]) if before["global"] == target["global"] else subscriptions
+        changed.update(gid for gid in old.keys() | new.keys() if old.get(gid) != new.get(gid))
+        for gid in sorted(changed):
+            session = p.notify_sessions.get(gid)
+            pid = bound_group_platform(session, gid)
+            if (not pid or gid not in (membership or {}).get(pid, ())
+                    or (accounts is not None and (gid in subscriptions or gid in new)
+                        and accounts.get(gid) != pid)):
+                raise ValueError("请核对备份账号、群绑定及机器人入群状态")
+            routes[gid] = session
+            lines.append(f"群 {gid} 投递账号：{pid}" + ("（旧备份未记录来源）" if accounts is None else ""))
+        before = [before, routes, accounts, p.group_steam_ids, p.push_groups]
     return before, target, lines
 
 
@@ -101,7 +121,8 @@ async def maintenance(api, username, data):
     p = api.plugin
     kind = data.get("kind")
     if kind == "history":
-        return {"history": getattr(p, "_monitor_history", [])}
+        return {"history": getattr(p, "_monitor_history", []),
+                "backup": getattr(p, "_backup_status", {"state": "waiting" if p.config.get("daily_monitor_backups") else "disabled"})}
     if kind == "export":
         return {"file": export_settings(p)}
     if kind in ("download", "upload"):
@@ -110,28 +131,36 @@ async def maintenance(api, username, data):
             return {"file": store.load(data["id"], max_group_size=p.max_group_size)}
         body = decode_backup(data["raw"].encode(), max_group_size=p.max_group_size)
         return {"backup": store.create(body["payload"], max_group_size=p.max_group_size)}
+    result = {}
+    # Consume before awaiting fresh membership: even a failed recheck invalidates this preview.
+    ticket = api._maintenance_tickets.take(username, kind, data["token"]) if "token" in data else None
     if kind == "repair":
         directory = await group_directory(p, refresh=True, include_names=False)
+        if getattr(p, "_storage_errors", None):
+            raise ValueError
+        check_storage(p, {"steam_groups.json"})
+        store = MonitorBackupStore(p.data_dir)
+        current = {"groups": p.group_steam_ids, "routes": p.push_groups}
+        store.verify_baseline(p, current)
         target, lines = repair_plan(p, directory)
         before = [p.group_steam_ids, p.push_groups, p.notify_sessions]
     elif kind in ("settings", "delivery"):
-        before, target, lines = configuration_plan(p, kind, data["raw"])
+        membership = await promotion_membership(p) if kind == "delivery" else None
+        before, target, lines = configuration_plan(p, kind, data["raw"], membership)
     else:
         raise ValueError
     revision = _digest([kind, before, target])
-    if "token" not in data:
-        token = secrets.token_hex(16)
-        api._maintenance_tickets[username] = (token, time.monotonic() + 180, revision)
-        return {"token": token, "lines": lines}
-    ticket = api._maintenance_tickets.pop(username, None)
-    if (not ticket or data["token"] != ticket[0] or time.monotonic() >= ticket[1]
-            or revision != ticket[2] or not lines or data.get("confirmed") is not True):
+    if ticket is None:
+        ticket = api._maintenance_tickets.issue(username, kind, revision, {"changed": bool(lines)})
+        return {"token": ticket["token"], "lines": lines}
+    if revision != ticket.revision or not lines or data.get("confirmed") is not True:
         raise ValueError
     if kind == "repair":
+        result["protection"] = store.protect_repair(p, current)
         apply_repairs(p, target)
     elif kind == "delivery":
         restore_delivery(p, target)
     else:
         publish_patch(p, target)
     api._invalidate_statistics_cache()
-    return {"ok": True, "count": len(lines)}
+    return {"ok": True, "count": len(lines), **result}

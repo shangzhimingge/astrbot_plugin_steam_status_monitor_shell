@@ -241,7 +241,7 @@ class _Ticket:
     backup_id: str
     token_digest: bytes
     expires_at: float
-    revision: _Revision
+    revision: object
 
 
 _INVALID_TICKET = "恢复预览无效或已过期，请重新预览。"
@@ -252,33 +252,19 @@ def _require_identity(username):
         raise MonitorBackupError("请先登录 AstrBot 管理后台。")
 
 
-class RestoreConfirmations:
+class ConfirmationTickets:
     """每个插件实例独立持有。username 只取 Dashboard 身份，membership 每次由调用方刷新。"""
 
     TTL_SECONDS = 180
     MAX_PENDING = 64
 
-    def __init__(self, plugin, store, *, clock=time.monotonic):
-        self._plugin = plugin
-        self._store = store
+    def __init__(self, *, clock=time.monotonic):
         self._clock = clock
         self._pending = {}
         self._lock = Lock()
 
-    def _inspect(self, backup_id, membership):
-        current, backup, report = _review_restore(self._plugin, self._store, backup_id, membership)
-        limit = self._plugin.max_group_size
-        # 目录变化可能只改变健康提示；反之，备注变化可能不改变脱敏后的计数。
-        shown = json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        revision = _Revision(backup["sha256"], payload_digest(current, max_group_size=limit),
-                             hashlib.sha256(shown).digest(), limit)
-        return _Review(revision, current, backup["payload"], report)
-
-    def preview(self, backup_id, *, username, membership):
-        """只保留每个管理身份最新一份有效预览；无净变化时撤销旧凭据且不签发。"""
+    def issue(self, username, backup_id, revision, report):
         _require_identity(username)
-        review = self._inspect(backup_id, membership)
-        report = review.report
         with self._lock:
             now = self._clock()
             self._pending = {key: item for key, item in self._pending.items()
@@ -289,11 +275,11 @@ class RestoreConfirmations:
                 raise MonitorBackupError("待确认的恢复预览过多，请稍后重新预览。")
             token = secrets.token_hex(32)
             self._pending[username] = _Ticket(
-                backup_id, hashlib.sha256(token.encode("ascii")).digest(), now + self.TTL_SECONDS, review.revision,
+                backup_id, hashlib.sha256(token.encode("ascii")).digest(), now + self.TTL_SECONDS, revision,
             )
         return {"preview": report, "token": token, "expires_in": self.TTL_SECONDS}
 
-    def _take(self, username, backup_id, token):
+    def take(self, username, backup_id, token):
         _require_identity(username)
         if not isinstance(backup_id, str) or not isinstance(token, str) or len(token) != 64 or not token.isascii():
             raise MonitorBackupError(_INVALID_TICKET)
@@ -308,9 +294,30 @@ class RestoreConfirmations:
                 raise MonitorBackupError(_INVALID_TICKET)
             return ticket
 
+class RestoreConfirmations(ConfirmationTickets):
+    def __init__(self, plugin, store, *, clock=time.monotonic):
+        super().__init__(clock=clock)
+        self._plugin = plugin
+        self._store = store
+
+    def _inspect(self, backup_id, membership):
+        current, backup, report = _review_restore(self._plugin, self._store, backup_id, membership)
+        limit = self._plugin.max_group_size
+        # 目录变化可能只改变健康提示；反之，备注变化可能不改变脱敏后的计数。
+        shown = json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        revision = _Revision(backup["sha256"], payload_digest(current, max_group_size=limit),
+                             hashlib.sha256(shown).digest(), limit)
+        return _Review(revision, current, backup["payload"], report)
+
+    def preview(self, backup_id, *, username, membership):
+        """只保留每个管理身份最新一份有效预览；无净变化时撤销旧凭据且不签发。"""
+        _require_identity(username)
+        review = self._inspect(backup_id, membership)
+        return self.issue(username, backup_id, review.revision, review.report)
+
     def cancel(self, backup_id, *, username, token):
         """取消仅作废当前凭据，不读备份或目录。"""
-        self._take(username, backup_id, token)
+        self.take(username, backup_id, token)
 
     def consume(self, backup_id, *, username, token, confirmed, membership):
         """同步核销并重新验证；只返回复核后的展示差异，不执行写入。"""
@@ -321,7 +328,7 @@ class RestoreConfirmations:
         if confirmed is not True:
             raise MonitorBackupError("请明确确认恢复操作。")
         # 先核销再读取：并发重复确认、读取失败或冲突后均须重新预览。
-        ticket = self._take(username, backup_id, token)
+        ticket = self.take(username, backup_id, token)
         review = self._inspect(backup_id, membership)
         if self._clock() >= ticket.expires_at:
             raise MonitorBackupError(_INVALID_TICKET)

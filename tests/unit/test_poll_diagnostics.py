@@ -56,7 +56,7 @@ async def test_shared_query_dedup_real_schedule_and_idle_snapshot(monitor, env):
     result = await p._run_scheduled_poll(due)
     assert result == {
         "source": "scheduled", "started_at": 600, "finished_at": 600, "requested": 1,
-        "received": 1, "processing_errors": 0, "outcome": "success", "reasons": [],
+        "received": 1, "processed": 1, "processing_errors": 0, "outcome": "success", "reasons": [],
     }
     assert p.next_poll_time == {"main": {"private-sid": 720}}
     assert p.poll_diagnostics()["next_poll_at"] == 720
@@ -114,6 +114,7 @@ async def test_all_cooling_no_new_request_then_recovery(monitor, env):
 async def test_chunk_failure_and_recovered_retry_are_local_to_each_poll(monitor, env):
     p = monitor
     ids = [str(i) for i in range(101)]
+    p.group_steam_ids["main"] = ids
     p.RETRY_TIMES = 1
     env.get.side_effect = [ok(*ids[:100]), httpx.ConnectError("private-url?key=second-secret")]
     result = await p._run_scheduled_poll({"main": ids})
@@ -162,6 +163,7 @@ async def test_startup_baseline_and_late_completion_do_not_replace_newer_round(m
 @pytest.mark.asyncio
 async def test_processing_failure_exception_and_cancellation_are_sanitized(monitor, env):
     p = monitor
+    p.group_steam_ids["main"].append("second")
     env.get.return_value = ok("private-sid", "second")
     p.check_status_change = AsyncMock(side_effect=[RuntimeError("private-key"), "ok"])
     result = await p._run_scheduled_poll({"main": ["private-sid", "second"]})

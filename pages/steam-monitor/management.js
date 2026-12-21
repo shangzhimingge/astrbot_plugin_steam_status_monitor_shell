@@ -26,7 +26,7 @@ function bindMaintenance({byId,panel,queueBatch,renderDraft,playerLabel,groupLab
         toast("快照已导入，请刷新备份列表再预览恢复。");
         return;
       }
-      if(!Array.isArray(data.lines)||!data.token)throw new Error();
+      if(!Array.isArray(data.lines)||(data.lines.length&&!data.token))throw new Error();
       if(!data.lines.length){toast("没有可自动处理的变更");return}
       if(hasDraft()||quickInput()||mappingEdit)return;
       queueBatch({kind:"maintenance",label,lines:data.lines,
@@ -47,8 +47,10 @@ function bindMaintenance({byId,panel,queueBatch,renderDraft,playerLabel,groupLab
     const out=byId("history-output");
     if(!out.hidden){out.hidden=true;return}
     try{
-      const {history}=await API.post(maintenance,{kind:"history"});
-      out.textContent=history.map(item=>new Date(item.at*1000).toLocaleString()+" · "+item.action).join("\n")||"本次运行暂无变更";
+      const {history,backup}=await API.post(maintenance,{kind:"history"});
+      const states={disabled:"已关闭",waiting:"等待调度",retry:"快照或清理失败，下分钟重试",failed:"多次失败，请检查健康、权限与磁盘",ok:"完成"};
+      const status="自动备份："+(states[backup?.state]||"未知")+" "+(backup?.day||"")+(backup?.attempts?" · 尝试 "+backup.attempts+" 次":"");
+      out.textContent=status+"\n"+(history.map(item=>new Date(item.at*1000).toLocaleString()+" · "+item.action).join("\n")||"本次运行暂无变更");
       out.hidden=false;
     }catch{toast("读取操作记录失败","error")}
   };
@@ -168,4 +170,78 @@ async function renderPush(){
   };
   window.togGroup=(gid,on)=>saveSubscription(on?"groups/add":"groups/remove",{group_ids:[gid]});
   window.setRankScope=scope=>saveSubscription("rank-scope",{scope});
+}
+
+// Only rows on screen are windowed. Batch actions always receive the entire filtered list.
+function listPager(prefix){
+  return `<div id="${prefix}-pager" class="relation-tools" hidden>
+  <button id="${prefix}-prev" class="btn btn-sm">上一页</button><span id="${prefix}-page"></span>
+  <button id="${prefix}-next" class="btn btn-sm">下一页</button>
+</div>`;
+}
+
+function listWindow(byId,prefix,list,render,size=150){
+  const node=id=>byId(prefix+"-"+id);
+  let page=0;
+  function move(step){
+    page+=step;
+    list.scrollTop=0;
+    render();
+  }
+  node("prev").onclick=()=>move(-1);
+  node("next").onclick=()=>move(1);
+  return {
+    reset(){page=0;list.scrollTop=0},
+    rows(items){
+      const pages=Math.max(1,Math.ceil(items.length/size));
+      page=Math.max(0,Math.min(pages-1,page));
+      node("pager").hidden=pages===1;
+      node("prev").disabled=!page;
+      node("next").disabled=page+1>=pages;
+      node("page").textContent=(page+1)+" / "+pages+(["monitor","joined","routes"].includes(prefix)?" · 全选覆盖所有匹配页":"");
+      return items.slice(page*size,(page+1)*size);
+    }
+  };
+}
+
+// 只索引编辑范围内已有的关系与草稿，不枚举所有玩家和群的组合。
+function indexCandidates(ids,groups,players,pending){
+  const index=new Map();
+  const sessions=new Map(groups.filter(g=>!g.blocked).map(g=>[g.id,g.session]));
+  function entry(id){
+    if(!index.has(id))index.set(id,{
+      existing:0,covered:new Set(),locked:new Set(),active:new Set(),edited:new Set(),
+    });
+    return index.get(id);
+  }
+  for(const sid of ids){
+    const p=players.get(sid), change=pending.get(sid);
+    const removed=change&&new Set(change.removed);
+    for(const id of [p.primary,...p.routes]){
+      if(!id)continue;
+      const item=entry(id);
+      if(item.covered.has(sid))continue;
+      item.existing++;
+      // 明确移除的原分发仍计为已覆盖，批量补齐不覆盖移除意图。
+      item.covered.add(sid);
+      if(id===p.primary||id===change?.preferred)item.locked.add(sid);
+      else if(removed?.has(id))item.edited.add(sid);
+      else item.active.add(sid);
+    }
+  }
+  for(const sid of ids){
+    const change=pending.get(sid);
+    if(!change)continue;
+    if(change.preferred)entry(change.preferred).locked.add(sid);
+    for(const g of change.added){
+      const item=entry(g.id);
+      if(item.covered.has(sid))continue;
+      item.covered.add(sid);
+      // 同号群只在草稿锁定的会话上显示新增，目录外不推断会话。
+      if(item.locked.has(sid)||sessions.get(g.id)!==g.session)continue;
+      item.active.add(sid);
+      item.edited.add(sid);
+    }
+  }
+  return index;
 }

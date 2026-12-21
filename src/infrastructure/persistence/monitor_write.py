@@ -1,4 +1,5 @@
 """Synchronous monitor edits. Never hold a batch across an await."""
+import hashlib
 import base64
 import json
 import os
@@ -24,6 +25,7 @@ _FILES = {
     NOTIFICATION_OVERRIDES_FILE, "rank_push_groups.json",
     "steam_groups.json", "push_groups.json", "notify_sessions.json",
     "group_switches.json", "bind_data.json", "playing_sessions.json",
+    "play_records.json", "session_records.json",
     "presence_online_since.json", "presence_pending_offline.json", ".shell_mapping.json",
 }
 
@@ -88,6 +90,10 @@ def recover_monitor_files(directory):
         raise MonitorWriteError(_RECOVERY) from exc
 
 
+def _encode(value):
+    return json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8")
+
+
 def _commit(directory, updates):
     root = Path(directory)
     journal = root / _JOURNAL
@@ -96,13 +102,13 @@ def _commit(directory, updates):
     if len(updates) == 1:
         # Periodic state saves must refresh mtime even if a player is idle.
         name, value = next(iter(updates.items()))
-        _atomic_write(_target(root, name), json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8"))
+        _atomic_write(_target(root, name), _encode(value))
         return
     # Serialize every file before replacing the first one.
     pending, originals = {}, {}
     for name, value in updates.items():
         path = _target(root, name)
-        data = json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8")
+        data = _encode(value)
         old = _previous(path)
         if old != data:
             pending[path] = data
@@ -121,13 +127,79 @@ def _commit(directory, updates):
         raise
 
 
+_GRAPH = {"steam_groups.json", "push_groups.json", "notify_sessions.json",
+          "group_switches.json", "bind_data.json"}
+
+
+def _digest(raw):
+    return None if raw is None else hashlib.sha256(raw).digest()
+
+
+def decode_json(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("重复的 JSON 字段")
+        return result
+
+    def reject(_):
+        raise ValueError("无效数值")
+
+    return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique, parse_constant=reject)
+
+
+def guarded_load(plugin, name, default, decode, previous, *, track=True):
+    """Only a genuinely absent first-install file is empty. Never sanitize by rewriting."""
+    versions = vars(plugin).setdefault("_storage_versions", {})
+    errors = vars(plugin).setdefault("_storage_errors", set())
+    try:
+        raw = _previous(_target(Path(plugin.data_dir), name))
+        if raw is None and versions.get(name) is not None:
+            raise ValueError
+        value = decode(raw) if raw is not None else default
+    except (OSError, ValueError, TypeError, RecursionError, AttributeError):
+        errors.add(name)
+        logger.warning("%s 读取失败，已保护原文件，请检查格式及权限后重载。", name)
+        return previous
+    if track:
+        versions[name] = _digest(raw)
+    errors.discard(name)
+    return value
+
+
+def check_storage(plugin, names):
+    versions = getattr(plugin, "_storage_versions", {})
+    errors = getattr(plugin, "_storage_errors", set())
+    names = set(names)
+    if names & _GRAPH:
+        names.update(_GRAPH)
+    for name in names:
+        if name not in versions and name not in errors:
+            continue
+        try:
+            if name not in errors and versions[name] == _digest(_previous(_target(Path(plugin.data_dir), name))):
+                continue
+        except (OSError, ValueError):
+            pass
+        errors.add(name)
+        raise MonitorWriteError(f"{name} 读取失败或已在外部变更，请检查原文件后重载插件。")
+
+
+def _guarded_commit(plugin, files):
+    check_storage(plugin, files)
+    versions = getattr(plugin, "_storage_versions", {})
+    new = {name: _digest(_encode(files[name])) for name in versions.keys() & files.keys()}
+    _commit(plugin.data_dir, files)
+    versions.update(new)
+
+
 def save_monitor_json(plugin, name, value):
     batch = getattr(plugin, "_monitor_batch", None)
     if batch is not None:
         batch.files[name] = value
         return
     try:
-        _commit(plugin.data_dir, {name: value})
+        _guarded_commit(plugin, {name: value})
     except MonitorWriteError:
         raise
     except Exception as exc:
@@ -186,7 +258,7 @@ class _Batch:
                 if callback(**kwargs) is False:
                     raise MonitorWriteError(_FAILURE)
             if self.files:
-                _commit(plugin.data_dir, self.files)
+                _guarded_commit(plugin, self.files)
         except MonitorWriteError:
             raise
         except Exception as exc:

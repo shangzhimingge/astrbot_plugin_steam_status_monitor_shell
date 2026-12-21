@@ -387,7 +387,11 @@ class SteamClientMixin:
                     if index is None:
                         raise OwnedGamesRateLimited("暂无可用 Key，请稍后重试")
                     state = status_keys(self)[index]
-                    resp = await client.get(url, params={**params, "key": self.steam_api_keys[index]})
+                    state.owned_in_flight += 1
+                    try:
+                        resp = await client.get(url, params={**params, "key": self.steam_api_keys[index]})
+                    finally:
+                        state.owned_in_flight -= 1
                 if _status_limited(resp) or resp.status_code in (401, 403):
                     cooldown = 300 if resp.status_code in (401, 403) else _status_backoff(resp, 60)
                     state.cool(max(1, cooldown))

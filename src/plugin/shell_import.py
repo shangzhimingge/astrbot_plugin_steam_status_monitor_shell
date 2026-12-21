@@ -3,10 +3,10 @@ import json
 import re
 from pathlib import Path
 
-from ..infrastructure.persistence.monitor_write import monitor_batch, save_monitor_json
+from ..infrastructure.persistence.monitor_write import _atomic_write, decode_json, monitor_batch, save_monitor_json
 from ..shared.logging import logger
 from ..shared.utils.notify_session import (
-    extract_group_session_id, is_sendable_group_session, is_valid_group_id,
+    bound_group_platform, extract_group_session_id, is_sendable_group_session, is_valid_group_id,
 )
 
 
@@ -27,18 +27,43 @@ def mapping(row):
 
 
 def read(path):
-    if not path.is_file():
+    if path.is_symlink():
+        raise ValueError(path.name)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
         return {}
-    value = json.loads(path.read_text(encoding="utf-8-sig"))
+    value = decode_json(raw)
     if not isinstance(value, dict):
         raise ValueError(path.name)
     return value
 
 
+def _sources(dest, configured, current):
+    old = dest.parent / "steam_status_monitor"
+    sessions = {} if (dest / ".shell_data_done").exists() else read(old / "notify_sessions.json")
+    bindings = dict(current)
+    blocked = set()
+
+    def include(gid, session):
+        pid = bound_group_platform(session, gid)
+        if not pid or bound_group_platform(bindings.setdefault(gid, session), gid) != pid:
+            blocked.add(gid)
+
+    for gid, session in sessions.items():
+        include(gid, session)
+    for row in configured:
+        try:
+            _, gid, session = mapping(row)
+        except ValueError:
+            continue
+        if session:
+            include(gid, session)
+    return sessions, blocked
+
+
 def write(path, data):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    _atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
 def prepare(config, directory):
@@ -86,27 +111,22 @@ def prepare(config, directory):
         flag.touch()
     if old.is_dir() and not (dest / ".shell_data_done").exists():
         groups = read(old / "steam_groups.json")
-        sessions = read(old / "notify_sessions.json")
-        current = read(dest / "notify_sessions.json")
-        for gid, session in sessions.items():
-            if is_sendable_group_session(session) and extract_group_session_id(session) == gid:
-                current.setdefault(gid, session)
-        if current:
-            write(dest / "notify_sessions.json", current)
+        sessions, blocked = _sources(dest, config.get("steam_group_mapping") or [],
+                                     read(dest / "notify_sessions.json"))
         for gid, ids in groups.items():
-            if is_valid_group_id(gid) and isinstance(ids, list):
-                rows.extend(f"{sid}|{gid}" for sid in ids)
+            if not is_valid_group_id(gid) or not isinstance(ids, list):
+                raise ValueError("Shell 监控群格式异常")
+            rows.extend(f"{sid}|{gid}" for sid in ids)
         for file in old.glob("*.json"):
             target = dest / file.name
-            if target.exists() or file.is_symlink():
+            if (target.exists() or file.is_symlink() or target.is_symlink()
+                    or any(file.name.startswith(f"group_{gid}_") for gid in blocked)):
                 continue
             if file.name in ("achievements_cache.json", "achievement_blacklist.json") or re.fullmatch(
                 r"group_[a-zA-Z0-9_-]+_(states|start_play_times|last_quit_times|pending_logs|pending_quit|recent_games)[.]json",
                 file.name,
             ):
-                write(target, json.loads(file.read_text(encoding="utf-8-sig")))
-        if not rows and (groups or sessions):
-            (dest / ".shell_data_done").touch()
+                write(target, decode_json(file.read_bytes()))
     # Fresh installations should not truncate larger Shell groups to the default 20.
     if root and not (dest / "steam_groups.json").exists() and config.get("max_group_size", 20) == 20:
         counts = {}
@@ -119,7 +139,12 @@ def prepare(config, directory):
         size = max(map(len, counts.values()), default=0)
         if size > 20 and (rows or (dest / ".imported_astrbot_plugin_steam_status_monitor_shell").exists()):
             config["max_group_size"] = size
-            config.save_config()
+            try:
+                if config.save_config() is False:
+                    raise OSError("Shell 群容量未保存")
+            except Exception:
+                config["max_group_size"] = 20
+                raise
     return rows
 
 
@@ -142,7 +167,14 @@ def _stage_progress(plugin, batch, checked, progress):
 
 def import_rows(plugin, legacy=()):
     dest = Path(plugin.data_dir)
+    if getattr(plugin, "_storage_errors", set()) & {
+            "steam_groups.json", "notify_sessions.json", "push_groups.json", "bind_data.json", "group_switches.json"}:
+        return False
     snapshot = read(dest / ".shell_mapping.json")
+    if (snapshot.keys() - {"rows", "legacy_rows"}
+            or any(not isinstance(rows, list) or not all(isinstance(row, str) for row in rows)
+                   for rows in snapshot.values())):
+        raise ValueError("Shell 迁移记录格式异常")
     previous = set(snapshot.get("rows", []))
     imported = set(snapshot.get("legacy_rows", []))
     configured = plugin.config.get("steam_group_mapping") or []
@@ -153,17 +185,23 @@ def import_rows(plugin, legacy=()):
     legacy_done = imported | previous.intersection(legacy)
     pending = dict.fromkeys(row for row in legacy if row not in legacy_done)
     pending.update(dict.fromkeys(row for row in configured if row not in done))
-    if pending or done != previous or legacy_done != imported:
+    sessions, blocked = _sources(dest, configured, plugin.notify_sessions)
+    for gid in blocked:
+        logger.warning("[Shell] 群 %s 平台绑定不一致，暂停该群导入，请核对来源和目标后重载", gid)
+    if sessions or pending or done != previous or legacy_done != imported:
         checked = {}
         with monitor_batch(plugin) as batch:
+            for gid, session in sessions.items():
+                if gid not in blocked and gid not in plugin.notify_sessions:
+                    plugin.notify_sessions[gid] = session
+                    batch.save(plugin._save_notify_session)
             for row in pending:
                 try:
                     sid, gid, session = mapping(row)
                 except ValueError as exc:
                     logger.warning(f"[Shell] 跳过无效映射：{exc}")
                     continue
-                if session and plugin.notify_sessions.get(gid, session) != session:
-                    logger.warning(f"[Shell] 群 {gid} 会话冲突，保留原会话；请核对映射后重载")
+                if gid in blocked:
                     continue
                 result = plugin.monitor_admin.add_player(gid, sid)
                 if not result.changed and result.message not in ("already exists", "already push group"):
@@ -179,7 +217,7 @@ def import_rows(plugin, legacy=()):
                 progress = {"rows": sorted(done), "legacy_rows": sorted(legacy_done)}
                 batch.save(_stage_progress, plugin=plugin, batch=batch, checked=checked.values(), progress=progress)
 
-    legacy_complete = legacy_done.issuperset(legacy)
-    if legacy and legacy_complete:
+    legacy_complete = not blocked and legacy_done.issuperset(legacy)
+    if (legacy or (sessions and not read(dest.parent / "steam_status_monitor" / "steam_groups.json"))) and legacy_complete:
         (dest / ".shell_data_done").touch()
     return legacy_complete and done.issuperset(configured)

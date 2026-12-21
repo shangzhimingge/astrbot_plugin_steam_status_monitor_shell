@@ -129,9 +129,14 @@ async def group_directory(plugin, refresh=False, *, platform_id=None, include_na
     known = {}
     visible = MonitorGroups(plugin).members if include_names else {}
 
+    seen, ambiguous, complete_ids = set(), set(), set()
+
     async def collect(platform):
         try:
-            pid = str(platform.meta().id)
+            pid = str(platform.meta().id or "").strip()
+            if pid in seen:
+                ambiguous.add(pid)
+            seen.add(pid)
             if not pid or ":" in pid or (platform_id is not None and pid != platform_id):
                 return False
             groups = await asyncio.wait_for(_joined(platform, refresh), 4)
@@ -164,14 +169,19 @@ async def group_directory(plugin, refresh=False, *, platform_id=None, include_na
                                     "session": session, "conflict": conflict}
             if membership is not None and complete:
                 membership[pid] = ids
+            if complete:
+                complete_ids.add(pid)
             return True
         except Exception as exc:
             logger.debug(f"平台群列表查询失败：{type(exc).__name__}")
             return False
 
     results = await asyncio.gather(*(collect(platform) for platform in platforms))
+    if membership is not None:
+        for pid in ambiguous:
+            membership.pop(pid, None)
     names = known
     if include_names and platform_id is None:
         names = await resolve_names(plugin, refresh, known, visible=visible)
     return {"group_names": names, "joined_groups": list(joined.values()),
-            "platform_count": len(results), "available_count": sum(results)}
+            "complete_count": len(complete_ids - ambiguous), "platform_count": len(results), "available_count": sum(results)}

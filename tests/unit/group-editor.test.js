@@ -2888,3 +2888,30 @@ test("batch probes reuse single-key endpoint and skip cooling keys",async()=>{
   await p.get("key-batch").onclick();
   assert.deepEqual(p.posts,[{endpoint:"test/steam/keys",payload:{number:1,revision:keyRevision}}]);
 });
+
+
+test("paged group/route search retains selection and candidate index across pages", async () => {
+  const p = await page();
+  const ids = Array.from({length: 301}, (_, i) => String(10000 + i));
+  p.server.directory = ids.map(group);
+  p.server.groups = {[ids[0]]: [{sid: x, steam_name: "Player"}]};
+  await p.render();
+  p.get("joined-next").onclick();
+  assert.equal(p.get("joined-groups").children.length, 150);
+  p.get("joined-next").onclick();
+  assert.equal(p.get("joined-groups").children.length, 1);
+  let builds = 0;
+  const index = p.ui.indexCandidates;
+  p.ui.indexCandidates = (...args) => { builds++; return index(...args); };
+  p.get("check-players").onclick();
+  assert.equal(builds, 1);
+  p.get("routes-next").onclick();
+  p.get("routes-next").onclick();
+  assert.equal(p.get("route-list").children.length, 1);
+  p.input("route-search", ids[0]);
+  assert.equal(builds, 1);
+  assert.ok(p.box(ids[0]).disabled);
+  p.input("route-search", ids[300]);
+  assert.ok(!p.box(ids[300]).disabled);
+  assert.deepEqual(p.posts, []);
+});

@@ -1,5 +1,7 @@
 """独立的监控快照存储。只接收服务端数据目录和逻辑标识，不接受文件路径。"""
 
+import base64
+import json
 import os
 import re
 import secrets
@@ -106,6 +108,32 @@ class MonitorBackupStore:
         self._data = Path(data_dir).absolute()
         self._root = self._data / "monitor_backups"
 
+    def protect_repair(self, plugin, current):
+        """Malformed graphs are not v1 backups. Preserve the exact three source files separately."""
+        self.verify_baseline(plugin, current)
+        raw = {}
+        for key in ("groups", "routes", "sessions"):
+            name = _relation_files(plugin, current)[key][0]
+            path = self._data / name
+            try:
+                info = _check_entry(path, directory=False)
+            except FileNotFoundError:
+                raw[name] = None
+            else:
+                raw[name] = base64.b64encode(_read_bytes(path, info)).decode("ascii")
+        name = ".before-repair-" + secrets.token_hex(16) + ".json"
+        path = self._data / name
+        data = json.dumps(raw).encode()
+        with path.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _check_entry(path, directory=False)
+        if path.read_bytes() != data:
+            raise MonitorBackupError(_WRITE_ERROR)
+        self.verify_baseline(plugin, current)
+        return name
+
     def verify_baseline(self, plugin, current):
         """只读核对即将替换的五个文件，不调用可能清理、写回或吞错的加载器。"""
         try:
@@ -133,10 +161,12 @@ class MonitorBackupStore:
                 save_monitor_json(plugin, name, value)
 
     def create(self, payload, *, max_group_size: int) -> dict:
+        return self._publish(payload, max_group_size, secrets.token_hex(16))
+
+    def _publish(self, payload, max_group_size, backup_id):
         """写入、回读并核对原始字节和 v1 内容，最后才向列表发布。"""
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         raw = encode_backup(payload, created_at=stamp, max_group_size=max_group_size)
-        backup_id = secrets.token_hex(16)
         target = self._root / backup_id
         try:
             _check_entry(self._data)
@@ -194,36 +224,70 @@ class MonitorBackupStore:
         return sorted(summaries, key=lambda item: (item.get("created_at", ""), item["id"]), reverse=True)
 
     def daily(self, plugin, day, keep):
-        """Rotate only IDs recorded by this scheduler. Manual/protection snapshots stay intact."""
+        """Persist intent before publishing, and retain cleanup debt until deletion succeeds."""
+        if type(keep) is not int or not 1 <= keep <= 30:
+            raise MonitorBackupError(_UNSAFE)
         _check_entry(self._data)
         manifest = self._data / ".daily-monitor.json"
         try:
-            _check_entry(manifest, directory=False)
-            index = decode_monitor_object(manifest.read_bytes())
+            info = _check_entry(manifest, directory=False)
         except FileNotFoundError:
             index = {"ids": []}
-        if index.get("day") == day:
-            return
-        ids = index["ids"]
-        if not isinstance(ids, list) or not all(isinstance(i, str) and _ID.fullmatch(i) for i in ids):
-            raise MonitorBackupError(_UNSAFE)
-        from ...application.services.monitor_backup import project_monitor_payload
-        import json
+        else:
+            index = decode_monitor_object(_read_bytes(manifest, info))
 
-        current = project_monitor_payload(plugin)
-        self.verify_baseline(plugin, current)
-        item = self.create(current, max_group_size=plugin.max_group_size)
-        ids = [item["id"], *ids]
-        _atomic_write(manifest, json.dumps({"day": day, "ids": ids[:keep]}).encode())
+        def persist():
+            _atomic_write(manifest, json.dumps(index).encode())
+
+        ids = index.get("ids")
+        if (not isinstance(ids, list) or not all(isinstance(i, str) and _ID.fullmatch(i) for i in ids)
+                or len(ids) != len(set(ids))):
+            raise MonitorBackupError(_UNSAFE)
+        if "pending" in index:
+            pending = index.pop("pending")
+            if not isinstance(pending, str) or not _ID.fullmatch(pending) or pending in ids:
+                raise MonitorBackupError(_UNSAFE)
+            try:
+                _check_entry(self._root)
+                _check_entry(self._root / pending)
+            except FileNotFoundError:
+                pass  # preceding attempt stopped before rename
+            else:
+                self.load(pending, max_group_size=plugin.max_group_size)
+                ids.insert(0, pending)
+                index["day"] = index["pending_day"]
+            index.pop("pending_day", None)
+            persist()
+        if index.get("day") != day:
+            from ...application.services.monitor_backup import project_monitor_payload
+
+            current = project_monitor_payload(plugin)
+            self.verify_baseline(plugin, current)
+            ident = secrets.token_hex(16)
+            _require_absent(self._root / ident, _UNSAFE)
+            index.update(pending=ident, pending_day=day)
+            persist()
+            self._publish(current, plugin.max_group_size, ident)
+            ids.insert(0, ident)
+            index = {"day": day, "ids": ids}
+            persist()
+
+        if len(ids) <= keep:
+            return
         _check_entry(self._root)
         for ident in ids[keep:]:
             folder = self._root / ident
             try:
                 _check_entry(folder)
-                file = folder / _FILENAME
-                _check_entry(file, directory=False)
-                if list(folder.iterdir()) == [file]:
-                    file.unlink()
-                    folder.rmdir()
             except FileNotFoundError:
                 continue
+            file = folder / _FILENAME
+            entries = list(folder.iterdir())
+            if entries:
+                if entries != [file]:
+                    raise MonitorBackupError(_UNSAFE)
+                _check_entry(file, directory=False)
+                file.unlink()
+            folder.rmdir()
+        index["ids"] = ids[:keep]
+        persist()

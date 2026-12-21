@@ -79,7 +79,7 @@ class PollingTrackingMixin:
     async def _observe_poll_health(self, result):
         """每次持续故障只在跨过阈值时尝试一次；不把发送异常算进轮询。"""
         outcome = result["outcome"]
-        if outcome == "cancelled":
+        if outcome == "cancelled" or result["reasons"] == ["scope_changed"]:
             return
         previous = getattr(self, "_poll_failure_streak", 0)
         if outcome == "success":
@@ -203,9 +203,17 @@ class PollingTrackingMixin:
                 global_status_map = await self._fetch_statuses_while_ticking(all_sids)
             current.observe_batch(all_sids, global_status_map)
 
+            processed = set()
+
             async def query_one_group(gid, sids):
-                if gid not in self.running_groups or not self.group_monitor_enabled.get(gid, True):
-                    return
+                def active(sid):
+                    return (gid in self.running_groups and self.group_monitor_enabled.get(gid, True)
+                            and sid in getattr(self, "group_steam_ids", {gid: sids}).get(gid, ()))
+
+                selected = [sid for sid in sids if active(sid)]
+                if len(selected) != len(sids):
+                    current.reasons.add("scope_changed")
+                sids = selected
                 tasks = [
                     self.check_status_change(gid, single_sid=sid, status_override=global_status_map.get(sid))
                     for sid in sids
@@ -213,7 +221,10 @@ class PollingTrackingMixin:
                 results = await asyncio.gather(*tasks, return_exceptions=True)
                 lines = []
                 for sid, msg in zip(sids, results):
-                    if sid in getattr(self, "group_steam_ids", {}).get(gid, ()):
+                    if not active(sid):
+                        current.reasons.add("scope_changed")
+                        continue
+                    if hasattr(self, "group_steam_ids"):
                         history = self.__dict__.setdefault("_player_poll", {})
                         entry = history.setdefault(sid, {})
                         entry["attempt"] = int(time.time())
@@ -227,7 +238,8 @@ class PollingTrackingMixin:
                         current.processing_errors += 1
                         continue
                     if global_status_map.get(sid):
-                        current.processed_any = True
+                        processed.add(sid)
+                        current.processed = len(processed)
                     if msg:
                         lines.append(msg)
                 if lines and source == "scheduled":
@@ -263,10 +275,12 @@ class PollingTrackingMixin:
         }
         try:
             # Steam 状态查询按 SID 去重，但状态基线必须按群分别建立。
+            processed = set()
+            initial = {gid: tuple(ids) for gid, ids in self.group_steam_ids.items()
+                       if self.group_monitor_enabled.get(gid, True)}
             unique_sids = list(dict.fromkeys(
                 sid
-                for gid, steam_ids in self.group_steam_ids.items()
-                if self.group_monitor_enabled.get(gid, True)
+                for gid, steam_ids in initial.items()
                 for sid in steam_ids
             ))
             if not unique_sids:
@@ -274,12 +288,12 @@ class PollingTrackingMixin:
             async with self._poll_round("startup", unique_sids) as current:
                 status_map = await self.fetch_player_statuses_batch(unique_sids)
                 current.observe_batch(unique_sids, status_map)
-                for group_id in self.group_steam_ids:
-                    if not self.group_monitor_enabled.get(group_id, True):
-                        continue
-                    steam_ids = self.group_steam_ids[group_id]
+                for group_id, steam_ids in initial.items():
                     group_lines = []
                     for sid in steam_ids:
+                        if not self.group_monitor_enabled.get(group_id, True) or sid not in self.group_steam_ids.get(group_id, ()):
+                            current.reasons.add("scope_changed")
+                            continue
                         # 状态基线按群保存；即使同一玩家属于多个群，也必须逐群初始化。
                         msg = await self.check_status_change(
                             group_id,
@@ -288,7 +302,11 @@ class PollingTrackingMixin:
                             skip_push=True,
                         )
                         if status_map.get(sid):
-                            current.processed_any = True
+                            if sid not in self.group_steam_ids.get(group_id, ()) or not self.group_monitor_enabled.get(group_id, True):
+                                current.reasons.add("scope_changed")
+                                continue
+                            processed.add(sid)
+                            current.processed = len(processed)
                         if msg:
                             group_lines.append(msg)
                     if group_lines:
@@ -341,23 +359,42 @@ class PollingTrackingMixin:
         logger.info(f"[排行榜] 开始每日自动推送 date={date_key} 目标数={len(targets)}")
         self._rank_delivery_task = asyncio.create_task(self.rank_view.push_daily(scheduled_targets=targets))
 
+    def _schedule_backup(self, now):
+        keep = self.config.get("daily_monitor_backups", 0)
+        day = now.date().isoformat()
+        if type(keep) is not int or not 1 <= keep <= 30:
+            self._backup_status = {"state": "disabled"}
+            return
+        last = getattr(self, "_backup_status", {})
+        if (last.get("day"), last.get("keep")) != (day, keep):
+            last = {}
+        attempts = last.get("attempts", 0)
+        if last.get("state") == "ok" or attempts >= 3:
+            return
+        from ...infrastructure.persistence.monitor_backup_store import MonitorBackupStore
+        status = {"day": day, "keep": keep, "attempts": attempts + 1}
+        try:
+            MonitorBackupStore(self.data_dir).daily(self, day, keep)
+        except Exception as exc:
+            status["state"] = "failed" if attempts >= 2 else "retry"
+            logger.warning("[监控备份] 快照或清理失败（%s），请检查监控健康、目录权限和磁盘空间", type(exc).__name__)
+        else:
+            self._backup_day = day
+            status["state"] = "ok"
+        self._backup_status = status
+
     async def daily_rank_loop(self):
-        """Independent of slow Steam requests. Cancellation propagates on unload."""
+        """Share one minute timer, not the failure or retry state."""
         while True:
+            now = datetime.now()
             try:
-                now = datetime.now()
                 self._schedule_daily_rank(now)
-                keep = self.config.get("daily_monitor_backups", 0)
-                day = now.date().isoformat()
-                if type(keep) is int and 1 <= keep <= 30 and getattr(self, "_backup_day", None) != day:
-                    from ...infrastructure.persistence.monitor_backup_store import MonitorBackupStore
-                    self._backup_day = day
-                    try:
-                        MonitorBackupStore(self.data_dir).daily(self, day, keep)
-                    except Exception:
-                        logger.warning("[监控备份] 自动快照失败，请检查监控健康、目录权限和磁盘空间")
             except Exception:
                 logger.error("[排行榜] 调度失败，请检查推送配置及文件权限")
+            try:
+                PollingTrackingMixin._schedule_backup(self, now)
+            except Exception:
+                logger.error("[监控备份] 调度异常，请检查备份配置")
             await asyncio.sleep(60 - time.time() % 60)
 
     async def global_poll_and_log_loop(self):

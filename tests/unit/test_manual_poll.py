@@ -144,7 +144,7 @@ async def test_diagnostics_tracks_last_completed_round_and_live_wait(monitor, en
     await monitor._run_scheduled_poll()
     failed = {
         "source": "scheduled", "started_at": 600, "finished_at": 600,
-        "requested": 1, "received": 0, "processing_errors": 0,
+        "requested": 1, "received": 0, "processed": 0, "processing_errors": 0,
         "outcome": "failed", "reasons": ["missing_players"],
     }
     assert await diagnostics() == {

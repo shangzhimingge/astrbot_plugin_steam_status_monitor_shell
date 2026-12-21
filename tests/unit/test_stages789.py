@@ -83,7 +83,9 @@ async def test_mapping_session_conflict_before_write(tmp_path):
 
 
 def configured(tmp_path):
+    from tests.unit.test_shell_import import joined_platform
     p = deletion_plugin(tmp_path)
+    joined_platform(p, "123").get_group_list.return_value.extend({"group_id": g} for g in ("456", "789", "999"))
     p.config.update(steam_api_key="not-for-export", max_group_size=20)
     p.group_achievement_enabled = {}
     p.rank_push_groups, p.rank_push_all = ["123"], False
@@ -106,10 +108,12 @@ async def test_repair_fresh_bound_and_no_implicit_primary(tmp_path):
     p.push_groups[next(iter(p.push_groups))].extend(["456", "123"])
     api = WebAdminAPI(p)
     await manage(api, "repair", user=None, expected=401)
+    p._save_push_groups()
     first = await manage(api, "repair")
     assert first["lines"] and OTHER in p.push_groups
     await manage(api, "repair", user="unrelated", token=first["token"], confirmed=True, expected=409)
     p.push_groups[OTHER].append("456")
+    p._save_push_groups()
     await manage(api, "repair", token=first["token"], confirmed=True, expected=409)
     second = await manage(api, "repair")
     await manage(api, "repair", token=second["token"], confirmed=True)

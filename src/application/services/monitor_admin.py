@@ -101,6 +101,7 @@ class MonitorAdminService:
     ) -> GroupMutationResult:
         if not is_valid_group_id(group_id):
             return GroupMutationResult(False, "invalid group_id")
+        new_group = group_id not in self.groups
         steam_ids = self.groups.setdefault(group_id, [])
         if steam_id in steam_ids:
             return GroupMutationResult(False, "already exists")
@@ -117,6 +118,9 @@ class MonitorAdminService:
             push_groups = getattr(self._plugin, "push_groups", None)
             if push_groups is None:
                 push_groups = self._plugin.push_groups = {}
+            if new_group:
+                # Keep empty route-only rows consistent with verify_baseline even before reload.
+                self._batch.save(self._plugin._save_group_steam_ids)
             targets = push_groups.setdefault(steam_id, [])
             if group_id not in targets:
                 targets.append(group_id)

@@ -27,7 +27,7 @@ from ..infrastructure.fonts import FontPackService
 from ..infrastructure.clients.steam import SteamClientMixin, initialize_steam_store_client, close_steam_store_client
 from ..application.services.qq_menu_management import QQMenuManagementMixin
 from ..shared.paths import ABILITIES_PATH
-from .runtime_config import apply_runtime_config
+from .runtime_config import apply_runtime_config, resume_groups
 
 
 class SteamStatusMonitorV3(
@@ -68,7 +68,7 @@ class SteamStatusMonitorV3(
         from .shell_import import prepare, import_rows
         self.data_dir = str(ensure_plugin_data_dir())
         recover_monitor_files(self.data_dir)  # Before Shell preparation can read or merge existing files.
-        legacy = []
+        legacy = None
         try:
             legacy = prepare(config, self.data_dir)
         except (OSError, ValueError, TypeError) as exc:
@@ -92,9 +92,15 @@ class SteamStatusMonitorV3(
         self._load_group_steam_ids()  # 新增：优先从 steam_groups.json 加载
         self._load_notify_session()
         self._load_push_groups()
+        self.group_monitor_enabled = {}      # {group_id: bool} 监控开关
+        self.group_achievement_enabled = {}  # {group_id: bool} 成就推送开关
+        self._load_group_switches()
+        self._load_notification_overrides()
+        self._load_bind_data()
         self.monitor_admin = MonitorAdminService(self)
         try:
-            import_rows(self, legacy)
+            if legacy is not None:
+                import_rows(self, legacy)
         except (OSError, ValueError, TypeError) as exc:
             logger.warning(f"[Shell] 映射未完全导入，请检查文件后重载：{type(exc).__name__}")
         self._load_persistent_data()
@@ -110,15 +116,10 @@ class SteamStatusMonitorV3(
         self.achievement_fail_count = {}    # 新增：成就查询失败计数
         # --- 新增：重启后自动推送 ---
         self.running_groups = set()  # 正在运行的群号集合
-        self.group_monitor_enabled = {}      # {group_id: bool} 监控开关
-        self.group_achievement_enabled = {}  # {group_id: bool} 成就推送开关
-        self._load_group_switches()
-        self._load_notification_overrides()
         self._qq_menu_lock = asyncio.Lock()
         self._platform_id = None  # 记录消息平台ID，用于WebUI自动补全通知目标
         # --- WebUI 群自动补全 notify_sessions ---
-        self._auto_fill_notify_sessions()
-        self.running_groups.update(self.monitor_admin.pollable_groups(self.notify_sessions))
+        resume_groups(self)
         if self.running_groups:
             logger.info(f"[SteamStatusMonitor] 自动恢复 {len(self.running_groups)} 个主监控群的轮询")
         # --- 新增：全局日志收集与统一输出 ---
@@ -157,9 +158,6 @@ class SteamStatusMonitorV3(
         self._load_session_records()
         self._load_rank_push_groups()
         self._rank_loop_task = asyncio.create_task(self.daily_rank_loop())
-        # QQ-SteamID 绑定数据
-        self._bind_data = {}  # {qq: {sid, nickname}}
-        self._load_bind_data()
         # --- 通知合并缓冲区：SessionService 将开始/结束通知写入此队列，由主轮询统一 flush ---
         self._pending_end_notifications = {}  # {group_id: [notification_dict, ...]}
         # --- 游戏库新入库播报：独立服务 + 独立后台 task（默认 30 分钟一轮，不阻塞主轮询） ---

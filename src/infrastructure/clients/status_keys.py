@@ -13,6 +13,7 @@ KEY_PROBE_INTERVAL = 60
 class StatusKeyState:
     elapsed_ms: float = 0
     last_success_at: int = 0
+    owned_in_flight: int = 0
     requests: int = 0
     successes: int = 0
     failures: int = 0
@@ -25,7 +26,7 @@ class StatusKeyState:
 
     @property
     def in_flight(self):
-        return self.requests - self.successes - self.failures - self.cancelled
+        return self.owned_in_flight + self.requests - self.successes - self.failures - self.cancelled
 
     def available(self, now):
         # 冷却到期后只允许一个探测请求；普通查询仍可并发。

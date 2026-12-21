@@ -22,6 +22,9 @@ def build_monitor_health(plugin, membership):
     def report(code, **details):
         issues.append({"code": code, **details})
 
+    if getattr(plugin, "_storage_errors", None):
+        report("storage_readonly")
+
     def relations(mapping):
         if not isinstance(mapping, dict):
             report("invalid_relationships")
@@ -122,7 +125,7 @@ def repair_plan(plugin, directory):
     for group in directory["joined_groups"]:
         if not group["conflict"]:
             candidates.setdefault(group["id"], []).append(group["session"])
-    if directory["available_count"] == directory["platform_count"]:
+    if directory.get("complete_count", 0) == directory["platform_count"]:
         for gid in sorted(known):
             matches = candidates.get(gid, [])
             if not plugin.notify_sessions.get(gid) and len(matches) == 1 and bound_group_platform(matches[0], gid):

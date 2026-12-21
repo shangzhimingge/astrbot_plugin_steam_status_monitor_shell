@@ -1,16 +1,14 @@
 from datetime import datetime, timedelta
-import json
 import os
-from pathlib import Path
 import time
 
 from ...domain.monitoring.notification_policy import normalize_notification_overrides
 from ...shared.logging import logger
 from .monitor_write import (
-    NOTIFICATION_OVERRIDES_FILE, MonitorWriteError, recover_monitor_files, save_monitor_json,
+    NOTIFICATION_OVERRIDES_FILE, MonitorWriteError, decode_json, guarded_load, recover_monitor_files, save_monitor_json,
 )
 from ...shared.utils.notify_session import (
-    build_group_notify_session,
+    bound_group_platform, build_group_notify_session,
     is_sendable_group_session,
     is_valid_group_id,
 )
@@ -18,11 +16,54 @@ from ...shared.utils.notify_session import (
 _STALE_STATE_THRESHOLD = 3600
 
 
-def _unique_settings(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("重复的通知配置字段。")
-    return obj
+def _object(raw):
+    result = decode_json(raw)
+    if not isinstance(result, dict):
+        raise ValueError
+    return result
+
+
+def _groups(raw):
+    data = _relations(raw)
+    if not all(is_valid_group_id(gid) for gid in data):
+        raise ValueError
+    return data
+
+
+def _relations(raw):
+    data = _object(raw)
+    if not all(isinstance(items, list) and all(isinstance(i, str) for i in items)
+               for items in data.values()):
+        raise ValueError
+    return data
+
+
+def _sessions(raw):
+    data = _object(raw)
+    if not all(bound_group_platform(session, gid) for gid, session in data.items()):
+        raise ValueError
+    return data
+
+
+def _switches(raw):
+    data = _object(raw)
+    if (data.keys() - {"monitor", "achievement"} or
+            not all(is_valid_group_id(g) and type(v) is bool for table in data.values() for g, v in table.items())):
+        raise ValueError
+    return data
+
+
+def _rank(raw):
+    data = decode_json(raw)
+    if isinstance(data, list):
+        data = {"groups": data}
+    groups = data["groups"] if isinstance(data, dict) and "groups" in data else None
+    if (not isinstance(groups, list) or type(data.get("all", False)) is not bool
+            or not all(is_valid_group_id(g) for g in groups)
+            or data.keys() - {"groups", "all", "last_date"}
+            or not isinstance(data.get("last_date"), (str, type(None)))):
+        raise ValueError
+    return list(dict.fromkeys(str(g).strip() for g in groups)), data.get("all", False), data.get("last_date")
 
 
 class PersistenceMixin:
@@ -46,57 +87,38 @@ class PersistenceMixin:
         # 分群加载各群的状态数据
         legacy_start_play_times = {}
         legacy_pending_quit = {}
-        for group_id in self.group_steam_ids:
+        legacy_ok = True
+        for gid in self.group_steam_ids:
+            for key, table, kind in (
+                ("states", self.group_last_states, dict),
+                ("last_quit_times", self.group_last_quit_times, dict),
+                ("pending_logs", self.group_pending_logs, dict),
+                ("recent_games", self.group_recent_games, list),
+            ):
+                value = self._load_plain_json(f"group_{gid}_{key}.json", kind=kind, default=table.get(gid))
+                if value is not None:
+                    table[gid] = value
+            for key, table in (("start_play_times", legacy_start_play_times), ("pending_quit", legacy_pending_quit)):
+                try:
+                    with open(self._get_group_data_path(gid, key), "rb") as stream:
+                        table[gid] = _object(stream.read())
+                except FileNotFoundError:
+                    continue
+                except (ValueError, OSError, RecursionError):
+                    legacy_ok = False
+                    logger.warning("旧会话文件加载失败，请检查后重载：%s", key)
+        name = "playing_sessions.json"
+        sessions = self._load_plain_json(name, default=None)
+        has_session_store = sessions is not None or name in self._storage_errors
+        if sessions is not None:
             try:
-                path = self._get_group_data_path(group_id, "states")
-                if os.path.exists(path):
-                    with open(path, "r", encoding="utf-8") as f:
-                        self.group_last_states[group_id] = json.load(f)
-            except Exception as e:
-                logger.warning(f"加载 group_last_states 失败: {e} (group_id={group_id})")
-            try:
-                path = self._get_group_data_path(group_id, "start_play_times")
-                if os.path.exists(path):
-                    with open(path, "r", encoding="utf-8") as f:
-                        legacy_start_play_times[group_id] = json.load(f)
-            except Exception as e:
-                logger.warning(f"加载旧 start_play_times 失败: {e} (group_id={group_id})")
-            try:
-                path = self._get_group_data_path(group_id, "last_quit_times")
-                if os.path.exists(path):
-                    with open(path, "r", encoding="utf-8") as f:
-                        self.group_last_quit_times[group_id] = json.load(f)
-            except Exception as e:
-                logger.warning(f"加载 group_last_quit_times 失败: {e} (group_id={group_id})")
-            try:
-                path = self._get_group_data_path(group_id, "pending_logs")
-                if os.path.exists(path):
-                    with open(path, "r", encoding="utf-8") as f:
-                        self.group_pending_logs[group_id] = json.load(f)
-            except Exception as e:
-                logger.warning(f"加载 group_pending_logs 失败: {e} (group_id={group_id})")
-            try:
-                path = self._get_group_data_path(group_id, "pending_quit")
-                if os.path.exists(path):
-                    with open(path, "r", encoding="utf-8") as f:
-                        legacy_pending_quit[group_id] = json.load(f)
-            except Exception as e:
-                logger.warning(f"加载旧 pending_quit 失败: {e} (group_id={group_id})")
-            try:
-                path = self._get_group_data_path(group_id, "recent_games")
-                if os.path.exists(path):
-                    with open(path, "r", encoding="utf-8") as f:
-                        self.group_recent_games[group_id] = json.load(f)
-            except Exception as e:
-                logger.warning(f"加载 group_recent_games 失败: {e} (group_id={group_id})")
-        session_path = os.path.join(self.data_dir, "playing_sessions.json")
-        has_session_store = os.path.exists(session_path)
-        try:
-            if has_session_store:
-                with open(session_path, "r", encoding="utf-8") as f:
-                    self.session_service.load(json.load(f))
-        except Exception as e:
-            logger.warning(f"加载 playing_sessions 失败: {e}")
+                self.session_service.load(sessions)
+            except (TypeError, ValueError, AttributeError, KeyError, OverflowError):
+                self._storage_errors.add(name)
+                logger.warning("会话数据不完整，已保护原文件。")
+        elif not legacy_ok or "steam_groups.json" in self._storage_errors:
+            self._storage_errors.add(name)
+            has_session_store = True
         # 旧 pending_quit/start_play_times 只允许在首次升级时迁移一次。
         # playing_sessions.json 一旦存在就是唯一数据源，否则旧文件中的 notified=false
         # 会在每次重启时把已结算会话重新复活并重复发送结束卡。
@@ -122,16 +144,15 @@ class PersistenceMixin:
             else {}
         )
 
-    def _load_plain_json(self, filename, default=None):
-        """加载 data 目录下的全局 JSON 文件；缺失/损坏返回 default。"""
-        path = os.path.join(self.data_dir, filename)
-        try:
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-        except Exception as e:
-            logger.warning(f"加载 {filename} 失败: {e}")
-        return {} if default is None else default
+    def _load_plain_json(self, filename, default=None, *, kind=dict):
+        def decode(raw):
+            data = decode_json(raw)
+            if not isinstance(data, kind):
+                raise ValueError
+            return data
+
+        # High-frequency state files guard failed reads, without rehashing all histories per tick.
+        return guarded_load(self, filename, default, decode, default, track=False)
 
     def _save_plain_json(self, filename, data):
         """保存 data 目录下的全局 JSON 文件。"""
@@ -203,18 +224,8 @@ class PersistenceMixin:
             logger.warning(f"保存 session_records 失败: {e}")
 
     def _load_notify_session(self):
-        path = os.path.join(self.data_dir, "notify_sessions.json")
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    self.notify_sessions = json.load(f)
-                logger.info(f"[SteamStatusMonitor] 已加载 notify_sessions: {self.notify_sessions}")
-            except Exception as e:
-                logger.warning(f"加载 notify_sessions 失败: {e}")
-                self.notify_sessions = {}
-        else:
-            self.notify_sessions = {}
-        self._sanitize_notify_sessions()
+        self.notify_sessions = guarded_load(self, "notify_sessions.json", {}, _sessions,
+                                            getattr(self, "notify_sessions", {}))
 
     def _save_notify_session(self):
         if hasattr(self, "notify_sessions"):
@@ -229,11 +240,12 @@ class PersistenceMixin:
 
     def _auto_fill_notify_sessions(self):
         """为WebUI添加的群（有群有ID但无notify_sessions）自动构造通知目标"""
-        if not self._platform_id:
+        manager = getattr(getattr(self, "context", None), "platform_manager", None)
+        if not self._platform_id or len(getattr(manager, "platform_insts", ()) or ()) > 1 or getattr(self, "_storage_errors", None):
             return
         if not hasattr(self, 'notify_sessions'):
             self.notify_sessions = {}
-        filled = 0
+        additions = {}
         group_ids = set(getattr(self, 'group_steam_ids', {}) or {})
         for targets in (getattr(self, 'push_groups', {}) or {}).values():
             group_ids.update(str(gid) for gid in (targets or []))
@@ -243,54 +255,22 @@ class PersistenceMixin:
             current = self.notify_sessions.get(gid)
             if is_sendable_group_session(current):
                 continue
-            self.notify_sessions[gid] = build_group_notify_session(self._platform_id, gid)
-            filled += 1
-        if filled:
-            self._save_notify_session()
-            logger.info(f"[WebUI自动投递] 已为 {filled} 个群补全通知目标")
-
-    def _sanitize_notify_sessions(self):
-        sessions = getattr(self, "notify_sessions", {}) or {}
-        cleaned = {}
-        dropped = []
-        for gid, session in sessions.items():
-            if is_valid_group_id(gid) and is_sendable_group_session(session):
-                cleaned[str(gid)] = session
-            else:
-                dropped.append(gid)
-        self.notify_sessions = cleaned
-        if dropped:
-            logger.warning("已丢弃无效 notify_sessions: %s", dropped)
-            self._save_notify_session()
-
-    def _sanitize_group_steam_ids(self):
-        groups = getattr(self, "group_steam_ids", {}) or {}
-        cleaned = {}
-        dropped = []
-        for gid, steam_ids in groups.items():
-            if is_valid_group_id(gid):
-                cleaned[str(gid)] = steam_ids
-            else:
-                dropped.append(gid)
-        if dropped:
-            self.monitor_state.group_steam_ids = cleaned
-            logger.warning("已丢弃无效监控群: %s", dropped)
-            self._save_group_steam_ids()
+            additions[gid] = build_group_notify_session(self._platform_id, gid)
+        if additions:
+            try:
+                save_monitor_json(self, "notify_sessions.json", {**self.notify_sessions, **additions})
+            except MonitorWriteError as exc:
+                if getattr(self, "_monitor_batch", None) is not None:
+                    raise
+                logger.warning("通知目标未补齐：%s", exc)
+                return
+            self.notify_sessions.update(additions)
+            logger.info("[WebUI自动投递] 已为 %s 个群补全通知目标", len(additions))
 
     def _load_group_steam_ids(self):
-        """从 steam_groups.json 加载所有群的 SteamID 列表"""
         recover_monitor_files(self.data_dir)
-        path = os.path.join(self.data_dir, "steam_groups.json")
-        groups = {}
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    groups = json.load(f)
-                logger.info(f"[SteamStatusMonitor] 已加载 steam_groups.json: {groups}")
-            except Exception as e:
-                logger.warning(f"加载 steam_groups.json 失败: {e}")
-        self.monitor_state.group_steam_ids = groups
-        self._sanitize_group_steam_ids()
+        self.monitor_state.group_steam_ids = guarded_load(
+            self, "steam_groups.json", {}, _groups, self.monitor_state.group_steam_ids)
 
     def _save_group_steam_ids(self):
         save_monitor_json(self, "steam_groups.json", self.monitor_state.group_steam_ids)
@@ -300,16 +280,9 @@ class PersistenceMixin:
         return os.path.join(self.data_dir, "push_groups.json")
 
     def _load_push_groups(self):
-        """加载 SteamID -> 群号列表 的推送映射"""
-        path = self._get_push_groups_path()
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    self.push_groups = json.load(f)
-            except Exception as e:
-                logger.warning(f"加载 push_groups.json 失败: {e}")
-        else:
-            self.push_groups = {}
+        self.push_groups = guarded_load(self, "push_groups.json", {}, _relations, getattr(self, "push_groups", {}))
+        if self.push_groups and self._storage_versions.get("steam_groups.json") is None:
+            self._storage_errors.add("steam_groups.json")
 
     def _save_push_groups(self):
         save_monitor_json(self, "push_groups.json", self.push_groups)
@@ -318,28 +291,11 @@ class PersistenceMixin:
         return os.path.join(self.data_dir, "group_switches.json")
 
     def _load_group_switches(self):
-        """加载各群监控/成就开关。缺省为开启，避免旧数据把群误关。"""
-        path = self._get_group_switches_path()
-        monitor = {}
-        achievement = {}
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    payload = json.load(f) or {}
-                monitor = {
-                    str(gid): bool(enabled)
-                    for gid, enabled in (payload.get("monitor") or {}).items()
-                    if is_valid_group_id(gid)
-                }
-                achievement = {
-                    str(gid): bool(enabled)
-                    for gid, enabled in (payload.get("achievement") or {}).items()
-                    if is_valid_group_id(gid)
-                }
-            except Exception as e:
-                logger.warning(f"加载 group_switches.json 失败: {e}")
-        self.group_monitor_enabled = monitor
-        self.group_achievement_enabled = achievement
+        payload = guarded_load(self, "group_switches.json", {}, _switches, {
+            "monitor": getattr(self, "group_monitor_enabled", {}),
+            "achievement": getattr(self, "group_achievement_enabled", {})})
+        self.group_monitor_enabled = payload.get("monitor", {})
+        self.group_achievement_enabled = payload.get("achievement", {})
 
     def _save_group_switches(self):
         payload = {
@@ -358,28 +314,15 @@ class PersistenceMixin:
 
     def _load_notification_overrides(self):
         """不回写旧数据；损坏或读取失败时禁止后续整表覆盖原文件。"""
-        path = Path(self.data_dir) / NOTIFICATION_OVERRIDES_FILE
-        self._notification_overrides_readonly = False
+        name = NOTIFICATION_OVERRIDES_FILE
+        raw = guarded_load(self, name, {}, _object, getattr(self, "notification_overrides", {}))
         try:
-            if path.is_symlink():
-                raise ValueError("通知配置路径异常。")
-            with path.open(encoding="utf-8") as stream:
-                raw = json.load(stream, object_pairs_hook=_unique_settings)
-            if not isinstance(raw, dict):
-                raise ValueError("通知配置格式异常。")
-        except FileNotFoundError:
-            self.notification_overrides = {}
-        except (OSError, ValueError, RecursionError):
-            self.notification_overrides = getattr(self, "notification_overrides", {})
-            self._notification_overrides_readonly = True
-            logger.warning("通知配置读取失败，保留原有偏好。请检查文件格式及权限后重载。")
-        else:
-            try:
-                self.notification_overrides = normalize_notification_overrides(raw)
-            except ValueError:
-                self.notification_overrides = normalize_notification_overrides(raw, strict=False)
-                self._notification_overrides_readonly = True
-                logger.warning("通知配置存在无效字段，已按上层偏好继承。请修复文件后重载。")
+            self.notification_overrides = normalize_notification_overrides(raw)
+        except ValueError:
+            self.notification_overrides = normalize_notification_overrides(raw, strict=False)
+            self._storage_errors.add(name)
+            logger.warning("通知配置存在无效字段，已按上层偏好继承。请修复文件后重载。")
+        self._notification_overrides_readonly = name in self._storage_errors
 
     def _save_notification_overrides(self):
         if getattr(self, "_notification_overrides_readonly", True):
@@ -390,17 +333,7 @@ class PersistenceMixin:
     # ========== 排行榜功能：游玩时长记录持久化 ==========
 
     def _load_play_records(self):
-        """加载游玩时长记录"""
-        path = os.path.join(self.data_dir, "play_records.json")
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    self.play_records = json.load(f)
-            except Exception as e:
-                logger.warning(f"加载 play_records.json 失败: {e}")
-                self.play_records = {}
-        else:
-            self.play_records = {}
+        self.play_records = self._load_plain_json("play_records.json", getattr(self, "play_records", {}))
 
     def _save_play_records(self):
         """保存游玩时长记录，并自动清理超过30天的旧记录"""
@@ -412,27 +345,12 @@ class PersistenceMixin:
             if date_str >= cutoff_date:
                 cleaned[date_str] = data
         self.play_records = cleaned
-        path = os.path.join(self.data_dir, "play_records.json")
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self.play_records, f, ensure_ascii=False)
-        except Exception as e:
-            logger.warning(f"保存 play_records.json 失败: {e}")
+        self._save_plain_json("play_records.json", self.play_records)
 
     # ========== Session 游玩记录（甘特图/热力图数据源）==========
 
     def _load_session_records(self):
-        """加载 session 级别的游玩记录"""
-        path = os.path.join(self.data_dir, "session_records.json")
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    self.session_records = json.load(f)
-            except Exception as e:
-                logger.warning(f"加载 session_records.json 失败: {e}")
-                self.session_records = {}
-        else:
-            self.session_records = {}
+        self.session_records = self._load_plain_json("session_records.json", getattr(self, "session_records", {}))
 
     def _save_session_records(self):
         """保存 session 记录，自动清理超过90天的旧数据"""
@@ -443,12 +361,7 @@ class PersistenceMixin:
         for sid, sessions in self.session_records.items():
             cleaned[sid] = [s for s in sessions if s.get("date", "") >= cutoff_date]
         self.session_records = cleaned
-        path = os.path.join(self.data_dir, "session_records.json")
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self.session_records, f, ensure_ascii=False)
-        except Exception as e:
-            logger.warning(f"保存 session_records.json 失败: {e}")
+        self._save_plain_json("session_records.json", self.session_records)
 
     def _record_session(self, sid, gameid, game_name, start_time, end_time, duration_min, group_id):
         """记录单次游玩 session（在游戏退出确认后调用）。"""
@@ -490,17 +403,7 @@ class PersistenceMixin:
     # ========== QQ-SteamID 绑定系统 ==========
 
     def _load_bind_data(self):
-        """加载QQ-SteamID绑定数据"""
-        path = os.path.join(self.data_dir, "bind_data.json")
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    self._bind_data = json.load(f)
-            except Exception as e:
-                logger.warning(f"加载 bind_data.json 失败: {e}")
-                self._bind_data = {}
-        else:
-            self._bind_data = {}
+        self._bind_data = guarded_load(self, "bind_data.json", {}, _object, getattr(self, "_bind_data", {}))
 
     def _save_bind_data(self):
         save_monitor_json(self, "bind_data.json", self._bind_data)
@@ -517,36 +420,10 @@ class PersistenceMixin:
         return steam_name or str(sid)
 
     def _load_rank_push_groups(self):
-        """加载开启了每日排行榜推送的群列表及 rank_push_all 标志"""
-        self._last_rank_push_date = None
-        path = os.path.join(self.data_dir, "rank_push_groups.json")
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    raw = json.load(f)
-                if isinstance(raw, dict):
-                    self._last_rank_push_date = raw.get("last_date")
-                    self.rank_push_groups = raw.get("groups", [])
-                    self.rank_push_all = raw.get("all", False) is True
-                elif isinstance(raw, list):
-                    # 兼容旧格式（纯列表）
-                    self.rank_push_groups = raw
-                    self.rank_push_all = False
-                else:
-                    self.rank_push_groups = []
-                    self.rank_push_all = False
-                if not isinstance(self.rank_push_groups, list):
-                    raise ValueError("订阅列表格式异常")
-                self.rank_push_groups = list(dict.fromkeys(
-                    str(gid).strip() for gid in self.rank_push_groups if is_valid_group_id(gid)
-                ))
-            except Exception as e:
-                logger.warning(f"加载 rank_push_groups.json 失败: {e}")
-                self.rank_push_groups = []
-                self.rank_push_all = False
-        else:
-            self.rank_push_groups = []
-            self.rank_push_all = False
+        previous = (getattr(self, "rank_push_groups", []), getattr(self, "rank_push_all", False),
+                    getattr(self, "_last_rank_push_date", None))
+        self.rank_push_groups, self.rank_push_all, self._last_rank_push_date = guarded_load(
+            self, "rank_push_groups.json", ([], False, None), _rank, previous)
 
     def _save_rank_push_groups(self):
         """保存开启了每日排行榜推送的群列表及 rank_push_all 标志"""
