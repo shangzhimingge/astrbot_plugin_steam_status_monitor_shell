@@ -153,7 +153,7 @@ function mockBridge(x, y, scenario) {
       }
       if (key === "groups/names") return structuredClone({joined_groups, available_count: 1, platform_count: 1});
       if (key === "bindings") return structuredClone({bindings});
-      if (key === "settings" || key === "push/settings") return structuredClone(settings);
+      if (key === "settings" || key === "settings/mapping" || key === "push/settings") return structuredClone(settings);
       if (!key.startsWith("players/avatar/") && !["dashboard/stats", "dashboard/rank-image", "gantt/data"].includes(key))
         f.unexpected.push(key);
       return {};
@@ -1101,5 +1101,63 @@ if (require.main === module) test("eight page navigation, request ownership, dra
   assert.equal(await ev("new Set(SO).size"),51);
   assert.equal(await ev("document.querySelectorAll('[data-parts=smart_poll_intervals]').length"),6);
   assert.equal(await ev("document.querySelectorAll('[data-parts=notify_quiet_hours]').length"),2);
+  assert.deepEqual(errors,[]);
+});
+
+if (require.main === module) test("group controls and write-only settings on mobile", async t => {
+  const {call,ev,wait,errors,get,ready,count,fits,click,input,nav,yes,no,last} = await browserControls(t);
+  const defaults = Object.fromEntries(Object.entries(require("../../_conf_schema.json"))
+    .map(([key,spec]) => [key,spec.default]));
+  function install(defaults){
+    const read=bridge.apiGet;
+    const aliases={}, enabled={A:true};
+    bridge.apiGet=async(key,params)=>{
+      const result=await read(key,params);
+      if(key==="groups")result.graph_revision="a".repeat(64);
+      if(key==="groups/names")Object.assign(result,structuredClone({
+        group_names:aliases,group_aliases:aliases,group_enabled:enabled
+      }));
+      if(key==="settings")return {...defaults,image_render_style:"glass",enable_presence_image:true,write_only_fields:["proxy_url","steam_api_key"],
+        configured_fields:["proxy_url"],proxy_url:undefined};
+      return result;
+    };
+    bridge.apiPost=async(key,data)=>{
+      fixture.posts.push(structuredClone({key,data}));
+      if(key==="groups/preferences"){
+        if("alias" in data)aliases[data.group_id]=data.alias;
+        else enabled[data.group_id]=data.enabled;
+      }
+      return {ok:true};
+    };
+  }
+  await ev(`(${install})(${JSON.stringify(defaults)})`);
+  await call("Emulation.setDeviceMetricsOverride",{width:375,height:812,deviceScaleFactor:1,mobile:true});
+  await nav("groups");
+  await ready("#joined-groups input");
+  await ev("selG('A')");
+  await ready("#group-alias");
+  await fits("#group-switch","#group-alias");
+  await click("#group-alias");
+  await input("#page-dialog-input","常用群");
+  await yes();
+  await wait("!groupCommit.busy && document.body.textContent.includes('常用群')");
+  assert.deepEqual(await last(1,"groups/preferences"),{group_id:"A",graph_revision:"a".repeat(64),previous:"",alias:"常用群"});
+  await click("#group-switch");
+  await no();
+  await count(1);
+  await click("#group-switch");
+  await yes();
+  await wait("!groupCommit.busy && document.querySelector('#group-switch')?.textContent==='恢复监控'");
+  assert.equal((await last(2,"groups/preferences")).enabled,false);
+  await nav("settings");
+  await ready("#cfg-proxy_url");
+  assert.equal(await get("#cfg-proxy_url","type"),"password");
+  assert.equal(await get("#cfg-proxy_url","value"),"");
+  assert.equal(await get("#cfg-image_render_style","value"),"glass");
+  assert.equal(await get("#cfg-enable_presence_image","checked"),true);
+  await ev(`document.querySelector('[data-clear="proxy_url"]').click();void saveSet()`);
+  await yes();
+  await wait("fixture.posts.length===3");
+  assert.deepEqual(await last(3,"settings/update"),{clear_fields:["proxy_url"]});
   assert.deepEqual(errors,[]);
 });

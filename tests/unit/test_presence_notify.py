@@ -13,7 +13,8 @@ from src.application.services.notification_queue import (
 )
 from src.domain.monitoring.presence import presence_transition
 from src.presentation.formatters.status import format_play_duration
-from src.shared.utils.notify_session import bound_group_platform
+from src.plugin.web_fields import presence_options
+from src.shared.utils.notify_session import delivery_block_reason, send_group_message
 from src.shared.utils.quiet_hours import in_quiet_hours
 from tests.unit.test_status_change_quit import FakePlugin
 
@@ -71,7 +72,9 @@ def _load_notification_methods(names):
         "Plain": _Plain,
         "Image": _Image,
         "MessageChain": _MessageChain,
-        "bound_group_platform": bound_group_platform,
+        "delivery_block_reason": delivery_block_reason,
+        "send_group_message": send_group_message,
+        "presence_options": presence_options,
         "format_play_duration": format_play_duration,
         "in_quiet_hours": in_quiet_hours,
         "enqueue_notifications": enqueue_notifications,

@@ -8,7 +8,7 @@ from .monitor_write import (
     NOTIFICATION_OVERRIDES_FILE, MonitorWriteError, decode_json, guarded_load, recover_monitor_files, save_monitor_json,
 )
 from ...shared.utils.notify_session import (
-    bound_group_platform, build_group_notify_session,
+    bound_group_platform, build_group_notify_session, notification_adapter,
     is_sendable_group_session,
     is_valid_group_id,
 )
@@ -21,6 +21,29 @@ def _object(raw):
     if not isinstance(result, dict):
         raise ValueError
     return result
+
+
+def _aliases(raw):
+    data = _object(raw)
+    if not all(is_valid_group_id(gid) and isinstance(name, str) and name.isprintable()
+               and 0 < len(name) <= 48 for gid, name in data.items()):
+        raise ValueError
+    return data
+
+
+def set_group_alias(plugin, gid, alias):
+    if not is_valid_group_id(gid) or not isinstance(alias, str):
+        raise ValueError
+    alias = alias.strip()
+    if len(alias) > 48 or not alias.isprintable():
+        raise ValueError
+    updated = dict(getattr(plugin, "group_aliases", {}))
+    if alias:
+        updated[gid] = alias
+    else:
+        updated.pop(gid, None)
+    save_monitor_json(plugin, "group_aliases.json", updated)
+    plugin.group_aliases = updated
 
 
 def _groups(raw):
@@ -285,7 +308,8 @@ class PersistenceMixin:
             current = self.notify_sessions.get(gid)
             if is_sendable_group_session(current):
                 continue
-            additions[gid] = build_group_notify_session(self._platform_id, gid)
+            adapter = notification_adapter(getattr(self, "context", None), self._platform_id)
+            additions[gid] = build_group_notify_session(self._platform_id, gid, adapter=adapter)
         if additions:
             try:
                 save_monitor_json(self, "notify_sessions.json", {**self.notify_sessions, **additions})
@@ -321,6 +345,9 @@ class PersistenceMixin:
         return os.path.join(self.data_dir, "group_switches.json")
 
     def _load_group_switches(self):
+        # Local labels, independent of routing and portable monitor backups.
+        self.group_aliases = guarded_load(self, "group_aliases.json", {}, _aliases,
+                                          getattr(self, "group_aliases", {}))
         payload = guarded_load(self, "group_switches.json", {}, _switches, {
             "monitor": getattr(self, "group_monitor_enabled", {}),
             "achievement": getattr(self, "group_achievement_enabled", {})})

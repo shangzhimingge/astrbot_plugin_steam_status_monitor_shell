@@ -5,7 +5,7 @@ from datetime import datetime
 
 from ...domain.monitoring.notification_policy import resolve_notification_policy
 from ...shared.logging import logger
-from ...shared.utils.notify_session import extract_group_session_id
+from ...shared.utils.notify_session import session_group
 
 
 TTL_SECONDS = 1800
@@ -16,7 +16,7 @@ QUEUE_KINDS = frozenset(("start", "end", "online", "offline"))
 
 def _policy(plugin, target, sid, kind):
     return resolve_notification_policy(
-        getattr(plugin, "config", None), recipient_group_id=extract_group_session_id(target),
+        getattr(plugin, "config", None), recipient_group_id=session_group(plugin, target),
         sid=sid, kind=kind, overrides=getattr(plugin, "notification_overrides", None),
     )
 

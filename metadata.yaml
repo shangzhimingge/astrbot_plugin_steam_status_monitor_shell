@@ -1,6 +1,6 @@
 name: steam_status_monitor_V3
 display_name: Steam 状态监控
-desc: 监控 Steam 玩家上下线和游戏状态，推送成就、新入库通知及每日排行榜。支持 Shell 迁移、多 Key 轮询诊断，在 WebUI 批量管理主群与分发群、预览修复、备份恢复监控关系及迁移通知偏好，按玩家诊断轮询。
+desc: 监控 Steam 玩家上下线和游戏状态，推送成就、新入库通知及每日排行榜。支持 Shell 迁移、多 Key 轮询诊断，在 WebUI 设置群备注和监控开关、批量管理主群与分发群、预览修复、备份恢复监控关系及迁移通知偏好，按玩家诊断轮询。
 author: Maoer
 repo: https://github.com/Maoer233/astrbot_plugin_steam_status_monitor
 version: 4.14.0

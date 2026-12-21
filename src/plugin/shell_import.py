@@ -6,7 +6,7 @@ from pathlib import Path
 from ..infrastructure.persistence.monitor_write import _atomic_write, decode_json, monitor_batch, save_monitor_json
 from ..shared.logging import logger
 from ..shared.utils.notify_session import (
-    bound_group_platform, extract_group_session_id, is_sendable_group_session, is_valid_group_id,
+    bound_group_platform, parse_group_target, is_valid_group_id,
 )
 
 
@@ -16,11 +16,10 @@ def keys(raw):
                               for k in item.replace("，", ",").split(",") if k.strip()))
 
 
-def mapping(row):
+def mapping(row, plugin=None):
     sid, _, target = str(row).partition("|")
-    sid, target = sid.strip(), target.strip()
-    session = target if is_sendable_group_session(target) else ""
-    gid = extract_group_session_id(session) if session else target
+    sid = sid.strip()
+    gid, session = parse_group_target(plugin, target)
     if not re.fullmatch("[0-9]{17}", sid) or not is_valid_group_id(gid):
         raise ValueError("需要 SteamID64|群号 或 SteamID64|平台:GroupMessage:会话ID")
     return sid, gid, session
@@ -39,7 +38,7 @@ def read(path):
     return value
 
 
-def _sources(dest, configured, current):
+def _sources(dest, configured, current, plugin=None):
     old = dest.parent / "steam_status_monitor"
     sessions = {} if (dest / ".shell_data_done").exists() else read(old / "notify_sessions.json")
     bindings = dict(current)
@@ -54,7 +53,7 @@ def _sources(dest, configured, current):
         include(gid, session)
     for row in configured:
         try:
-            _, gid, session = mapping(row)
+            _, gid, session = mapping(row, plugin)
         except ValueError:
             continue
         if session:
@@ -184,7 +183,7 @@ def import_rows(plugin, legacy=(), *, startup=False):
     imported = set(snapshot.get("legacy_rows", []))
     hydrate = set(snapshot.get("pending_sessions", []))
     for row in hydrate:
-        mapping(row)
+        mapping(row, plugin)
     configured = plugin.config.get("steam_group_mapping") or []
 
     # Only configured rows can be reset by removing them from the settings.
@@ -194,7 +193,7 @@ def import_rows(plugin, legacy=(), *, startup=False):
     legacy_rows = set(legacy)
     pending = dict.fromkeys(row for row in legacy if row not in legacy_done)
     pending.update(dict.fromkeys(row for row in configured if row not in done))
-    sessions, blocked = _sources(dest, configured, plugin.notify_sessions)
+    sessions, blocked = _sources(dest, configured, plugin.notify_sessions, plugin)
     for gid in blocked:
         logger.warning("[Shell] 群 %s 平台绑定不一致，暂停该群导入，请核对来源和目标后重载", gid)
     progress = snapshot
@@ -211,7 +210,7 @@ def import_rows(plugin, legacy=(), *, startup=False):
                 options["primary_index"] = MonitorGroups(plugin).primary
             for row in pending:
                 try:
-                    sid, gid, session = mapping(row)
+                    sid, gid, session = mapping(row, plugin)
                 except ValueError as exc:
                     logger.warning(f"[Shell] 跳过无效映射：{exc}")
                     continue
@@ -243,7 +242,7 @@ def import_rows(plugin, legacy=(), *, startup=False):
             (dest / ".shell_data_done").touch()
     if startup:
         plugin._shell_progress = progress
-        plugin._shell_pending = {mapping(row)[:2] for row in hydrate}
+        plugin._shell_pending = {mapping(row, plugin)[:2] for row in hydrate}
     complete = legacy_complete and done.issuperset(configured)
     if startup:
         plugin._shell_legacy_incomplete = not legacy_complete

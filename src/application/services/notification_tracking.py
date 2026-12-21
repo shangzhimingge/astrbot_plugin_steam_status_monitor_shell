@@ -9,9 +9,10 @@ from astrbot.api.message_components import Plain, Image
 from .notification_queue import (
     QUEUE_KINDS, TTL_SECONDS, enqueue_notifications, target_allows, trim_notifications,
 )
+from ...plugin.web_fields import presence_options, renderer_options
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
-from ...shared.utils.notify_session import bound_group_platform
+from ...shared.utils.notify_session import delivery_block_reason, send_group_message
 from ...shared.utils.quiet_hours import in_quiet_hours
 from ...presentation.formatters.status import format_play_duration
 from ...presentation.renderers.game_start import render_game_start
@@ -51,16 +52,24 @@ class NotificationTrackingMixin:
         for target in (group_id, *routes):
             gid = str(target)
             session = lookup(bindings, gid)
-            if session and enabled.get(gid, True) and bound_group_platform(session, gid):
+            if session and enabled.get(gid, True) and not delivery_block_reason(self, session, gid):
                 result[session] = None
         return list(result)
 
     async def _render_notification_image(self, noti):
         try:
             if noti["type"] in ("online", "offline"):
-                # 上线/下线为纯文本推送，不渲染图片
-                return None
-            if noti["type"] == "owned_batch":
+                if not presence_options(getattr(self, "config", {}))[1]:
+                    return None
+                from ...presentation.renderers.presence import render_presence
+                img_bytes = await render_presence(
+                    self.data_dir, noti["sid"], noti.get("name") or noti["sid"],
+                    noti.get("avatar_url"), noti["type"], online_minutes=noti.get("online_minutes"),
+                    event_time=noti.get("event_time"), proxy=getattr(self, "proxy", None),
+                    version=getattr(self, "_plugin_version", None),
+                    font_path=resolve_font_path("NotoSansHans-Regular.otf"),
+                )
+            elif noti["type"] == "owned_batch":
                 # 简洁模式：本轮新增合并成清单图；不取卡片详情，封面命中缓存即零网络
                 img_bytes = await render_owned_games_batch(
                     self.data_dir, noti["sid"], noti["name"], noti.get("avatar_url"),
@@ -76,6 +85,7 @@ class NotificationTrackingMixin:
                     steam_api_base=self.STEAM_API_BASE, proxy=self.proxy,
                     version=self._plugin_version,
                     cover_concurrency=self._compact_cover_concurrency(),
+                    **renderer_options(self),
                 )
             elif noti["type"] == "owned":
                 if not noti.get("render", True):
@@ -90,6 +100,7 @@ class NotificationTrackingMixin:
                     sgdb_api_base=self.SGDB_API_BASE, steam_store_base=self.STEAM_STORE_BASE,
                     steam_api_base=self.STEAM_API_BASE, proxy=self.proxy,
                     version=self._plugin_version,
+                    **renderer_options(self),
                 )
             elif noti["type"] == "start":
                 status = noti.get("status", {})
@@ -105,6 +116,7 @@ class NotificationTrackingMixin:
                     online_count=await self.get_game_online_count(noti["gameid"]),
                     appid=noti.get("gameid"), proxy=self.proxy,
                     version=self._plugin_version, sgdb_api_base=self.SGDB_API_BASE,
+                    **renderer_options(self),
                 )
             else:
                 end_time_str = datetime.fromtimestamp(noti["quit_time"]).strftime("%Y-%m-%d %H:%M")
@@ -119,6 +131,7 @@ class NotificationTrackingMixin:
                     sgdb_game_name=en_game_name, appid=noti.get("gameid"),
                     proxy=self.proxy, api_key=self.API_KEY,
                     sgdb_api_base=self.SGDB_API_BASE, steam_store_base=self.STEAM_STORE_BASE,
+                    **renderer_options(self),
                 )
             with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
                 tmp.write(img_bytes)
@@ -284,7 +297,11 @@ class NotificationTrackingMixin:
                     line = f"🌑【{notification['name']}】已离线{suffix}\n"
                 else:
                     line = f"👋 {notification['name']} 不玩 {notification['game']}，游玩时间 {notification['duration_str']}\n"
-                if self.config.get("notify_send_text", True):
+                text_enabled, image_enabled = (
+                    presence_options(self.config) if notification["type"] in ("online", "offline")
+                    else (self.config.get("notify_send_text", True), send_image)
+                )
+                if text_enabled:
                     msg_chain.append(Plain(line))
                 img_path = images.get(id(notification))
                 if img_path:
@@ -292,8 +309,7 @@ class NotificationTrackingMixin:
                 if len(msg_chain) > before:
                     included.append(notification)
                 elif (
-                    send_image
-                    and notification["type"] not in ("online", "offline")
+                    image_enabled
                     and not self._is_intentionally_unrendered(notification)
                 ):
                     retry.append(notification)
@@ -302,7 +318,7 @@ class NotificationTrackingMixin:
             if not msg_chain:
                 return retry
             try:
-                result = await self.context.send_message(session, MessageChain(msg_chain))
+                result = await send_group_message(self, session, MessageChain(msg_chain))
                 if result is False:
                     for notification in included:
                         self._finish_notification(notification, session, success=False)

@@ -9,7 +9,7 @@ from astrbot.api.message_components import Image, Plain
 from ...domain.monitoring.notification_policy import resolve_notification_policy
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
-from ...shared.utils.notify_session import extract_group_session_id
+from ...shared.utils.notify_session import send_group_message, session_group
 from ...shared.utils.quiet_hours import in_quiet_hours
 from ...infrastructure.persistence.achievement_blacklist_store import (
     REASON_FETCH_FAILED,
@@ -113,7 +113,7 @@ class AchievementTrackingMixin:
         allowed = []
         for session in sessions:
             policy = resolve_notification_policy(
-                self.config, recipient_group_id=extract_group_session_id(session),
+                self.config, recipient_group_id=session_group(self, session),
                 sid=steamid, kind="achievement",
                 overrides=getattr(self, "notification_overrides", None),
                 group_achievement_enabled=getattr(self, "group_achievement_enabled", None),
@@ -172,8 +172,7 @@ class AchievementTrackingMixin:
 
         async def send_one(session, parts):
             try:
-                result = await self.context.send_message(session, MessageChain(parts))
-                return result is not False
+                return await send_group_message(self, session, MessageChain(parts))
             except Exception:
                 logger.error("发送成就通知失败")
                 return False

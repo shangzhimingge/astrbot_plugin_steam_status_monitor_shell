@@ -1,12 +1,13 @@
 import json
 import subprocess
 import sys
+from urllib.parse import urlsplit
 
 from ..domain.monitoring.polling import DEFAULT_POLL_INTERVALS
 from ..infrastructure.clients.itad import ITADClient
 from ..infrastructure.clients.status_keys import sync_status_keys
 from ..shared.logging import logger, register_sensitive_values
-from ..shared.network import configure_tls
+from ..shared.network import apply_tls, configure_tls, prepare_tls
 from ..shared.paths import CONFIG_PATH, PROJECT_ROOT
 
 
@@ -37,9 +38,11 @@ class ConfigSaveError(Exception):
     """A rejected save must not publish a new schedule to the poller."""
 
 
-def save_settings_patch(plugin, updates):
+def save_settings_patch(plugin, updates, *, require_save=False):
     """Commit validated settings once, then publish the saved time pair."""
     config = plugin.config
+    if require_save and not callable(getattr(config, "save_config", None)):
+        raise ConfigSaveError("当前配置不支持持久化，请检查宿主配置")
     before = dict(config)
     try:
         config.update(updates)
@@ -124,8 +127,8 @@ def sync_keys(plugin):
     sync_status_keys(plugin, pool)
     plugin.API_KEY = pool[0] if pool else ""
     plugin.SGDB_API_KEY = config.get("sgdb_api_key", "")
-    register_sensitive_values(*pool, plugin.SGDB_API_KEY, config.get("itad_api_key", ""),
-                              config.get("qq_official_secret", ""))
+    from .web_fields import WRITE_ONLY, QQ_PRIVATE
+    register_sensitive_values(*pool, *(config.get(k) for k in WRITE_ONLY | QQ_PRIVATE))
 
 
 def _runtime_value(plugin, key):
@@ -227,10 +230,22 @@ WEB_INT_RANGES = {
 
 def validated_patch(data, *, legacy=False):
     skip_keys = {"steam_api_key", "sgdb_api_key", "itad_api_key", "qq_official_secret"}
-    for field in ("steam_api_base", "steam_store_base", "sgdb_api_base"):
-        base = str(data.get(field) or "").strip()
-        if base and not base.startswith(("http://", "https://")):
-            raise ValueError(f"{field} 必须以 http:// 或 https:// 开头")
+    for field in ("steam_api_base", "steam_store_base", "sgdb_api_base", "itad_api_base", "proxy_url"):
+        url = data.get(field)
+        if not isinstance(url, str) or not url.strip():
+            continue
+        try:
+            parts = urlsplit(url.strip())
+            proxy = field == "proxy_url"
+            schemes = ("http", "https", "socks5", "socks5h") if proxy else ("http", "https")
+            if (parts.scheme not in schemes or not parts.hostname or parts.port == 0
+                    or parts.query or parts.fragment or chr(92) in url
+                    or any(c.isspace() or ord(c) < 32 for c in url.strip())
+                    or (proxy and parts.path not in ("", "/"))
+                    or (not proxy and parts.username is not None)):
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"{field} 地址无效，请检查协议、主机和端口") from None
     # 校验完整补丁后再保存，任何字段错误都不应污染其他配置。
     validated = rank_push_patch(data)
     for key, value in data.items():
@@ -308,19 +323,16 @@ def check_capacity(p, updates):
         raise ValueError("群容量小于现有主群人数，请先移出或转移超额玩家。")
 
 
-def publish_patch(p, updates):
+def publish_patch(p, updates, *, require_save=False):
     check_capacity(p, updates)
     if "ssl_ca_file" in updates:
         try:
-            configure_tls(updates["ssl_ca_file"])
+            prepared_tls = prepare_tls(updates["ssl_ca_file"])
         except (OSError, ValueError) as exc:
-            raise ValueError(str(exc)) from exc
-    try:
-        save_settings_patch(p, updates)
-    except ConfigSaveError:
-        if "ssl_ca_file" in updates:
-            configure_tls(p.config.get("ssl_ca_file"))
-        raise
+            raise ValueError("CA 证书无效或不可读，请检查 PEM 文件及权限") from exc
+    save_settings_patch(p, updates, require_save=require_save)
+    if "ssl_ca_file" in updates:
+        apply_tls(prepared_tls)
     if "daily_monitor_backups" in updates:
         if getattr(p, "_backup_status", {}).get("keep") != updates["daily_monitor_backups"]:
             p._backup_status = {"state": "waiting" if updates["daily_monitor_backups"] else "disabled"}
@@ -394,6 +406,7 @@ def apply_hot_update(plugin, key, value):
         publish_patch(plugin, validated_patch({key: value}, legacy=True))
     except (ConfigSaveError, ValueError) as exc:
         return False, str(exc)
-    if key.endswith(("_key", "_secret")):
+    from .web_fields import READABLE
+    if key not in READABLE:
         return True, f"已更新 {key}"
     return True, f"已设置 {key} = {value}"

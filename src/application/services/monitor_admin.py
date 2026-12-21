@@ -9,7 +9,7 @@ from ...domain.ranking.push_scopes import build_rank_push_scopes
 from ...infrastructure.persistence.monitor_write import monitor_mutation
 from ...shared.logging import logger
 from ...shared.utils.notify_session import (
-    BINDING_CONFLICT, accepts_binding, bound_group_platform, extract_group_session_id, is_sendable_group_session, is_valid_group_id,
+    BINDING_CONFLICT, accepts_binding, bound_group_platform, is_sendable_group_session, is_valid_group_id,
 )
 from .monitor_groups import MonitorGroups
 
@@ -475,7 +475,7 @@ class MonitorAdminService:
         if keep_old:
             for gid in set(changes.values()):
                 session = sessions.get(gid)
-                if not is_sendable_group_session(session) or extract_group_session_id(session) != gid:
+                if not bound_group_platform(session, gid):
                     raise ValueError(f"群 {gid} 缺少有效推送会话，请先在群内执行 /steam on")
         if target_session and not sessions.get(target):
             self._remember_notify_session(target, target_session)
@@ -717,8 +717,7 @@ class MonitorAdminService:
                 if not eligible - current:
                     continue
                 session = sessions.get(gid)
-                if (not is_sendable_group_session(session)
-                        or extract_group_session_id(session) != gid
+                if (not bound_group_platform(session, gid)
                         or not accepts_binding(plugin, gid, session)):
                     raise ValueError(f"群 {gid} 未加入或会话冲突，请刷新群列表")
                 additions.extend((gid, sid) for sid in eligible - current)

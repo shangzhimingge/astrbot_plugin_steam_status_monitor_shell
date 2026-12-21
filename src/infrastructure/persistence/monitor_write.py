@@ -24,7 +24,7 @@ NOTIFICATION_OVERRIDES_FILE = "notification_overrides.json"
 _FILES = {
     NOTIFICATION_OVERRIDES_FILE, "rank_push_groups.json",
     "steam_groups.json", "push_groups.json", "notify_sessions.json",
-    "group_switches.json", "bind_data.json", "playing_sessions.json",
+    "group_switches.json", "group_aliases.json", "bind_data.json", "playing_sessions.json",
     "play_records.json", "session_records.json",
     "presence_online_since.json", "presence_pending_offline.json", ".shell_mapping.json",
 }

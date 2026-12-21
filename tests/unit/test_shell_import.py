@@ -162,15 +162,16 @@ async def test_advanced_mapping_patch_readback_and_incremental_removal(tmp_path)
     write(tmp_path / "target.json", {"retry_times": 6, "steam_group_mapping": [old]})
     p = Plugin(tmp_path)
     api = WebAdminAPI(p)
-    assert json.loads((await api._api_settings_get(request({}))).body)["steam_group_mapping"] == [old]
+    assert json.loads((await api._api_settings_mapping(SimpleNamespace(username="admin"))).body)["steam_group_mapping"] == [old]
     with patch.object(p.monitor_admin, "add_player", wraps=p.monitor_admin.add_player) as add:
         result = await api._api_settings_update(request({"steam_group_mapping": [old, added]}))
         assert json.loads(result.body)["ok"]
         add.assert_called_once_with("456", OTHER)
     result = await api._api_settings_update(request({"steam_group_mapping": []}))
     assert json.loads(result.body)["ok"]
-    settings = json.loads((await api._api_settings_get(request({}))).body)
-    assert settings["steam_group_mapping"] == [] and settings["retry_times"] == 6
+    settings = json.loads((await api._api_settings_mapping(SimpleNamespace(username="admin"))).body)
+    assert settings["steam_group_mapping"] == []
+    assert json.loads((await api._api_settings_get(request({}))).body)["retry_times"] == 6
     restored = Plugin(tmp_path)
     assert restored.config["steam_group_mapping"] == []
     assert restored.group_steam_ids == {"123": [SID], "456": [OTHER]}
@@ -186,7 +187,7 @@ async def test_advanced_mapping_save_failure_preserves_config_and_relations(tmp_
     with patch.object(p.config, "save_config", side_effect=OSError()):
         result = await api._api_settings_update(request({"steam_group_mapping": [f"{OTHER}|456"]}))
     assert result.status_code == 500
-    current = json.loads((await api._api_settings_get(request({}))).body)
+    current = json.loads((await api._api_settings_mapping(SimpleNamespace(username="admin"))).body)
     assert current["steam_group_mapping"] == [old]
     restored = Plugin(tmp_path)
     assert restored.config["steam_group_mapping"] == [old]

@@ -483,8 +483,11 @@ class SessionService:
                     # 前一个目标发送期间可能进入静默或关闭播报，已筛掉的目标不补发。
                     if not target_allows(plugin, session_key, event, datetime.now()):
                         continue
-                    await plugin.context.send_message(
-                        session_key,
+                    if session_key not in plugin._get_notify_sessions(session.group_id, session.sid):
+                        continue
+                    from ...shared.utils.notify_session import send_group_message
+                    await send_group_message(
+                        plugin, session_key,
                         MessageChain([Plain(f"📡 网络波动：{name} 在游玩 {game_name} 时重启游戏/网络波动了")]),
                     )
                 except Exception:
