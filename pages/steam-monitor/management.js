@@ -85,92 +85,127 @@ function bindMaintenance({byId,panel,queueBatch,renderDraft,playerLabel,groupLab
 }
 
 async function renderPush(){
-  const d=await API.get("/api/push/settings");const c=document.getElementById("content");
-  c.innerHTML=`<h2 class="page-title">每日推送设置</h2>
+  const visit=viewVersion;
+  const d=await API.get("/api/push/settings");
+  if(visit!==viewVersion)return;
+  const c=document.getElementById("content");
+  c.innerHTML=`<h2 class="page-title">每日排行榜</h2>
+    <p class="form-help mb-12">按服务器时间每天发送一次。时间、范围和订阅统一保存。实时上下线通知请到插件设置或群聊管理调整。</p>
     <div class="card mb-20">
       <div class="card-title">排行榜推送时间</div>
-      <div class="flex gap-8" style="align-items:center">
+      <div class="flex gap-8 push-time" style="align-items:center">
         <input id="push-hour" aria-label="排行榜推送小时" class="form-input" type="number" min="0" max="23" step="1" value="${escapeAttr(d.rank_push_hour)}" style="width:80px"><span>时</span>
         <input id="push-min" aria-label="排行榜推送分钟" class="form-input" type="number" min="0" max="59" step="1" value="${escapeAttr(d.rank_push_minute)}" style="width:80px"><span>分</span>
-        <button class="btn btn-primary" onclick="updPush()">保存</button>
+        <span>服务器本地时间</span>
       </div>
     </div>
-    <div class="card mb-20"><div class="card-title">榜单内容范围</div><select id="push-rank-scope" class="form-input" onchange="setRankScope(this.value)" style="max-width:360px"><option value="group" ${d.rank_push_all?"":"selected"}>每个群独立统计本群玩家</option><option value="global" ${d.rank_push_all?"selected":""}>所有目标群共享全局榜单</option></select><p class="permission-help" style="margin-top:8px">默认使用分群榜单；只有显式选择全局模式时，目标群才会收到同一张总榜。</p></div>
+    <div class="card mb-20"><div class="card-title">榜单内容范围</div><select id="push-rank-scope" class="form-input" style="max-width:360px"><option value="group" ${d.rank_push_all?"":"selected"}>每个群独立统计本群玩家</option><option value="global" ${d.rank_push_all?"selected":""}>所有目标群共享全局榜单</option></select><p class="permission-help" style="margin-top:8px">默认使用分群榜单；只有显式选择全局模式时，目标群才会收到同一张总榜。</p></div>
     <div class="card"><div class="card-title">接收每日榜单的群聊</div><div class="relation-tools">
       <input class="form-input" id="push-search" placeholder="搜索群名或群号" aria-label="搜索订阅群">
+      <select class="form-input" id="push-filter" aria-label="按订阅状态筛选"><option value="">全部群聊</option><option value="on">已订阅</option><option value="off">未订阅</option><option value="stale">待核对</option></select>
       <button class="btn btn-sm" id="push-enable">订阅匹配群</button>
       <button class="btn btn-sm" id="push-disable">取消匹配群订阅</button>
-    </div>${listPager("push")}<div id="push-group-list"></div></div>`;
+    </div>${listPager("push")}<p id="push-count" class="form-help"></p><div id="push-group-list"></div></div>
+    <div class="save-strip"><span role="status" id="push-status"></span><button class="btn btn-primary" onclick="updPush()">保存排行榜设置</button></div>`;
   const allG=d.all_groups||[],pushG=new Set(d.rank_push_groups||[]),stale=new Set(d.orphan_groups||[]);
   const subscriptions=document.getElementById("push-group-list"),search=document.getElementById("push-search");
-  let names={},matched=[],saving=false;
+  let names={},matched=[];
+  const filter=document.getElementById("push-filter");
+  const status=document.getElementById("push-status");
+  const hour=document.getElementById("push-hour"),minute=document.getElementById("push-min");
   const scopeField=document.getElementById("push-rank-scope");
+  scopeField.value=d.rank_push_all?"global":"group";
+  const original=new Set(pushG);
+  const changes=()=>({
+    add:[...pushG].filter(id=>!original.has(id)),
+    remove:[...original].filter(id=>!pushG.has(id)),
+    scope:(scopeField.value==="global")!==!!d.rank_push_all
+  });
+  function summary(){
+    const {add,remove,scope}=changes();
+    const time=hour.valueAsNumber!==d.rank_push_hour||minute.valueAsNumber!==d.rank_push_minute;
+    status.textContent=[time?"时间":"",scope?"范围":"",add.length?"订阅 "+add.length+" 群":"",remove.length?"取消 "+remove.length+" 群":""].filter(Boolean).join(" · ")||"无待保存修改";
+    return !!(time||scope||add.length||remove.length);
+  }
+  hour.oninput=minute.oninput=scopeField.onchange=summary;
+  formChanged=summary;
   function showSubscriptions(){
     const q=search.value.trim().toLowerCase();
-    matched=allG.filter(gid=>[gid,names[gid]].some(v=>String(v||"").toLowerCase().includes(q)));
-    subscriptions.innerHTML=pushWindow.rows(matched).map(gid=>`<div class="form-group"><label class="flex gap-8"><input type="checkbox" ${pushG.has(gid)?"checked":""} ${saving?"disabled":""} onchange="togGroup(${jsArg(gid)},this.checked)"><span>群${escapeHtml(gid)} ${escapeHtml(names[gid]||"")}${stale.has(gid)?" · 仅剩订阅，建议核对":""}</span></label></div>`).join("");
-    scopeField.disabled=saving;
+    matched=allG.filter(id=>!filter.value||(filter.value==="stale"?stale.has(id):pushG.has(id)===(filter.value==="on")))
+      .filter(gid=>[gid,names[gid]].some(v=>String(v||"").toLowerCase().includes(q)))
+      .sort((a,b)=>groupCollator.compare(names[a]||a,names[b]||b)||groupCollator.compare(a,b));
+    document.getElementById("push-count").textContent=`已订阅 ${pushG.size} 群 · 匹配 ${matched.length} / ${allG.length} · 批量操作包含所有匹配页`;
+    summary();
+    subscriptions.innerHTML=pushWindow.rows(matched).map(gid=>`<div class="form-group"><label class="flex gap-8"><input type="checkbox" ${pushG.has(gid)?"checked":""} ${stale.has(gid)&&!original.has(gid)?"disabled":""} onchange="togGroup(${jsArg(gid)},this.checked)"><span>群${escapeHtml(gid)} ${escapeHtml(names[gid]||"")}${stale.has(gid)?" · 仅剩订阅，建议核对":""}</span></label></div>`).join("");
+    if(!matched.length)subscriptions.textContent=allG.length?"没有匹配的群聊":"请先到群聊管理添加监控。";
   }
   const pushWindow=listWindow(id=>document.getElementById(id),"push",subscriptions,showSubscriptions);
-  search.oninput=()=>{pushWindow.reset();showSubscriptions()};
+  search.oninput=filter.onchange=()=>{pushWindow.reset();showSubscriptions()};
   showSubscriptions();
   API.get("/api/groups/names").then(result=>{
     if(!subscriptions.isConnected)return;
     names=result.group_names||{};
     showSubscriptions();
   }).catch(()=>{});
-  async function saveSubscription(path,payload){
-    if(saving)return;
-    saving=true;
-    showSubscriptions();
-    try{
-      const result=await API.post("/api/push/"+path,payload);
-      if(!result?.ok)throw new Error(result?.error||"保存失败");
-      const current=await API.get("/api/push/settings");
-      if(!Array.isArray(current.rank_push_groups))throw new Error("请刷新核对");
-      pushG.clear();
-      for(const id of current.rank_push_groups)pushG.add(id);
-      d.rank_push_all=current.rank_push_all;
-      if(payload.scope?d.rank_push_all!==(payload.scope==="global"):
-        payload.group_ids.some(id=>pushG.has(id)!==path.endsWith("/add")))throw new Error("回读不一致");
-      toast("已保存并核对每日榜单设置");
-    }catch(error){toast(error.message+"，请刷新核对","error")}
-    finally{saving=false;scopeField.value=d.rank_push_all?"global":"group";showSubscriptions()}
-  }
   async function batchSubscribe(on){
-    const ids=matched.filter(gid=>pushG.has(gid)!==on&&(!on||!stale.has(gid)));
-    if(saving||!ids.length)return;
-    if(await pageConfirm((on?"订阅":"取消订阅")+"以下 "+ids.length+" 个群？\n"+ids.join("、"))&&subscriptions.isConnected)
-      await saveSubscription(on?"groups/add":"groups/remove",{group_ids:ids});
+    const ids=matched.filter(gid=>pushG.has(gid)!==on&&(!on||!stale.has(gid)||original.has(gid)));
+    if(formBusy||!ids.length)return;
+    if(await pageConfirm((on?"待订阅":"待取消订阅")+"以下 "+ids.length+" 个群？保存后生效。\n"+ids.join("、"))&&subscriptions.isConnected){
+      for(const id of ids)on?pushG.add(id):pushG.delete(id);
+      showSubscriptions();
+    }
   }
   document.getElementById("push-enable").onclick=()=>batchSubscribe(true);
   document.getElementById("push-disable").onclick=()=>batchSubscribe(false);
-  const hour=document.getElementById("push-hour"),minute=document.getElementById("push-min");
-  let savingTime=false;
-  window.updPush=async()=>{
-    if(savingTime)return;
+  window.togGroup=(gid,on)=>{
+    if(formBusy)return;
+    on?pushG.add(gid):pushG.delete(gid);
+    showSubscriptions();
+  };
+  // Separate stores. Only acknowledge verified steps, never replay a successful step.
+  window.updPush=()=>saveForm(async()=>{
     const h=hour.valueAsNumber,m=minute.valueAsNumber;
     if(!Number.isInteger(h)||!Number.isInteger(m)||!hour.checkValidity()||!minute.checkValidity()){
       toast("小时应为 0–23 的整数，分钟应为 0–59 的整数","error");return;
     }
+    const {add,remove,scope}=changes();
     const patch={};
     if(h!==d.rank_push_hour)patch.rank_push_hour=h;
     if(m!==d.rank_push_minute)patch.rank_push_minute=m;
-    if(!Object.keys(patch).length){toast("没有改动");return}
-    savingTime=true;
+    if(!summary()){toast("没有改动");return}
+    const verified=[];
+    async function update(path,payload){
+      const result=await API.post("/api/push/"+path,payload);
+      if(!result?.ok)throw new Error(result?.error||"保存失败");
+      return result;
+    }
     try{
-      const result=await API.post("/api/push/update",patch);
-      if(!result.ok)throw new Error(result.error||"推送时间保存失败");
-      d.rank_push_hour=result.rank_push_hour??h;
-      d.rank_push_minute=result.rank_push_minute??m;
-      if(hour.valueAsNumber===h)hour.value=d.rank_push_hour;
-      if(minute.valueAsNumber===m)minute.value=d.rank_push_minute;
-      toast("已更新");
-    }catch(error){toast(error.message,"error")}
-    finally{savingTime=false}
-  };
-  window.togGroup=(gid,on)=>saveSubscription(on?"groups/add":"groups/remove",{group_ids:[gid]});
-  window.setRankScope=scope=>saveSubscription("rank-scope",{scope});
+      if(Object.keys(patch).length){
+        const result=await update("update",patch);
+        d.rank_push_hour=result.rank_push_hour??h;
+        d.rank_push_minute=result.rank_push_minute??m;
+        if(hour.valueAsNumber===h)hour.value=d.rank_push_hour;
+        if(minute.valueAsNumber===m)minute.value=d.rank_push_minute;
+        verified.push("时间");
+      }
+      for(const [path,ids] of [["groups/remove",remove],["rank-scope",scope],["groups/add",add]]){
+        const mode=path==="rank-scope";
+        if(!(mode?scope:ids.length))continue;
+        await update(path,mode?{scope:scopeField.value}:{group_ids:ids});
+        const current=await API.get("/api/push/settings");
+        const on=path==="groups/add";
+        if(mode?current.rank_push_all!==(scopeField.value==="global"):
+          !Array.isArray(current.rank_push_groups)||ids.some(id=>current.rank_push_groups.includes(id)!==on))
+          throw new Error("回读不一致");
+        if(mode)d.rank_push_all=current.rank_push_all;
+        else for(const id of ids)on?original.add(id):original.delete(id);
+        verified.push(mode?"范围":on?"新增订阅":"取消订阅");
+      }
+      toast("已保存排行榜设置");
+    }catch(error){
+      toast((verified.length?"已保存："+verified.join("、")+"。":"")+error.message+"，请核对剩余修改","error");
+    }finally{showSubscriptions()}
+  });
 }
 
 // Only rows on screen are windowed. Batch actions always receive the entire filtered list.

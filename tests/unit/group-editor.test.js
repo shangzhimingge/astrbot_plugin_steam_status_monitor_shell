@@ -2176,7 +2176,7 @@ test("key panel: one pinned request locks refresh, other keys and both combined 
   p.server.save = () => new Promise(resolve => { finish = resolve; });
   const second = p.probe(1);
   const pending = second.onclick();
-  for (const el of [second, p.probe(0), p.get("key-refresh"), p.get("test-steam-start"), p.get("test-sgdb-start")]) {
+  for (const el of [second, p.probe(0), p.get("key-refresh"), p.get("test-steam-start")]) {
     assert.equal(el.disabled, true);
     await el.onclick();
   }
@@ -2265,7 +2265,7 @@ test("key panel: combined test shares the lock, redacts diagnostics and reads up
   let finish;
   p.server.combined = () => new Promise(resolve => { finish = resolve; });
   const pending = p.combined();
-  await p.get("test-sgdb-start").onclick();
+  await p.combined();
   await p.probe(0).onclick();
   p.server.report = () => keyReport({keys: [keyRow(1, {requests: 1, successes: 1, probe_wait_seconds: 60})]});
   finish({steam_api: "ok", steam_store: "http_503", sgdb: "private-key", cover_horizontal: "not_found"});
@@ -2970,13 +2970,15 @@ test("1000 players: bounded rows, cross-page selection, search and full selectio
 
 test("rank settings search and remove orphan subscriptions in one verified write",async()=>{
   const p=await page();
-  p.server.push={rank_push_all:false,rank_push_groups:["A","B","C"],all_groups:["A","B","C"],orphan_groups:["C"]};
+  p.server.push={rank_push_hour:8,rank_push_minute:30,rank_push_all:false,rank_push_groups:["A","B","C"],all_groups:["A","B","C"],orphan_groups:["C"]};
   p.server.readDirectory=()=>({group_names:{A:"One",B:"Two",C:"Two more"}});
   await p.ui.navigateTo("push");
   p.input("push-search","Two");
   assert.match(p.get("push-group-list").innerHTML,/仅剩订阅/);
   p.server.save=()=>{p.server.push.rank_push_groups=["A"];return {ok:true}};
   await p.confirm("push-disable");
+  assert.equal(p.posts.length,0);
+  await p.ui.updPush();
   assert.deepEqual(p.posts,[{endpoint:"push/groups/remove",payload:{group_ids:["B","C"]}}]);
   assert.deepEqual(p.errors,[]);
 });
@@ -3043,7 +3045,7 @@ test("maintenance verification never replays the confirmation ticket",async()=>{
 
 test("paged subscriptions select every matching page",async()=>{
   const p=await page(),all=Array.from({length:301},(_,i)=>String(1000+i));
-  p.server.push={rank_push_all:false,rank_push_groups:[],all_groups:all};
+  p.server.push={rank_push_hour:8,rank_push_minute:30,rank_push_all:false,rank_push_groups:[],all_groups:all};
   await p.ui.navigateTo("push");
   assert.equal(p.get("push-group-list").innerHTML.match(/checkbox/g).length,150);
   p.get("push-next").onclick();
@@ -3052,6 +3054,8 @@ test("paged subscriptions select every matching page",async()=>{
   assert.match(p.get("push-page").textContent,/1 \/ 3/);
   p.server.save=()=>{p.server.push.rank_push_groups=all;return {ok:true}};
   await p.confirm("push-enable");
+  assert.equal(p.posts.length,0);
+  await p.ui.updPush();
   assert.deepEqual(p.posts,[{endpoint:"push/groups/add",payload:{group_ids:all}}]);
   assert.deepEqual(p.errors,[]);
 });
@@ -3077,4 +3081,59 @@ test("repair check keeps the expected digest and sends no ticket",async()=>{
   p.server.save=()=>({matches:true});
   assert.equal(await p.ui.verifyMaintenance({kind:"repair",expected:"abc",token:"old"}),true);
   assert.deepEqual(p.posts[0].payload,{kind:"repair",target_digest:"abc",verify_only:true});
+});
+
+test("daily ranking draft keeps unverified subscriptions after a partial save", async () => {
+  const p = await page();
+  const d = p.server.push = {rank_push_hour:8, rank_push_minute:30, rank_push_all:false,
+    all_groups:["A","B"], rank_push_groups:["A"]};
+  await p.ui.navigateTo("push");
+  p.ui.togGroup("A",false);
+  p.ui.togGroup("B",true);
+  p.get("push-rank-scope").value = "global";
+  p.get("push-hour").value = "9";
+  assert.equal(p.posts.length,0);
+  assert.equal(p.unload(),true);
+  p.server.save = () => {
+    switch (p.posts.at(-1).endpoint) {
+      case "push/update": d.rank_push_hour=9; break;
+      case "push/groups/remove": d.rank_push_groups=[]; break;
+      case "push/rank-scope": d.rank_push_all=true; break;
+      default: return {ok:false,error:"fixture"};
+    }
+    return {ok:true};
+  };
+  await p.ui.updPush();
+  assert.equal(p.unload(),true);
+  assert.equal(p.get("push-status").textContent,"订阅 1 群");
+  p.server.save = () => {d.rank_push_groups=["B"];return {ok:true}};
+  await p.ui.updPush();
+  assert.deepEqual(p.posts.map(row=>row.endpoint),["push/update","push/groups/remove",
+    "push/rank-scope","push/groups/add","push/groups/add"]);
+  assert.equal(p.unload(),false);
+});
+
+test("settings key editor posts only edited slots and never masked values", async () => {
+  const p = await page();
+  p.server.report=()=>keyReport();
+  p.server.settings={steam_api_key:"******",fixed_poll_interval:60};
+  await p.ui.navigateTo("settings");
+  p.get("replace-key-2").value="replacement";
+  p.get("cfg-steam_api_key").value="another";
+  p.server.save=()=>({ok:false,error:"stale"});
+  await p.ui.saveSet();
+  assert.deepEqual(p.posts,[{endpoint:"settings/update",payload:{key_edits:{
+    revision:keyRevision,slots:{"2":"replacement"},add:"another"}}}]);
+  assert.equal(p.get("replace-key-2").value,"replacement");
+  assert.equal(p.get("content").inert,false);
+});
+
+test("settings submit changed select values without overwriting unrelated options", async () => {
+  const p=await page();
+  p.server.settings={owned_games_notify_style:"auto",price_region:"CN"};
+  await p.ui.navigateTo("settings");
+  p.get("cfg-owned_games_notify_style").value="compact";
+  p.server.save=()=>({ok:true});
+  await p.ui.saveSet();
+  assert.deepEqual(p.posts,[{endpoint:"settings/update",payload:{owned_games_notify_style:"compact"}}]);
 });
